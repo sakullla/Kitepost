@@ -48,9 +48,8 @@ use kitepost_core::model::{
 use kitepost_core::redact::{Redactor, REDACTED_PLACEHOLDER};
 use kitepost_core::report::classify_exit;
 use kitepost_core::runner::{
-    execute_single_request, plan_run, record_run_history, record_single_history, redact_assertion,
-    RequestResult, RequestStatus, RunConfig, RunEvent, RunHandle, RunProgress, RunReport,
-    RunSummary,
+    plan_run, record_run_history, redact_assertion, run_batch, RequestResult, RequestStatus,
+    RunConfig, RunEvent, RunHandle, RunProgress, RunReport, RunSummary,
 };
 use kitepost_core::script::{AssertionResult, ScriptFailure};
 use kitepost_core::store::Workspace;
@@ -1030,7 +1029,15 @@ impl AppService {
         let mut request = args.request.clone();
         request.id = request_id;
 
-        let (collection, environment, config, redactor, path, cancel, started_payload) = {
+        let (
+            plan,
+            run_handle,
+            pre_redactor,
+            path,
+            cancel,
+            started_payload,
+            original_path,
+        ) = {
             let mut state = self.lock();
             if let Some(previous) = state.latest_send_seq {
                 if request_seq <= previous {
@@ -1062,15 +1069,32 @@ impl AppService {
             config.timeout_ms = args
                 .timeout_ms
                 .or(state.workspace.settings().default_timeout_ms);
-            let redactor =
+            let pre_redactor =
                 build_request_redactor(&state.workspace, &collection, environment.as_ref(), &request);
             let path = request_display_path(&collection, &request);
-            let safe_path = redactor.redact(&path);
+            let safe_path = pre_redactor.redact(&path);
+            let original_path = collection
+                .flatten_requests()
+                .into_iter()
+                .find(|flat| flat.request.id == request.id)
+                .map(|flat| flat.path);
+
+            // Run the request through the same batch pipeline used by CLI
+            // runs (RunPlan + run_batch) so we can use the run's final
+            // `report.redactor`, which includes secret values assigned at
+            // runtime by pre/post scripts. `run_one` never exposes the
+            // in-pipeline ExecutionState redactor otherwise.
+            let synthetic = single_request_collection(&collection, &request);
+            let plan = match plan_run(&synthetic, None, environment.as_ref(), config) {
+                Ok(plan) => plan,
+                Err(error) => return Err(error),
+            };
+            let run_handle = RunHandle::new();
+            let cancel = run_handle.cancel_token();
 
             if let Some(active) = state.active_send.take() {
                 active.cancel.cancel();
             }
-            let cancel = CancelToken::new();
             state.latest_send_seq = Some(request_seq);
             state.active_send = Some(ActiveSend {
                 request_seq,
@@ -1085,25 +1109,47 @@ impl AppService {
                 "path": safe_path,
             });
             (
-                collection,
-                environment,
-                config,
-                redactor,
+                plan,
+                run_handle,
+                pre_redactor,
                 path,
                 cancel,
                 started_payload,
+                original_path,
             )
         };
         self.emit(EVENT_SINGLE_REQUEST_STARTED, started_payload);
 
-        let result = execute_single_request(
-            &collection,
-            environment.as_ref(),
-            &request,
-            &config,
-            Some(cancel),
-        )
-        .await;
+        let mut report = run_batch(&plan, Some(run_handle)).await;
+
+        // Cancellation that lands before the request starts yields
+        // `not_executed` in the batch loop; for a single send that is an
+        // explicit cancel of the active request.
+        if cancel.is_cancelled() {
+            if let Some(first) = report.requests.first_mut() {
+                if first.status == RequestStatus::NotExecuted {
+                    first.status = RequestStatus::Cancelled;
+                    first.error = Some(
+                        KitepostError::new(ErrorKind::Cancelled, "请求已取消")
+                            .with_details(json!({ "category": "cancelled" })),
+                    );
+                }
+            }
+        }
+        if let Some(original_path) = &original_path {
+            normalize_single_report_path(&mut report, original_path);
+        }
+
+        let result = report
+            .requests
+            .first()
+            .cloned()
+            .expect("plan_run guarantees one request");
+        // Merge the pre-send redactor (workspace-wide secret variables,
+        // auth literals, secret-flagged params) with the run redactor that
+        // also contains secret values set by pre/post scripts.
+        let mut redactor = pre_redactor;
+        redactor.merge(&report.redactor);
         let dto = RequestResultDto::from_result(&result, &redactor, true);
         // Event payloads omit the raw response body (which may legitimately
         // echo credentials for the user to inspect) and only carry the
@@ -1124,16 +1170,14 @@ impl AppService {
                 });
 
             // Record history for every request that reached the wire, even if
-            // its result was superseded later (mirrors the batch runner).
-            if result.request_sent {
-                if let Err(error) = record_single_history(
-                    &mut state.workspace,
-                    &collection,
-                    environment.as_ref(),
-                    &request,
-                    &result,
-                    &redactor,
-                ) {
+            // its result was superseded later (mirrors the batch runner). The
+            // run redactor includes runtime-assigned secret values so they can
+            // never leak into history files.
+            for entry in &report.history_entries {
+                if let Err(error) = state
+                    .workspace
+                    .record_history_with_redactor(entry.clone(), &redactor)
+                {
                     let safe = error.redacted(&redactor);
                     state.push_log("warn", format!("写入历史失败: {}", safe.message));
                 }
@@ -1762,6 +1806,51 @@ fn request_display_path(collection: &Collection, request: &Request) -> String {
         return flat.path;
     }
     format!("{} / {}", collection.name, request.name)
+}
+
+/// Build a one-request collection that preserves the collection-level
+/// variables/auth/scripts and the folder ancestry of `request`, so
+/// `plan_run` + `run_batch` execute the same pipeline as a real collection run
+/// (including script-assigned secret values captured in `RunReport.redactor`).
+fn single_request_collection(collection: &Collection, request: &Request) -> Collection {
+    let folders: Vec<Folder> = collection
+        .flatten_requests()
+        .into_iter()
+        .find(|flat| flat.request.id == request.id)
+        .map(|flat| flat.folders.into_iter().cloned().collect())
+        .unwrap_or_default();
+    let mut node = Item::Request(request.clone());
+    for mut folder in folders.into_iter().rev() {
+        folder.items = vec![node];
+        node = Item::Folder(folder);
+    }
+    let mut synthetic = collection.clone();
+    synthetic.items = vec![node];
+    synthetic
+}
+
+/// Preserve the original display path (for example duplicate sibling `#n`
+/// suffixes) when the single-request synthetic collection is used.
+fn normalize_single_report_path(report: &mut RunReport, original_path: &str) {
+    for result in &mut report.requests {
+        if result.path != original_path {
+            let previous = result.path.clone();
+            result.path = original_path.to_string();
+            for failure in &mut result.script_errors {
+                if failure.path == previous {
+                    failure.path = original_path.to_string();
+                }
+            }
+            if let Some(error) = &mut result.error {
+                if error.path.as_deref() == Some(previous.as_str()) {
+                    error.path = Some(original_path.to_string());
+                }
+            }
+        }
+    }
+    for entry in &mut report.history_entries {
+        entry.request_path = original_path.to_string();
+    }
 }
 
 fn read_text_file(path: &Path) -> Result<String> {
@@ -2842,6 +2931,148 @@ mod tests {
         assert!(!serde_json::to_string(&service.logs())
             .unwrap()
             .contains(SECRET));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn script_assigned_secret_values_are_redacted_in_errors_assertions_events_logs_and_history() {
+        let server = TestServer::start().await;
+        let (dir, sink, service) = new_service();
+        const OLD: &str = "OLD-TOKEN-0001";
+        const ERR_SECRET: &str = "NEW-SECRET-ERR-7741";
+        const AST_SECRET: &str = "NEW-SECRET-AST-8842";
+
+        let mut environment = Environment::new("Dev");
+        environment
+            .variables
+            .push(kitepost_core::model::Variable::new("token", OLD).secret());
+        service.save_environment(environment.clone()).unwrap();
+
+        // Scenario 1: a pre-request script assigns a new value to a
+        // secret-flagged variable; template resolution puts that value into
+        // the URL and the resulting validation error contains it.
+        let mut invalid = simple_request("InvalidUrl", HttpMethod::Get, "http://bad host/{{token}}");
+        invalid
+            .scripts
+            .push_pre_request(format!("pm.environment.set('token', '{ERR_SECRET}');"));
+
+        // Scenario 2: a pre-request script assigns a new secret value and a
+        // post-response assertion reports it as the actual value.
+        let mut assertion = simple_request("Assertion", HttpMethod::Get, &server.url("/ok"));
+        assertion
+            .scripts
+            .push_pre_request(format!("pm.environment.set('token', '{AST_SECRET}');"));
+        assertion.scripts.push_post_response(
+            "pm.test('token mismatch', () => pm.expect(pm.environment.get('token')).to.eql('nope'));",
+        );
+
+        let mut collection = Collection::new("LeakCheck");
+        collection
+            .items
+            .push(Item::Request(invalid.clone()));
+        collection
+            .items
+            .push(Item::Request(assertion.clone()));
+        service.save_collection(collection.clone()).unwrap();
+
+        // --- Scenario 1 assertions ---
+        let response = service
+            .send_request(SendRequestArgs {
+                request_seq: 1,
+                request_id: invalid.id,
+                request: invalid.clone(),
+                collection_id: Some(collection.id),
+                environment_id: Some(environment.id),
+                timeout_ms: Some(10_000),
+            })
+            .await
+            .unwrap();
+        assert!(response.accepted);
+        let result = response.result.clone().expect("result");
+        let error = result.error.expect("invalid URL/error expected");
+        assert_eq!(error.kind, ErrorKind::Input);
+        assert!(
+            error.message.contains(REDACTED_PLACEHOLDER),
+            "error message should be redacted: {}",
+            error.message
+        );
+        assert!(!error.message.contains(ERR_SECRET));
+        let response_json = serde_json::to_string(&response).unwrap();
+        assert!(
+            !response_json.contains(ERR_SECRET),
+            "SendResponse leaked script-assigned secret: {response_json}"
+        );
+        assert!(
+            !sink.serialized().contains(ERR_SECRET),
+            "event payload leaked script-assigned secret: {}",
+            sink.serialized()
+        );
+        assert!(!serde_json::to_string(&service.logs())
+            .unwrap()
+            .contains(ERR_SECRET));
+        let current_json =
+            serde_json::to_string(&service.current_result().unwrap()).unwrap();
+        assert!(!current_json.contains(ERR_SECRET));
+
+        // --- Scenario 2 assertions ---
+        let response = service
+            .send_request(SendRequestArgs {
+                request_seq: 2,
+                request_id: assertion.id,
+                request: assertion.clone(),
+                collection_id: Some(collection.id),
+                environment_id: Some(environment.id),
+                timeout_ms: Some(10_000),
+            })
+            .await
+            .unwrap();
+        assert!(response.accepted);
+        let result = response.result.clone().expect("result");
+        assert_eq!(result.assertions.len(), 1);
+        assert!(!result.assertions[0].passed);
+        let actual = result.assertions[0]
+            .actual
+            .as_ref()
+            .expect("failed eql reports actual")
+            .to_string();
+        assert!(
+            actual.contains(REDACTED_PLACEHOLDER),
+            "assertion actual should be redacted: {actual}"
+        );
+        assert!(!actual.contains(AST_SECRET));
+        let response_json = serde_json::to_string(&response).unwrap();
+        assert!(
+            !response_json.contains(AST_SECRET),
+            "SendResponse leaked script-assigned secret: {response_json}"
+        );
+        assert!(
+            !sink.serialized().contains(AST_SECRET),
+            "event payload leaked script-assigned secret: {}",
+            sink.serialized()
+        );
+        assert!(!serde_json::to_string(&service.logs())
+            .unwrap()
+            .contains(AST_SECRET));
+        let current_json =
+            serde_json::to_string(&service.current_result().unwrap()).unwrap();
+        assert!(!current_json.contains(AST_SECRET));
+
+        // Neither old nor runtime-assigned secret values appear in any
+        // history file on disk.
+        let history_dir = dir.path().join("history");
+        let mut count = 0usize;
+        for entry in std::fs::read_dir(&history_dir).unwrap() {
+            let text = std::fs::read_to_string(entry.unwrap().path()).unwrap();
+            for secret in [OLD, ERR_SECRET, AST_SECRET] {
+                assert!(
+                    !text.contains(secret),
+                    "history file leaked secret {secret}: {text}"
+                );
+            }
+            count += 1;
+        }
+        // Scenario 1 fails URL validation before the send stage, so only the
+        // assertion request reaches the wire and is recorded in history.
+        assert_eq!(count, 1, "only the sent request should be recorded");
     }
 
     // ------------------------------------------------------------------
