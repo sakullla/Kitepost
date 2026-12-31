@@ -1,2 +1,630 @@
 //! HTTP/HTTPS request construction, sending, cancellation and error
-//! classification. Implemented by task T2.
+//! classification.
+//!
+//! The pipeline is split in two stages so callers (single-request send, batch
+//! runner, Tauri service) can inspect or log a fully resolved request before
+//! it goes on the wire:
+//!
+//! 1. [`prepare_request`] resolves `{{variable}}` templates across URL, query,
+//!    headers, body and auth fields, resolves auth inheritance, applies the
+//!    effective auth, encodes query/body and validates the result.
+//! 2. [`send_prepared`] performs the network request with optional timeout and
+//!    cooperative cancellation, capturing status, ordered response headers,
+//!    body bytes and duration.
+//!
+//! Errors use the shared [`ErrorKind`] classification: [`ErrorKind::Http`]
+//! (with `details.category = "connection" | "send"`), [`ErrorKind::Timeout`],
+//! [`ErrorKind::Tls`] and [`ErrorKind::Cancelled`].
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use reqwest::header::{HeaderName, HeaderValue};
+use reqwest::multipart::{Form, Part};
+use serde_json::json;
+use tokio::sync::watch;
+use url::Url;
+
+use crate::auth::{apply_auth, resolve_auth};
+use crate::error::{ErrorKind, KitepostError, Result};
+use crate::model::{Auth, Collection, Folder, FormPart, HttpMethod, Param, Request, RequestBody};
+use crate::template::{resolve_request, VariableScope};
+
+/// Cooperative cancellation token shared between the caller and an in-flight
+/// request. Clones refer to the same flag; [`CancelToken::cancel`] may be
+/// called from any task/thread and wakes the waiting send immediately.
+#[derive(Debug, Clone)]
+pub struct CancelToken {
+    tx: Arc<watch::Sender<bool>>,
+}
+
+impl Default for CancelToken {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CancelToken {
+    pub fn new() -> Self {
+        let (tx, _rx) = watch::channel(false);
+        Self { tx: Arc::new(tx) }
+    }
+
+    /// Request cancellation. Idempotent and safe to call from any context.
+    pub fn cancel(&self) {
+        let _ = self.tx.send_replace(true);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        *self.tx.borrow()
+    }
+
+    /// Resolves once [`CancelToken::cancel`] has been called (immediately if it
+    /// was already cancelled).
+    pub async fn cancelled(&self) {
+        let mut rx = self.tx.subscribe();
+        if *rx.borrow_and_update() {
+            return;
+        }
+        while !*rx.borrow_and_update() {
+            if rx.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
+/// A multipart part after template resolution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreparedFormPart {
+    Field {
+        key: String,
+        value: String,
+    },
+    File {
+        key: String,
+        path: String,
+        content_type: Option<String>,
+    },
+}
+
+/// Request body ready to be sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreparedBody {
+    None,
+    Raw { text: String },
+    UrlEncoded { encoded: String },
+    Multipart { parts: Vec<PreparedFormPart> },
+}
+
+/// Fully resolved request: templates expanded, auth inherited/applied, URL
+/// query encoded and headers ordered (including duplicates).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedRequest {
+    pub method: HttpMethod,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub body: PreparedBody,
+    pub timeout_ms: Option<u64>,
+}
+
+/// Per-send options.
+#[derive(Debug, Clone, Default)]
+pub struct SendOptions {
+    /// Default timeout in milliseconds, used when the request itself has no
+    /// `timeout_ms`. `Some(0)` is treated as "no timeout".
+    pub timeout_ms: Option<u64>,
+    /// Optional cancellation token; cancelling returns [`ErrorKind::Cancelled`]
+    /// immediately.
+    pub cancel: Option<CancelToken>,
+    /// Extra trusted root certificates in DER form (tests / private CAs).
+    pub extra_root_certs_der: Vec<Vec<u8>>,
+}
+
+/// Captured response for UI, scripts, reports and tests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpResponse {
+    pub status: u16,
+    pub status_text: String,
+    /// Response headers in wire iteration order, including duplicate values.
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+    pub duration_ms: u64,
+    pub url: String,
+}
+
+impl HttpResponse {
+    /// Lossy UTF-8 view of the response body.
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+
+    /// First header value with the given case-insensitive name.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+
+    /// All values for a header name, in received order.
+    pub fn header_values(&self, name: &str) -> Vec<&str> {
+        self.headers
+            .iter()
+            .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+            .collect()
+    }
+
+    /// Parse the body as JSON, returning the shared structured error on failure.
+    pub fn json(&self) -> Result<serde_json::Value> {
+        serde_json::from_slice(&self.body).map_err(|err| {
+            KitepostError::new(ErrorKind::Input, format!("响应正文不是有效 JSON: {err}"))
+        })
+    }
+}
+
+fn validate_header(name: &str, value: &str) -> Result<()> {
+    HeaderName::from_bytes(name.as_bytes())
+        .map_err(|err| KitepostError::input(format!("请求头名称无效 {name:?}: {err}")))?;
+    HeaderValue::from_str(value)
+        .map_err(|err| KitepostError::input(format!("请求头值无效 {name:?}: {err}")))?;
+    Ok(())
+}
+
+fn encode_pairs(params: &[Param]) -> String {
+    let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+    for param in params {
+        if param.enabled && !param.key.is_empty() {
+            serializer.append_pair(&param.key, &param.value);
+        }
+    }
+    serializer.finish()
+}
+
+fn build_url(resolved_url: &str, query: &[Param]) -> Result<String> {
+    let trimmed = resolved_url.trim();
+    if trimmed.is_empty() {
+        return Err(KitepostError::input("请求 URL 不能为空"));
+    }
+    let mut url = Url::parse(trimmed)
+        .map_err(|err| KitepostError::input(format!("URL 无效 {trimmed:?}: {err}")))?;
+    match url.scheme() {
+        "http" | "https" => {}
+        other => {
+            return Err(KitepostError::input(format!(
+                "不支持的 URL 协议 {other:?}，仅支持 http 与 https"
+            )));
+        }
+    }
+    if url.host_str().is_none() {
+        return Err(KitepostError::input(format!("URL 缺少主机: {trimmed}")));
+    }
+
+    let encoded_query = encode_pairs(query);
+    if !encoded_query.is_empty() {
+        let combined = match url.query() {
+            Some(existing) if !existing.is_empty() => format!("{existing}&{encoded_query}"),
+            _ => encoded_query,
+        };
+        url.set_query(Some(&combined));
+    }
+    Ok(url.to_string())
+}
+
+/// Prepare a request using an already-resolved effective auth configuration.
+pub fn prepare_request_with_auth(
+    request: &Request,
+    effective_auth: &Auth,
+    scope: &VariableScope,
+) -> Result<PreparedRequest> {
+    let resolved = resolve_request(request, effective_auth, scope)?;
+
+    let mut headers: Vec<Param> = resolved.headers;
+    let mut query: Vec<Param> = resolved.query;
+    apply_auth(&resolved.auth, &mut headers, &mut query)?;
+
+    let url = build_url(&resolved.url, &query)?;
+
+    let mut header_pairs: Vec<(String, String)> = headers
+        .iter()
+        .filter(|param| param.enabled && !param.key.is_empty())
+        .map(|param| (param.key.clone(), param.value.clone()))
+        .collect();
+
+    let has_content_type = header_pairs
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("content-type"));
+
+    let body = match &resolved.body {
+        RequestBody::None => PreparedBody::None,
+        RequestBody::Raw { content_type, text } => {
+            let content_type = content_type.trim();
+            if !content_type.is_empty() && !has_content_type {
+                header_pairs.push(("Content-Type".to_string(), content_type.to_string()));
+            }
+            PreparedBody::Raw { text: text.clone() }
+        }
+        RequestBody::UrlEncoded { params } => {
+            if !has_content_type {
+                header_pairs.push((
+                    "Content-Type".to_string(),
+                    "application/x-www-form-urlencoded".to_string(),
+                ));
+            }
+            PreparedBody::UrlEncoded {
+                encoded: encode_pairs(params),
+            }
+        }
+        RequestBody::Multipart { parts } => {
+            // The multipart boundary is generated by reqwest at send time, so a
+            // user supplied Content-Type cannot be combined with it. Drop the
+            // explicit header to avoid duplicate/incorrect boundary headers.
+            if has_content_type {
+                header_pairs.retain(|(name, _)| !name.eq_ignore_ascii_case("content-type"));
+            }
+            let mut prepared_parts = Vec::new();
+            for part in parts {
+                if !part.is_enabled() || part.key().is_empty() {
+                    continue;
+                }
+                match part {
+                    FormPart::Field { key, value, .. } => {
+                        prepared_parts.push(PreparedFormPart::Field {
+                            key: key.clone(),
+                            value: value.clone(),
+                        });
+                    }
+                    FormPart::File {
+                        key,
+                        path,
+                        content_type,
+                        ..
+                    } => {
+                        if path.trim().is_empty() {
+                            return Err(KitepostError::input(format!(
+                                "multipart 文件字段 {key:?} 缺少文件路径"
+                            )));
+                        }
+                        prepared_parts.push(PreparedFormPart::File {
+                            key: key.clone(),
+                            path: path.clone(),
+                            content_type: content_type.clone(),
+                        });
+                    }
+                }
+            }
+            PreparedBody::Multipart {
+                parts: prepared_parts,
+            }
+        }
+    };
+
+    for (name, value) in &header_pairs {
+        validate_header(name, value)?;
+    }
+
+    Ok(PreparedRequest {
+        method: resolved.method,
+        url,
+        headers: header_pairs,
+        body,
+        timeout_ms: resolved.timeout_ms,
+    })
+}
+
+/// Prepare a request using the collection/folder context for auth inheritance
+/// and variable resolution.
+pub fn prepare_request(
+    request: &Request,
+    collection: &Collection,
+    folders: &[&Folder],
+    scope: &VariableScope,
+) -> Result<PreparedRequest> {
+    let effective_auth = resolve_auth(collection, folders, request);
+    prepare_request_with_auth(request, &effective_auth, scope)
+}
+
+fn cancelled_error() -> KitepostError {
+    KitepostError::new(ErrorKind::Cancelled, "请求已取消")
+        .with_details(json!({ "category": "cancelled" }))
+}
+
+fn timeout_error(timeout_ms: u64) -> KitepostError {
+    KitepostError::new(ErrorKind::Timeout, format!("请求超时（{timeout_ms} ms）"))
+        .with_details(json!({ "category": "timeout", "timeout_ms": timeout_ms }))
+}
+
+fn error_sources(err: &(dyn std::error::Error + 'static)) -> Vec<String> {
+    let mut sources = Vec::new();
+    let mut current = err.source();
+    while let Some(cause) = current {
+        sources.push(cause.to_string());
+        current = cause.source();
+    }
+    sources
+}
+
+fn looks_like_tls(causes: &str) -> bool {
+    let lower = causes.to_ascii_lowercase();
+    const TOKENS: &[&str] = &[
+        "certificate",
+        "unknownissuer",
+        "unknown issuer",
+        "invalid peer certificate",
+        "bad signature",
+        "notvalidforname",
+        "not valid for name",
+        "certnotvalid",
+        "expired",
+        "rustls",
+        "webpki",
+        "tls handshake",
+        "tls alert",
+        "invalidcertificate",
+        "self-signed",
+        "self signed",
+        "ssl",
+    ];
+    TOKENS.iter().any(|token| lower.contains(token))
+}
+
+fn map_transport_error(err: reqwest::Error) -> KitepostError {
+    if err.is_timeout() {
+        return KitepostError::new(ErrorKind::Timeout, format!("请求超时: {err}"))
+            .with_details(json!({ "category": "timeout" }));
+    }
+    let sources = error_sources(&err);
+    let cause_text = sources.join(": ");
+    if !cause_text.is_empty() && looks_like_tls(&cause_text) {
+        return KitepostError::new(ErrorKind::Tls, format!("TLS 证书校验失败: {cause_text}"))
+            .with_details(json!({ "category": "tls", "cause": cause_text }));
+    }
+    if err.is_connect() {
+        let detail = if cause_text.is_empty() {
+            err.to_string()
+        } else {
+            format!("{err} ({cause_text})")
+        };
+        return KitepostError::new(ErrorKind::Http, format!("连接失败: {detail}"))
+            .with_details(json!({ "category": "connection" }));
+    }
+    let detail = if cause_text.is_empty() {
+        err.to_string()
+    } else {
+        format!("{err} ({cause_text})")
+    };
+    KitepostError::new(ErrorKind::Http, format!("请求发送失败: {detail}"))
+        .with_details(json!({ "category": "send" }))
+}
+
+fn build_client(options: &SendOptions) -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        .use_rustls_tls()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::limited(10));
+    for der in &options.extra_root_certs_der {
+        let certificate = reqwest::Certificate::from_der(der)
+            .map_err(|err| KitepostError::input(format!("无效的根证书: {err}")))?;
+        builder = builder.add_root_certificate(certificate);
+    }
+    builder
+        .build()
+        .map_err(|err| KitepostError::new(ErrorKind::Http, format!("创建 HTTP 客户端失败: {err}")))
+}
+
+enum BuiltPart {
+    Field {
+        key: String,
+        value: String,
+    },
+    File {
+        key: String,
+        filename: String,
+        content_type: Option<String>,
+        bytes: Vec<u8>,
+    },
+}
+
+enum BuiltBody {
+    None,
+    Bytes(Vec<u8>),
+    Multipart(Vec<BuiltPart>),
+}
+
+async fn build_body(body: &PreparedBody) -> Result<BuiltBody> {
+    match body {
+        PreparedBody::None => Ok(BuiltBody::None),
+        PreparedBody::Raw { text } => Ok(BuiltBody::Bytes(text.clone().into_bytes())),
+        PreparedBody::UrlEncoded { encoded } => Ok(BuiltBody::Bytes(encoded.clone().into_bytes())),
+        PreparedBody::Multipart { parts } => {
+            let mut built = Vec::new();
+            for part in parts {
+                match part {
+                    PreparedFormPart::Field { key, value } => built.push(BuiltPart::Field {
+                        key: key.clone(),
+                        value: value.clone(),
+                    }),
+                    PreparedFormPart::File {
+                        key,
+                        path,
+                        content_type,
+                    } => {
+                        let path_buf = std::path::Path::new(path);
+                        let bytes = tokio::fs::read(path_buf).await.map_err(|err| {
+                            let base = KitepostError::from(err);
+                            let mut wrapped = KitepostError::new(
+                                base.kind,
+                                format!(
+                                    "读取 multipart 文件失败 {}: {}",
+                                    path_buf.display(),
+                                    base.message
+                                ),
+                            );
+                            wrapped.path = Some(path_buf.display().to_string());
+                            wrapped
+                        })?;
+                        let filename = path_buf
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .unwrap_or("file")
+                            .to_string();
+                        built.push(BuiltPart::File {
+                            key: key.clone(),
+                            filename,
+                            content_type: content_type.clone(),
+                            bytes,
+                        });
+                    }
+                }
+            }
+            Ok(BuiltBody::Multipart(built))
+        }
+    }
+}
+
+/// Send a prepared request with timeout and cancellation support.
+///
+/// Cancellation returns [`ErrorKind::Cancelled`] immediately and drops the
+/// in-flight connection; timeouts return [`ErrorKind::Timeout`]. Connection
+/// failures, TLS validation failures and other transport errors are mapped to
+/// [`ErrorKind::Http`] (`details.category = "connection"` / `"send"`),
+/// [`ErrorKind::Tls`] and [`ErrorKind::Http`] respectively.
+pub async fn send_prepared(
+    prepared: &PreparedRequest,
+    options: &SendOptions,
+) -> Result<HttpResponse> {
+    let cancel = options.cancel.clone();
+    if cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
+        return Err(cancelled_error());
+    }
+
+    let body = build_body(&prepared.body).await?;
+    if cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
+        return Err(cancelled_error());
+    }
+
+    let client = build_client(options)?;
+    let timeout_ms = prepared
+        .timeout_ms
+        .or(options.timeout_ms)
+        .filter(|ms| *ms > 0);
+    let started = Instant::now();
+
+    let send_future = async {
+        let method = reqwest::Method::from_bytes(prepared.method.as_str().as_bytes())
+            .map_err(|err| KitepostError::input(format!("无效的 HTTP 方法: {err}")))?;
+        let mut builder = client.request(method, &prepared.url);
+        for (name, value) in &prepared.headers {
+            let header_name = HeaderName::from_bytes(name.as_bytes())
+                .map_err(|err| KitepostError::input(format!("请求头名称无效 {name:?}: {err}")))?;
+            let header_value = HeaderValue::from_str(value)
+                .map_err(|err| KitepostError::input(format!("请求头值无效 {name:?}: {err}")))?;
+            builder = builder.header(header_name, header_value);
+        }
+        builder = match body {
+            BuiltBody::None => builder,
+            BuiltBody::Bytes(bytes) => builder.body(bytes),
+            BuiltBody::Multipart(parts) => {
+                let mut form = Form::new();
+                for part in parts {
+                    match part {
+                        BuiltPart::Field { key, value } => {
+                            form = form.text(key, value);
+                        }
+                        BuiltPart::File {
+                            key,
+                            filename,
+                            content_type,
+                            bytes,
+                        } => {
+                            let mut part = Part::bytes(bytes).file_name(filename);
+                            if let Some(content_type) = content_type {
+                                part = part.mime_str(&content_type).map_err(|err| {
+                                    KitepostError::input(format!(
+                                        "multipart Content-Type 无效 {content_type:?}: {err}"
+                                    ))
+                                })?;
+                            }
+                            form = form.part(key, part);
+                        }
+                    }
+                }
+                builder.multipart(form)
+            }
+        };
+
+        let response = builder.send().await.map_err(map_transport_error)?;
+        let status = response.status();
+        let final_url = response.url().to_string();
+        let headers = response
+            .headers()
+            .iter()
+            .map(|(name, value)| {
+                (
+                    name.as_str().to_string(),
+                    String::from_utf8_lossy(value.as_bytes()).into_owned(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let bytes = response.bytes().await.map_err(map_transport_error)?;
+        Ok::<HttpResponse, KitepostError>(HttpResponse {
+            status: status.as_u16(),
+            status_text: status.canonical_reason().unwrap_or("").to_string(),
+            headers,
+            body: bytes.to_vec(),
+            duration_ms: started.elapsed().as_millis() as u64,
+            url: final_url,
+        })
+    };
+
+    let cancellable = async {
+        match &cancel {
+            Some(token) => {
+                tokio::select! {
+                    biased;
+                    _ = token.cancelled() => Err(cancelled_error()),
+                    result = send_future => result,
+                }
+            }
+            None => send_future.await,
+        }
+    };
+
+    let outcome = match timeout_ms {
+        Some(ms) => match tokio::time::timeout(Duration::from_millis(ms), cancellable).await {
+            Ok(result) => result,
+            Err(_) => Err(timeout_error(ms)),
+        },
+        None => cancellable.await,
+    };
+
+    match outcome {
+        Ok(mut response) => {
+            response.duration_ms = started.elapsed().as_millis() as u64;
+            Ok(response)
+        }
+        Err(error) => {
+            if error.kind != ErrorKind::Timeout
+                && cancel.as_ref().is_some_and(CancelToken::is_cancelled)
+            {
+                Err(cancelled_error())
+            } else {
+                Err(error)
+            }
+        }
+    }
+}
+
+/// Convenience helper: prepare and send a request using collection/folder
+/// context and a variable scope.
+pub async fn send_request(
+    request: &Request,
+    collection: &Collection,
+    folders: &[&Folder],
+    scope: &VariableScope,
+    options: &SendOptions,
+) -> Result<HttpResponse> {
+    let prepared = prepare_request(request, collection, folders, scope)?;
+    send_prepared(&prepared, options).await
+}
