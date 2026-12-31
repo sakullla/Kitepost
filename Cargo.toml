@@ -1,0 +1,27 @@
+[workspace]
+members = [
+    "crates/kitepost-core",
+    "crates/kitepost-cli",
+    "src-tauri",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+repository = "https://github.com/sakullla/Kitepost"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_ignored = "0.1"
+uuid = { version = "1", features = ["v4", "serde"] }
+thiserror = "2"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "multipart", "json", "stream"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "fs", "signal", "io-util"] }
+rquickjs = "0.15"
+url = "2"
+percent-encoding = "2"
+base64 = "0.22"
+bytes = "1"

@@ -1,0 +1,24 @@
+# Rust
+/target/
+**/target/
+Cargo.lock.bak
+
+# Node / Vite
+node_modules/
+dist/
+.vite/
+coverage/
+*.tsbuildinfo
+
+# Tauri generated
+src-tauri/gen/
+src-tauri/target/
+
+# Local workspace / editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.tmp
+.tmp-*

@@ -1,0 +1,15 @@
+[package]
+name = "kitepost-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "kitepost"
+path = "src/main.rs"
+
+[dependencies]
+kitepost-core = { path = "../kitepost-core" }
+serde.workspace = true
+serde_json.workspace = true
