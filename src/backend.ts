@@ -32,6 +32,7 @@ export interface Backend {
   getDataDir(): Promise<DataDirInfo>;
   getWorkspace(): Promise<WorkspaceSnapshot>;
 
+  getCollection(id: string): Promise<Collection>;
   createCollection(name: string, description?: string | null): Promise<Collection>;
   saveCollection(collection: Collection): Promise<Collection>;
   renameCollection(id: string, name: string): Promise<Collection>;
@@ -91,6 +92,7 @@ export function createTauriBackend(): Backend {
     getDataDir: () => invoke("get_data_dir"),
     getWorkspace: () => invoke("get_workspace"),
 
+    getCollection: (id) => invoke("get_collection", { args: { id } }),
     createCollection: (name, description = null) =>
       invoke("create_collection", { args: { name, description } }),
     saveCollection: (collection) => invoke("save_collection", { args: { collection } }),

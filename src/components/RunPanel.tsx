@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import type { Backend } from "../backend";
 import {
@@ -33,6 +33,40 @@ interface LiveRequest {
   status: RequestResultDto["status"];
   http_status?: number | null;
   duration_ms: number;
+}
+
+type BufferedRunEvent =
+  | { runId: string; kind: "run_started"; total: number }
+  | { runId: string; kind: "request_started"; index: number; path: string }
+  | {
+      runId: string;
+      kind: "request_finished";
+      request_id: string;
+      path: string;
+      status: RequestResultDto["status"];
+      http_status?: number | null;
+      duration_ms: number;
+    }
+  | { runId: string; kind: "run_progress"; progress: RunProgress }
+  | { runId: string; kind: "run_finished"; progress: RunProgress };
+
+function initialProgress(runId: string, total: number): RunProgress {
+  return {
+    run_id: runId,
+    total,
+    processed: 0,
+    passed: 0,
+    failed: 0,
+    cancelled: 0,
+    not_executed: 0,
+    assertions_total: 0,
+    assertions_passed: 0,
+    assertions_failed: 0,
+    script_failures: 0,
+    current_index: null,
+    current_path: null,
+    finished: false,
+  };
 }
 
 function emptySummary(total: number, progress?: RunProgress | null): RunSummary {
@@ -120,8 +154,84 @@ export function RunPanel({
   const [error, setError] = useState<KitepostError | null>(null);
 
   const runIdRef = useRef<string | null>(null);
+  const startingRef = useRef(false);
+  const pendingEventsRef = useRef<BufferedRunEvent[]>([]);
   const finishedRef = useRef(onFinished);
   finishedRef.current = onFinished;
+
+  const applyEvent = useCallback(
+    (incoming: BufferedRunEvent) => {
+      switch (incoming.kind) {
+        case "run_started":
+          setTotal(incoming.total);
+          setProgress(initialProgress(incoming.runId, incoming.total));
+          break;
+        case "request_started":
+          setProgress((current) => ({
+            ...(current ?? initialProgress(incoming.runId, 0)),
+            run_id: incoming.runId,
+            current_index: incoming.index,
+            current_path: incoming.path,
+          }));
+          break;
+        case "request_finished":
+          setLiveRequests((current) => [
+            ...current.filter((item) => item.path !== incoming.path),
+            {
+              request_id: incoming.request_id,
+              path: incoming.path,
+              status: incoming.status,
+              http_status: incoming.http_status,
+              duration_ms: incoming.duration_ms,
+            },
+          ]);
+          break;
+        case "run_progress":
+          setProgress(incoming.progress);
+          break;
+        case "run_finished": {
+          setProgress(incoming.progress);
+          setRunning(false);
+          setStopping(false);
+          const finishedRunId = incoming.runId;
+          backend
+            .getRunResult(finishedRunId)
+            .then((runResult) => {
+              if (runIdRef.current !== finishedRunId) {
+                return;
+              }
+              setResult(runResult);
+              setSelectedIndex(null);
+              finishedRef.current?.();
+            })
+            .catch((err) => {
+              if (runIdRef.current === finishedRunId) {
+                setError(normalizeError(err));
+              }
+            });
+          break;
+        }
+      }
+    },
+    [backend],
+  );
+
+  const handleIncoming = useCallback(
+    (incoming: BufferedRunEvent) => {
+      if (startingRef.current) {
+        // start_run may emit events before its invoke response returns the new
+        // run_id. Buffer them so early events are replayed for the matching run
+        // instead of being dropped or mixed with the previous run.
+        pendingEventsRef.current.push(incoming);
+        return;
+      }
+      if (runIdRef.current === null || incoming.runId !== runIdRef.current) {
+        return;
+      }
+      applyEvent(incoming);
+    },
+    [applyEvent],
+  );
 
   const selectedCollection = useMemo(
     () => collections.find((collection) => collection.id === collectionId) ?? null,
@@ -151,30 +261,7 @@ export function RunPanel({
 
     const register = async () => {
       const un1 = await backend.listen("run_started", (payload) => {
-        if (runIdRef.current && payload.run_id !== runIdRef.current) {
-          return;
-        }
-        if (!runIdRef.current) {
-          runIdRef.current = payload.run_id;
-          setRunId(payload.run_id);
-        }
-        setTotal(payload.total);
-        setProgress({
-          run_id: payload.run_id,
-          total: payload.total,
-          processed: 0,
-          passed: 0,
-          failed: 0,
-          cancelled: 0,
-          not_executed: 0,
-          assertions_total: 0,
-          assertions_passed: 0,
-          assertions_failed: 0,
-          script_failures: 0,
-          current_index: null,
-          current_path: null,
-          finished: false,
-        });
+        handleIncoming({ runId: payload.run_id, kind: "run_started", total: payload.total });
       });
       if (disposed) {
         un1();
@@ -183,27 +270,12 @@ export function RunPanel({
       }
 
       const un2 = await backend.listen("request_started", (payload) => {
-        if (runIdRef.current && payload.run_id !== runIdRef.current) {
-          return;
-        }
-        setProgress((current) => ({
-          ...(current ?? {
-            total: 0,
-            processed: 0,
-            passed: 0,
-            failed: 0,
-            cancelled: 0,
-            not_executed: 0,
-            assertions_total: 0,
-            assertions_passed: 0,
-            assertions_failed: 0,
-            script_failures: 0,
-            finished: false,
-          }),
-          run_id: payload.run_id,
-          current_index: payload.index,
-          current_path: payload.path,
-        }));
+        handleIncoming({
+          runId: payload.run_id,
+          kind: "request_started",
+          index: payload.index,
+          path: payload.path,
+        });
       });
       if (disposed) {
         un2();
@@ -212,19 +284,15 @@ export function RunPanel({
       }
 
       const un3 = await backend.listen("request_finished", (payload) => {
-        if (runIdRef.current && payload.run_id !== runIdRef.current) {
-          return;
-        }
-        setLiveRequests((current) => [
-          ...current.filter((item) => item.path !== payload.path),
-          {
-            request_id: payload.request_id,
-            path: payload.path,
-            status: payload.status,
-            http_status: payload.http_status,
-            duration_ms: payload.duration_ms,
-          },
-        ]);
+        handleIncoming({
+          runId: payload.run_id,
+          kind: "request_finished",
+          request_id: payload.request_id,
+          path: payload.path,
+          status: payload.status,
+          http_status: payload.http_status,
+          duration_ms: payload.duration_ms,
+        });
       });
       if (disposed) {
         un3();
@@ -233,10 +301,7 @@ export function RunPanel({
       }
 
       const un4 = await backend.listen("run_progress", (payload) => {
-        if (runIdRef.current && payload.run_id !== runIdRef.current) {
-          return;
-        }
-        setProgress(payload.progress);
+        handleIncoming({ runId: payload.run_id, kind: "run_progress", progress: payload.progress });
       });
       if (disposed) {
         un4();
@@ -245,28 +310,7 @@ export function RunPanel({
       }
 
       const un5 = await backend.listen("run_finished", (payload) => {
-        if (runIdRef.current && payload.run_id !== runIdRef.current) {
-          return;
-        }
-        setProgress(payload.progress);
-        setRunning(false);
-        setStopping(false);
-        const finishedRunId = payload.run_id;
-        backend
-          .getRunResult(finishedRunId)
-          .then((runResult) => {
-            if (disposed) {
-              return;
-            }
-            setResult(runResult);
-            setSelectedIndex(null);
-            finishedRef.current?.();
-          })
-          .catch((err) => {
-            if (!disposed) {
-              setError(normalizeError(err));
-            }
-          });
+        handleIncoming({ runId: payload.run_id, kind: "run_finished", progress: payload.progress });
       });
       if (disposed) {
         un5();
@@ -282,18 +326,27 @@ export function RunPanel({
         unlisten();
       }
     };
-  }, [backend]);
+  }, [backend, handleIncoming]);
 
   const start = async () => {
-    if (!collectionId || running) {
+    if (!collectionId || running || startingRef.current) {
       return;
     }
+    // Reset and buffer before invoking start_run: events may arrive before the
+    // invoke response returns the new run_id, and a previous run_id must never
+    // filter the new run's events.
+    startingRef.current = true;
+    pendingEventsRef.current = [];
+    runIdRef.current = null;
+    setRunId(null);
     setError(null);
     setResult(null);
     setSelectedIndex(null);
     setLiveRequests([]);
     setProgress(null);
+    setTotal(0);
     setStopping(false);
+    setRunning(true);
     try {
       const response = await backend.startRun({
         collection_id: collectionId,
@@ -301,27 +354,27 @@ export function RunPanel({
         environment_id: activeEnvironmentId,
         timeout_ms: null,
       });
-      runIdRef.current = response.run_id;
-      setRunId(response.run_id);
+      const newRunId = response.run_id;
+      runIdRef.current = newRunId;
+      setRunId(newRunId);
       setTotal(response.total);
       setRunning(true);
-      setProgress({
-        run_id: response.run_id,
-        total: response.total,
-        processed: 0,
-        passed: 0,
-        failed: 0,
-        cancelled: 0,
-        not_executed: 0,
-        assertions_total: 0,
-        assertions_passed: 0,
-        assertions_failed: 0,
-        script_failures: 0,
-        current_index: null,
-        current_path: null,
-        finished: false,
-      });
+      setProgress(initialProgress(newRunId, response.total));
+      const buffered = pendingEventsRef.current;
+      pendingEventsRef.current = [];
+      startingRef.current = false;
+      for (const incoming of buffered) {
+        if (incoming.runId === newRunId) {
+          applyEvent(incoming);
+        }
+      }
     } catch (err) {
+      startingRef.current = false;
+      pendingEventsRef.current = [];
+      runIdRef.current = null;
+      setRunId(null);
+      setRunning(false);
+      setStopping(false);
       setError(normalizeError(err));
     }
   };
@@ -410,7 +463,7 @@ export function RunPanel({
           <button
             type="button"
             className="danger-button"
-            disabled={stopping}
+            disabled={stopping || !runId}
             onClick={() => void stop()}
           >
             {stopping ? "正在停止…" : "停止运行"}

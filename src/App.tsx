@@ -12,7 +12,9 @@ import {
   clone,
   effectiveAuth,
   errorKindLabel,
+  findFolderInCollection,
   findRequestContext,
+  findRequestInCollection,
   itemToFolder,
   itemToRequest,
   newId,
@@ -366,8 +368,19 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
   const handleRenameItem = useCallback(
     async (collectionId: string, item: Item, name: string) => {
       await runAction(async () => {
+        // Fetch the latest collection before renaming: the sidebar item is a
+        // render snapshot and must not overwrite newer structure (saveRequest
+        // / saveFolder replace the full request/folder node on the backend).
+        const latestCollection = await backend.getCollection(collectionId);
         if (item.type === "request") {
-          const request = { ...itemToRequest(item), name };
+          const latest = findRequestInCollection(latestCollection, item.id);
+          if (!latest) {
+            throw {
+              kind: "not_found",
+              message: `请求不存在: ${item.id}`,
+            } as KitepostError;
+          }
+          const request = { ...latest, name };
           await backend.saveRequest(collectionId, request);
           setSelection((current) =>
             current.kind === "request" &&
@@ -377,7 +390,14 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
               : current,
           );
         } else {
-          const folder = { ...itemToFolder(item), name };
+          const latest = findFolderInCollection(latestCollection, item.id);
+          if (!latest) {
+            throw {
+              kind: "not_found",
+              message: `文件夹不存在: ${item.id}`,
+            } as KitepostError;
+          }
+          const folder = { ...latest, name };
           await backend.saveFolder(collectionId, folder);
           setSelection((current) =>
             current.kind === "container" &&
@@ -473,10 +493,16 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
     async (id: string) => {
       await runAction(async () => {
         await backend.deleteEnvironment(id);
+        if (activeEnvironmentId === id) {
+          // The backend does not clear active_environment_id on delete; clear
+          // it explicitly so later sends/runs never reference a removed env.
+          const nextSettings = await backend.setActiveEnvironment(null);
+          setSettings(nextSettings);
+        }
         await reloadWorkspace();
       });
     },
-    [backend, reloadWorkspace, runAction],
+    [activeEnvironmentId, backend, reloadWorkspace, runAction],
   );
 
   const changeEnvironment = useCallback(
@@ -714,18 +740,40 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
       return;
     }
     await runAction(async () => {
+      // Collection/folder saves replace the whole node on the backend. Merge
+      // the edited settings onto the latest structure so concurrent sidebar
+      // create/duplicate/move/delete operations are never rolled back.
+      const latestCollection = await backend.getCollection(current.collectionId);
       if (current.target === "collection") {
-        const saved = await backend.saveCollection(current.value as Collection);
+        const saved = await backend.saveCollection({
+          ...latestCollection,
+          name: current.value.name,
+          description: current.value.description,
+          variables: current.value.variables,
+          auth: current.value.auth,
+          scripts: current.value.scripts,
+        });
         setSelection((latest) =>
           latest.kind === "container" && latest === current
             ? { ...latest, value: saved, dirty: false }
             : latest,
         );
       } else if (current.folderId) {
-        const saved = await backend.saveFolder(
-          current.collectionId,
-          current.value as Folder,
-        );
+        const latestFolder = findFolderInCollection(latestCollection, current.folderId);
+        if (!latestFolder) {
+          throw {
+            kind: "not_found",
+            message: `文件夹不存在: ${current.folderId}`,
+          } as KitepostError;
+        }
+        const saved = await backend.saveFolder(current.collectionId, {
+          ...latestFolder,
+          name: current.value.name,
+          description: current.value.description,
+          variables: current.value.variables,
+          auth: current.value.auth,
+          scripts: current.value.scripts,
+        });
         setSelection((latest) =>
           latest.kind === "container" && latest === current
             ? { ...latest, value: saved, dirty: false }
@@ -936,6 +984,7 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
             {selection.kind === "request" && requestEditorContext && (
               <>
                 <RequestEditor
+                  key={`${selection.collectionId ?? "draft"}:${selection.draft.id}:${selection.source}`}
                   draft={selection.draft}
                   collectionId={selection.collectionId}
                   draftKind={selection.source}

@@ -120,6 +120,7 @@ export class MemoryBackend implements Backend {
   importCurlResult: CurlImportDto | null = null;
   curlOutput = "curl http://example.test";
   runs: Map<string, RunResultDto> = new Map();
+  runCounter = 0;
 
   constructor(initial?: {
     collections?: Collection[];
@@ -162,6 +163,15 @@ export class MemoryBackend implements Backend {
       history: this.history,
       warnings: this.workspaceWarnings,
     });
+  }
+
+  async getCollection(id: string): Promise<Collection> {
+    this.record("getCollection", id);
+    const collection = this.collections.find((item) => item.id === id);
+    if (!collection) {
+      throw { kind: "not_found", message: `集合不存在: ${id}` } satisfies KitepostError;
+    }
+    return clone(collection);
   }
 
   async createCollection(name: string, description?: string | null): Promise<Collection> {
@@ -374,9 +384,8 @@ export class MemoryBackend implements Backend {
   async deleteEnvironment(id: string): Promise<void> {
     this.record("deleteEnvironment", id);
     this.environments = this.environments.filter((item) => item.id !== id);
-    if (this.settings.active_environment_id === id) {
-      this.settings.active_environment_id = null;
-    }
+    // Mirrors the real Rust store/service: deleting an environment does not
+    // clear settings.active_environment_id.
   }
 
   async setActiveEnvironment(environmentId: string | null): Promise<Settings> {
@@ -432,7 +441,8 @@ export class MemoryBackend implements Backend {
 
   async startRun(args: StartRunArgs): Promise<StartRunResponse> {
     this.record("startRun", args);
-    return { run_id: "run-1", total: 1 };
+    this.runCounter += 1;
+    return { run_id: `run-${this.runCounter}`, total: 1 };
   }
 
   async stopRun(runId: string): Promise<boolean> {

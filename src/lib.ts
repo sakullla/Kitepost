@@ -271,26 +271,22 @@ export function authSummary(auth: Auth): string {
   }
 }
 
-export function scriptsStageCode(scripts: Scripts, stage: ScriptStage): string {
-  return scripts.events
-    .filter((event) => event.stage === stage)
-    .map((event) => event.code)
-    .join("\n\n");
+export function addScriptEvent(scripts: Scripts, stage: ScriptStage): Scripts {
+  return { events: [...scripts.events, { stage, code: "" }] };
 }
 
-export function setScriptsStageCode(
+export function updateScriptEventCode(
   scripts: Scripts,
-  stage: ScriptStage,
+  index: number,
   code: string,
 ): Scripts {
-  const others = scripts.events.filter((event) => event.stage !== stage);
-  const next = [...others];
-  if (code.trim().length > 0) {
-    next.push({ stage, code });
-  }
-  // Preserve the conventional pre-request then post-response ordering.
-  next.sort((a, b) => (a.stage === b.stage ? 0 : a.stage === "pre_request" ? -1 : 1));
-  return { events: next };
+  return {
+    events: scripts.events.map((event, i) => (i === index ? { ...event, code } : event)),
+  };
+}
+
+export function removeScriptEvent(scripts: Scripts, index: number): Scripts {
+  return { events: scripts.events.filter((_, i) => i !== index) };
 }
 
 export function formatTimestamp(ms: number): string {
@@ -348,4 +344,33 @@ export function itemToFolder(item: Folder & { type?: string }): Folder {
     scripts: item.scripts ?? { events: [] },
     items: item.items ?? [],
   };
+}
+
+export function findFolderInCollection(
+  collection: Collection,
+  folderId: string,
+): Folder | null {
+  const walk = (items: Item[]): Folder | null => {
+    for (const item of items) {
+      if (item.type === "folder") {
+        if (item.id === folderId) {
+          return itemToFolder(item);
+        }
+        const found = walk(item.items);
+        if (found) {
+          return found;
+        }
+      }
+    }
+    return null;
+  };
+  return walk(collection.items);
+}
+
+export function findRequestInCollection(
+  collection: Collection,
+  requestId: string,
+): Request | null {
+  const context = findRequestContext(collection, requestId);
+  return context ? itemToRequest(context.request as Request & { type?: string }) : null;
 }

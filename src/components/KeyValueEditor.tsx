@@ -21,6 +21,17 @@ export function ParamListEditor({
   const [revealed, setRevealed] = useState<Set<number>>(new Set());
 
   const update = (index: number, patch: Partial<Param>) => {
+    if (patch.secret !== undefined) {
+      // Re-marking a row as secret always returns it to the masked state.
+      setRevealed((current) => {
+        if (!current.has(index)) {
+          return current;
+        }
+        const next = new Set(current);
+        next.delete(index);
+        return next;
+      });
+    }
     onChange(params.map((param, i) => (i === index ? { ...param, ...patch } : param)));
   };
 
@@ -34,6 +45,23 @@ export function ParamListEditor({
       }
       return next;
     });
+  };
+
+  const removeAt = (index: number) => {
+    // Reveal state follows the row identity instead of leaking to the row that
+    // shifts into the removed index.
+    setRevealed((current) => {
+      const next = new Set<number>();
+      for (const idx of current) {
+        if (idx < index) {
+          next.add(idx);
+        } else if (idx > index) {
+          next.add(idx - 1);
+        }
+      }
+      return next;
+    });
+    onChange(params.filter((_, i) => i !== index));
   };
 
   return (
@@ -103,7 +131,7 @@ export function ParamListEditor({
                       type="button"
                       className="link-button danger"
                       aria-label={`删除${kindLabel} ${index + 1}`}
-                      onClick={() => onChange(params.filter((_, i) => i !== index))}
+                      onClick={() => removeAt(index)}
                     >
                       删除
                     </button>
@@ -136,6 +164,17 @@ export function VariablesEditor({ variables, onChange }: VariablesEditorProps) {
   const [revealed, setRevealed] = useState<Set<number>>(new Set());
 
   const update = (index: number, patch: Partial<Variable>) => {
+    if (patch.secret !== undefined) {
+      // Re-marking a row as secret always returns it to the masked state.
+      setRevealed((current) => {
+        if (!current.has(index)) {
+          return current;
+        }
+        const next = new Set(current);
+        next.delete(index);
+        return next;
+      });
+    }
     onChange(
       variables.map((variable, i) => (i === index ? { ...variable, ...patch } : variable)),
     );
@@ -151,6 +190,23 @@ export function VariablesEditor({ variables, onChange }: VariablesEditorProps) {
       }
       return next;
     });
+  };
+
+  const removeAt = (index: number) => {
+    // Reveal state follows the row identity instead of leaking to the row that
+    // shifts into the removed index.
+    setRevealed((current) => {
+      const next = new Set<number>();
+      for (const idx of current) {
+        if (idx < index) {
+          next.add(idx);
+        } else if (idx > index) {
+          next.add(idx - 1);
+        }
+      }
+      return next;
+    });
+    onChange(variables.filter((_, i) => i !== index));
   };
 
   return (
@@ -220,7 +276,7 @@ export function VariablesEditor({ variables, onChange }: VariablesEditorProps) {
                       type="button"
                       className="link-button danger"
                       aria-label={`删除变量 ${index + 1}`}
-                      onClick={() => onChange(variables.filter((_, i) => i !== index))}
+                      onClick={() => removeAt(index)}
                     >
                       删除
                     </button>

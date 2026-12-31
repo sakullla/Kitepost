@@ -27,20 +27,33 @@ export function EnvironmentPanel({
   useEffect(() => {
     if (environments.length === 0) {
       setSelectedId(null);
+      setDraft(null);
       return;
     }
-    setSelectedId((current) => {
-      if (current && environments.some((environment) => environment.id === current)) {
+    const currentExists =
+      selectedId !== null &&
+      environments.some((environment) => environment.id === selectedId);
+    const nextId = currentExists ? selectedId : environments[0].id;
+    if (nextId !== selectedId) {
+      setSelectedId(nextId);
+    }
+    setDraft((current) => {
+      // Keep unsaved edits for the currently selected environment across
+      // unrelated workspace reloads; only load a draft when switching to a
+      // different environment (or when none exists yet).
+      if (current && current.id === nextId) {
         return current;
       }
-      return environments[0].id;
+      const selected = environments.find((environment) => environment.id === nextId);
+      return selected ? clone(selected) : null;
     });
-  }, [environments]);
+  }, [environments, selectedId]);
 
-  useEffect(() => {
-    const selected = environments.find((environment) => environment.id === selectedId);
-    setDraft(selected ? clone(selected) : null);
-  }, [selectedId, environments]);
+  const selectEnvironment = (id: string) => {
+    setSelectedId(id);
+    const environment = environments.find((item) => item.id === id);
+    setDraft(environment ? clone(environment) : null);
+  };
 
   const create = async () => {
     if (!newName.trim() || busy) {
@@ -96,7 +109,7 @@ export function EnvironmentPanel({
               type="button"
               className={`env-item ${selectedId === environment.id ? "active" : ""}`}
               aria-label={`选择环境 ${environment.name}`}
-              onClick={() => setSelectedId(environment.id)}
+              onClick={() => selectEnvironment(environment.id)}
             >
               {environment.name}
               {environment.id === activeEnvironmentId && (
@@ -119,6 +132,7 @@ export function EnvironmentPanel({
           </label>
           <h3>环境变量</h3>
           <VariablesEditor
+            key={draft.id}
             variables={draft.variables}
             onChange={(variables) => setDraft({ ...draft, variables })}
           />

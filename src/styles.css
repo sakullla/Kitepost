@@ -715,6 +715,40 @@ h4 {
   gap: 10px;
 }
 
+.script-stage {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.script-stage-head,
+.script-event-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.script-stage-head h3 {
+  font-size: 13px;
+  color: #344054;
+}
+
+.script-event {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  border: 1px solid #eef1f5;
+  border-radius: 8px;
+  padding: 6px;
+  background: #fbfcfe;
+}
+
+.script-event-head {
+  font-size: 11px;
+  color: var(--muted);
+}
+
 /* Banners */
 .banner {
   border-radius: 8px;
