@@ -1031,6 +1031,105 @@ fn cli_runtime_secret_is_injected_and_redacted_everywhere() {
 }
 
 #[test]
+fn cli_auth_template_reference_is_not_redacted_in_history_or_report() {
+    // Regression: an unresolved auth field like Bearer {{token}} must never be
+    // registered as a secret literal, otherwise `{{token}}` references in
+    // other requests' headers/body/query/URLs get replaced by the redaction
+    // placeholder when history is written.
+    let server = StdServer::start();
+    let mut collection = Collection::new("T5Check");
+    let mut auth_request = Request::new("AuthReq", HttpMethod::Get, "{{baseUrl}}/echo");
+    auth_request.auth = Auth::Bearer {
+        token: "{{token}}".to_string(),
+    };
+    let mut header_request = Request::new("HeaderReq", HttpMethod::Get, "{{baseUrl}}/echo");
+    header_request
+        .headers
+        .push(Param::new("Authorization", "Bearer {{token}}"));
+    header_request
+        .query
+        .push(Param::new("access_token", "{{token}}"));
+    header_request.body = RequestBody::Raw {
+        content_type: "application/json".to_string(),
+        text: r#"{"token":"{{token}}"}"#.to_string(),
+    };
+    collection.items.push(Item::Request(auth_request));
+    collection.items.push(Item::Request(header_request));
+
+    let mut environment = Environment::new("Dev");
+    environment
+        .variables
+        .push(Variable::new("baseUrl", server.base_url()));
+    // token is not marked secret and resolves to a literal value.
+    environment.variables.push(Variable::new("token", "abc"));
+
+    let mut workspace = new_workspace();
+    workspace.workspace.save_collection(collection).unwrap();
+    workspace
+        .workspace
+        .save_environment(environment)
+        .unwrap();
+
+    let output = run_cli(&run_args(
+        &workspace.dir,
+        "T5Check",
+        "Dev",
+        &["--report", "json"],
+    ));
+    assert_eq!(exit_code(&output), 0, "stderr:\n{}", stderr_text(&output));
+    let stdout = stdout_text(&output);
+    assert!(!stdout.contains(kitepost_core::REDACTED_PLACEHOLDER), "{stdout}");
+    let value = parse_json_stdout(&output);
+    assert_eq!(value["exit_code"], 0);
+    assert_eq!(value["summary"]["passed"], 2);
+
+    // Both requests sent the resolved credential to the echo server.
+    let recorded = server.recorded();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded[0].header("authorization"), Some("Bearer abc"));
+    assert_eq!(recorded[1].header("authorization"), Some("Bearer abc"));
+    assert_eq!(recorded[1].body, r#"{"token":"abc"}"#);
+
+    // History snapshots must keep the variable reference intact for both the
+    // auth field and a plain non-secret header.
+    let history = history_files(&workspace.dir);
+    assert_eq!(history.len(), 2, "{history:?}");
+    let mut found_auth = false;
+    let mut found_header = false;
+    for path in &history {
+        let text = fs::read_to_string(path).unwrap();
+        assert!(text.contains("{{token}}"), "history lost template reference in {}: {text}", path.display());
+        assert!(
+            !text.contains(kitepost_core::REDACTED_PLACEHOLDER),
+            "history was wrongly redacted in {}: {text}",
+            path.display()
+        );
+        let entry: Value = serde_json::from_str(&text).unwrap();
+        match entry["request"]["name"].as_str().unwrap() {
+            "AuthReq" => {
+                assert_eq!(entry["request"]["auth"]["type"], "bearer");
+                assert_eq!(entry["request"]["auth"]["token"], "{{token}}");
+                found_auth = true;
+            }
+            "HeaderReq" => {
+                let headers = entry["request"]["headers"].as_array().unwrap();
+                let authorization = headers
+                    .iter()
+                    .find(|header| header["key"] == "Authorization")
+                    .expect("Authorization header in history");
+                assert_eq!(authorization["value"], "Bearer {{token}}");
+                let query = entry["request"]["query"].as_array().unwrap();
+                assert_eq!(query[0]["value"], "{{token}}");
+                assert_eq!(entry["request"]["body"]["text"], r#"{"token":"{{token}}"}"#);
+                found_header = true;
+            }
+            other => panic!("unexpected history request name: {other}"),
+        }
+    }
+    assert!(found_auth && found_header);
+}
+
+#[test]
 fn core_and_cli_agree_on_same_input_and_wrong_id_only_fails_id_assertion() {
     let server = StdServer::start();
     let mut workspace = new_workspace();
