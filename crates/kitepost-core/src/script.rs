@@ -52,6 +52,7 @@ pub const DEFAULT_TIMEOUT_MS: u64 = 5_000;
 pub const DEFAULT_MEMORY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 
 const UNSUPPORTED_MARKER: &str = "KP_UNSUPPORTED:";
+const MEMORY_LIMIT_MARKER: &str = "KP_MEMORY_LIMIT:";
 
 /// Resource limits applied to each script execution.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,7 +60,10 @@ pub struct ScriptConfig {
     /// Wall-clock limit for a single script. `0` is treated as an immediate
     /// timeout (useful for tests); normal callers should use a positive value.
     pub timeout_ms: u64,
-    /// QuickJS heap limit in bytes. `0` disables the limit (not recommended).
+    /// Memory limit in bytes. Applies to the QuickJS heap and to the
+    /// host-side state created/copied by the script bridge (variable map
+    /// entries and assertion records). `0` disables the limit (not
+    /// recommended).
     pub memory_limit_bytes: usize,
 }
 
@@ -195,42 +199,6 @@ impl ScriptVariables {
             1 => self.environment.get(key).cloned(),
             2 => self.collection_variables.get(key).cloned(),
             _ => self.get(key).map(str::to_string),
-        }
-    }
-
-    fn host_set(&mut self, scope: i32, key: String, value: String) -> bool {
-        match scope {
-            0 => {
-                self.local.insert(key, value);
-                true
-            }
-            1 => {
-                self.environment.insert(key, value);
-                true
-            }
-            2 => {
-                self.collection_variables.insert(key, value);
-                true
-            }
-            _ => false,
-        }
-    }
-
-    fn host_unset(&mut self, scope: i32, key: &str) -> bool {
-        match scope {
-            0 => {
-                self.local.remove(key);
-                true
-            }
-            1 => {
-                self.environment.remove(key);
-                true
-            }
-            2 => {
-                self.collection_variables.remove(key);
-                true
-            }
-            _ => false,
         }
     }
 }
@@ -614,9 +582,18 @@ pub fn run_scripts<S: AsRef<str>>(
             config.clone(),
         );
 
-        // Apply variable mutations and assertions even when the script failed
-        // so pre-failure side effects/assertions are preserved.
-        context.variables = worker_output.variables;
+        // Normal script failures preserve side effects/assertions collected
+        // before the failure. Timeout/memory-limit failures discard variable
+        // mutations (the worker state may be partial) while keeping assertions
+        // that were already recorded within the host budget.
+        let failure_kind = worker_output.failure.as_ref().map(|raw| raw.kind);
+        let rollback_variables = matches!(
+            failure_kind,
+            Some(ScriptFailureKind::Timeout | ScriptFailureKind::MemoryLimit)
+        );
+        if !rollback_variables {
+            context.variables = worker_output.variables;
+        }
         result.assertions.extend(worker_output.assertions);
 
         if let Some(raw) = worker_output.failure {
@@ -642,11 +619,151 @@ pub fn run_scripts<S: AsRef<str>>(
     result
 }
 
+const HOST_ENTRY_OVERHEAD: usize = 64;
+const HOST_ASSERTION_OVERHEAD: usize = 128;
+
 #[derive(Debug, Clone)]
 struct HostState {
     variables: ScriptVariables,
     response: Option<ScriptResponse>,
     assertions_json: Vec<String>,
+    /// Host-side memory budget linked to `ScriptConfig::memory_limit_bytes`.
+    /// `None` means unlimited (only when the configured limit is 0).
+    host_budget: Option<usize>,
+    /// Accounting of long-lived host allocations created/copied for this
+    /// script: variable map entries and assertion records.
+    host_used: usize,
+    /// Sticky flag set as soon as a bridge mutation/assertion would exceed the
+    /// host budget. It forces a `MemoryLimit` failure even if the script
+    /// catches the bridge exception.
+    memory_exceeded: bool,
+}
+
+impl HostState {
+    fn new(
+        variables: ScriptVariables,
+        response: Option<ScriptResponse>,
+        host_budget: Option<usize>,
+    ) -> Self {
+        let host_used = Self::variables_usage(&variables);
+        let memory_exceeded = host_budget.is_some_and(|limit| host_used > limit);
+        Self {
+            variables,
+            response,
+            assertions_json: Vec::new(),
+            host_budget,
+            host_used,
+            memory_exceeded,
+        }
+    }
+
+    fn entry_size(key: &str, value: &str) -> usize {
+        HOST_ENTRY_OVERHEAD
+            .saturating_add(key.len())
+            .saturating_add(value.len())
+    }
+
+    fn map_usage(map: &BTreeMap<String, String>) -> usize {
+        map.iter()
+            .map(|(key, value)| Self::entry_size(key, value))
+            .fold(0usize, usize::saturating_add)
+    }
+
+    fn variables_usage(variables: &ScriptVariables) -> usize {
+        Self::map_usage(&variables.local)
+            .saturating_add(Self::map_usage(&variables.environment))
+            .saturating_add(Self::map_usage(&variables.collection_variables))
+    }
+
+    fn map_mut(&mut self, scope: i32) -> Option<&mut BTreeMap<String, String>> {
+        match scope {
+            0 => Some(&mut self.variables.local),
+            1 => Some(&mut self.variables.environment),
+            2 => Some(&mut self.variables.collection_variables),
+            _ => None,
+        }
+    }
+
+    fn map_ref(&self, scope: i32) -> Option<&BTreeMap<String, String>> {
+        match scope {
+            0 => Some(&self.variables.local),
+            1 => Some(&self.variables.environment),
+            2 => Some(&self.variables.collection_variables),
+            _ => None,
+        }
+    }
+
+    /// Insert/update a variable while enforcing the host-side memory budget.
+    /// Returns `false` if the scope is invalid or the budget would be exceeded;
+    /// in the latter case the map is left unchanged and `memory_exceeded` is
+    /// latched so the run reports `MemoryLimit` even if JS catches the error.
+    fn host_set(&mut self, scope: i32, key: String, value: String) -> bool {
+        if self.memory_exceeded {
+            return false;
+        }
+        let Some(map) = self.map_ref(scope) else {
+            return false;
+        };
+        let old_size = map
+            .get(&key)
+            .map(|old| Self::entry_size(&key, old))
+            .unwrap_or(0);
+        let new_size = Self::entry_size(&key, &value);
+        let Some(new_used) = self
+            .host_used
+            .checked_sub(old_size)
+            .and_then(|used| used.checked_add(new_size))
+        else {
+            self.memory_exceeded = true;
+            return false;
+        };
+        if let Some(limit) = self.host_budget {
+            if new_used > limit {
+                self.memory_exceeded = true;
+                return false;
+            }
+        }
+        let Some(map) = self.map_mut(scope) else {
+            return false;
+        };
+        map.insert(key, value);
+        self.host_used = new_used;
+        true
+    }
+
+    fn host_unset(&mut self, scope: i32, key: &str) -> bool {
+        let Some(map) = self.map_mut(scope) else {
+            return false;
+        };
+        if let Some(old) = map.remove(key) {
+            let old_size = Self::entry_size(key, &old);
+            self.host_used = self.host_used.saturating_sub(old_size);
+        }
+        true
+    }
+
+    fn host_record_assertion(&mut self, json: String) -> bool {
+        if self.memory_exceeded {
+            return false;
+        }
+        // Count the JSON payload plus the parsed AssertionResult/overhead.
+        let size = HOST_ASSERTION_OVERHEAD
+            .saturating_add(json.len())
+            .saturating_add(json.len());
+        let Some(new_used) = self.host_used.checked_add(size) else {
+            self.memory_exceeded = true;
+            return false;
+        };
+        if let Some(limit) = self.host_budget {
+            if new_used > limit {
+                self.memory_exceeded = true;
+                return false;
+            }
+        }
+        self.host_used = new_used;
+        self.assertions_json.push(json);
+        true
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -717,15 +834,26 @@ fn run_in_quickjs(
     response: Option<ScriptResponse>,
     config: &ScriptConfig,
 ) -> WorkerOutput {
-    let host = Rc::new(RefCell::new(HostState {
-        variables,
-        response,
-        assertions_json: Vec::new(),
-    }));
+    let host_budget = if config.memory_limit_bytes > 0 {
+        Some(config.memory_limit_bytes)
+    } else {
+        None
+    };
+    let host = Rc::new(RefCell::new(HostState::new(variables, response, host_budget)));
 
-    let outcome = run_in_context(code, host.clone(), config);
+    let mut outcome = run_in_context(code, host.clone(), config);
 
     let state = host.borrow().clone();
+    if state.memory_exceeded {
+        // Even if the script caught the bridge exception and exited normally,
+        // the host budget violation is still reported as a memory-limit
+        // failure.
+        outcome = Some(RawFailure {
+            kind: ScriptFailureKind::MemoryLimit,
+            message: "脚本超过内存上限（宿主状态预算）".to_string(),
+            call: None,
+        });
+    }
     let assertions = parse_assertions(&state.assertions_json);
     WorkerOutput {
         variables: state.variables,
@@ -827,7 +955,7 @@ fn register_host_functions(ctx: &Ctx<'_>, host: Rc<RefCell<HostState>>) -> rquic
         Function::new(
             ctx.clone(),
             move |scope: i32, key: String, value: String| -> bool {
-                set_host.borrow_mut().variables.host_set(scope, key, value)
+                set_host.borrow_mut().host_set(scope, key, value)
             },
         )?,
     )?;
@@ -836,7 +964,7 @@ fn register_host_functions(ctx: &Ctx<'_>, host: Rc<RefCell<HostState>>) -> rquic
     globals.set(
         "__kp_var_unset",
         Function::new(ctx.clone(), move |scope: i32, key: String| -> bool {
-            unset_host.borrow_mut().variables.host_unset(scope, &key)
+            unset_host.borrow_mut().host_unset(scope, &key)
         })?,
     )?;
 
@@ -851,8 +979,8 @@ fn register_host_functions(ctx: &Ctx<'_>, host: Rc<RefCell<HostState>>) -> rquic
     let assertion_host = host;
     globals.set(
         "__kp_record_assertion",
-        Function::new(ctx.clone(), move |json: String| {
-            assertion_host.borrow_mut().assertions_json.push(json);
+        Function::new(ctx.clone(), move |json: String| -> bool {
+            assertion_host.borrow_mut().host_record_assertion(json)
         })?,
     )?;
 
@@ -940,6 +1068,13 @@ fn value_to_string(ctx: &Ctx<'_>, value: &rquickjs::Value<'_>) -> String {
 
 fn classify_message(raw_message: String) -> RawFailure {
     let lower = raw_message.to_ascii_lowercase();
+    if raw_message.contains(MEMORY_LIMIT_MARKER) {
+        return RawFailure {
+            kind: ScriptFailureKind::MemoryLimit,
+            message: "脚本超过内存上限（宿主状态预算）".to_string(),
+            call: None,
+        };
+    }
     if lower.contains("out of memory")
         || lower.contains("allocation failed")
         || lower.contains("memory limit")
@@ -1029,21 +1164,149 @@ const BOOTSTRAP_JS: &str = r##"
     return error;
   }
 
-  function display(value) {
-    try {
-      const serialized = JSON.stringify(value);
-      if (serialized === undefined) {
-        return String(value);
+  function memoryLimitError(detail) {
+    const suffix = detail === undefined ? "host memory limit exceeded" : String(detail);
+    const error = new Error("KP_MEMORY_LIMIT:" + suffix);
+    error.name = "ScriptMemoryLimitError";
+    return error;
+  }
+
+  function ownEnumerableKeys(value) {
+    if (typeof Reflect !== "undefined" && typeof Reflect.ownKeys === "function") {
+      try {
+        const keys = Reflect.ownKeys(value);
+        const out = [];
+        for (const key of keys) {
+          const descriptor = Object.getOwnPropertyDescriptor(value, key);
+          if (descriptor && descriptor.enumerable) {
+            out.push(key);
+          }
+        }
+        return out;
+      } catch (_) {}
+    }
+    const keys = Object.keys(value);
+    if (typeof Object.getOwnPropertySymbols === "function") {
+      for (const symbol of Object.getOwnPropertySymbols(value)) {
+        const descriptor = Object.getOwnPropertyDescriptor(value, symbol);
+        if (descriptor && descriptor.enumerable) {
+          keys.push(symbol);
+        }
       }
-      return serialized;
-    } catch (_) {
-      try { return String(value); } catch (_) { return "<unprintable>"; }
+    }
+    return keys;
+  }
+
+  function includesKey(keys, key) {
+    for (const existing of keys) {
+      if (existing === key) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function keyLabel(path, key) {
+    return typeof key === "symbol"
+      ? path + "[" + String(key) + "]"
+      : path + "." + String(key);
+  }
+
+  function isRegExpValue(value) {
+    return typeof RegExp !== "undefined" && value instanceof RegExp;
+  }
+
+  function isMapValue(value) {
+    return typeof Map !== "undefined" && value instanceof Map;
+  }
+
+  function isSetValue(value) {
+    return typeof Set !== "undefined" && value instanceof Set;
+  }
+
+  function regexpText(value) {
+    try { return String(value); } catch (_) { return "<regexp>"; }
+  }
+
+  function sanitizeValue(value, seen) {
+    if (value === undefined) {
+      return "<undefined>";
+    }
+    const type = typeof value;
+    if (value === null || type === "string" || type === "boolean") {
+      return value;
+    }
+    if (type === "number") {
+      if (Number.isNaN(value)) {
+        return "<NaN>";
+      }
+      if (!Number.isFinite(value)) {
+        return value > 0 ? "<Infinity>" : "<-Infinity>";
+      }
+      return value;
+    }
+    if (type === "bigint") {
+      return String(value) + "n";
+    }
+    if (type === "symbol") {
+      return String(value);
+    }
+    if (type === "function") {
+      return "<function>";
+    }
+    if (value instanceof Date) {
+      if (typeof value.toISOString === "function") {
+        try { return value.toISOString(); } catch (_) {}
+      }
+      return String(value);
+    }
+    if (isRegExpValue(value)) {
+      return regexpText(value);
+    }
+    if (seen.indexOf(value) >= 0) {
+      return "<circular>";
+    }
+    seen.push(value);
+    try {
+      if (isMapValue(value)) {
+        const entries = [];
+        for (const pair of value.entries()) {
+          entries.push([
+            sanitizeValue(pair[0], seen),
+            sanitizeValue(pair[1], seen)
+          ]);
+        }
+        return { "$type": "Map", "entries": entries };
+      }
+      if (isSetValue(value)) {
+        const values = [];
+        for (const item of value.values()) {
+          values.push(sanitizeValue(item, seen));
+        }
+        return { "$type": "Set", "values": values };
+      }
+      if (Array.isArray(value)) {
+        const out = [];
+        for (let index = 0; index < value.length; index += 1) {
+          out.push(sanitizeValue(value[index], seen));
+        }
+        return out;
+      }
+      const out = {};
+      for (const key of ownEnumerableKeys(value)) {
+        const name = typeof key === "symbol" ? String(key) : key;
+        out[name] = sanitizeValue(value[key], seen);
+      }
+      return out;
+    } finally {
+      seen.pop();
     }
   }
 
   function safeJsonValue(value) {
     try {
-      const serialized = JSON.stringify(value);
+      const sanitized = sanitizeValue(value, []);
+      const serialized = JSON.stringify(sanitized);
       if (serialized === undefined) {
         return null;
       }
@@ -1053,15 +1316,146 @@ const BOOTSTRAP_JS: &str = r##"
     }
   }
 
+  function display(value) {
+    if (value === undefined) {
+      return "undefined";
+    }
+    try {
+      const serialized = JSON.stringify(sanitizeValue(value, []));
+      if (serialized === undefined) {
+        return String(value);
+      }
+      return serialized;
+    } catch (_) {
+      try { return String(value); } catch (_) { return "<unprintable>"; }
+    }
+  }
+
+  function formatDiff(diff) {
+    const expectedText = diff.missingExpected ? "<missing>" : display(diff.expected);
+    const actualText = diff.missingActual ? "<missing>" : display(diff.actual);
+    return diff.path + ": expected " + expectedText + ", actual " + actualText;
+  }
+
   function findDiff(actual, expected, path) {
     if (Object.is(actual, expected)) {
       return null;
     }
-    if (actual instanceof Date && expected instanceof Date) {
-      if (actual.getTime() === expected.getTime()) {
+    if (actual instanceof Date || expected instanceof Date) {
+      if (
+        actual instanceof Date &&
+        expected instanceof Date &&
+        actual.getTime() === expected.getTime()
+      ) {
         return null;
       }
       return { path: path, actual: actual, expected: expected };
+    }
+    if (isRegExpValue(actual) || isRegExpValue(expected)) {
+      if (
+        isRegExpValue(actual) &&
+        isRegExpValue(expected) &&
+        regexpText(actual) === regexpText(expected)
+      ) {
+        return null;
+      }
+      return { path: path, actual: actual, expected: expected };
+    }
+    if (isSetValue(actual) || isSetValue(expected)) {
+      if (!isSetValue(actual) || !isSetValue(expected)) {
+        return { path: path, actual: actual, expected: expected };
+      }
+      const actualValues = Array.from(actual.values());
+      const expectedValues = Array.from(expected.values());
+      const used = [];
+      for (let index = 0; index < expectedValues.length; index += 1) {
+        used.push(false);
+      }
+      for (const item of actualValues) {
+        let matched = false;
+        for (let index = 0; index < expectedValues.length; index += 1) {
+          if (used[index]) {
+            continue;
+          }
+          if (findDiff(item, expectedValues[index], path + "[Set]") === null) {
+            used[index] = true;
+            matched = true;
+            break;
+          }
+        }
+        if (!matched) {
+          let candidateIndex = -1;
+          for (let index = 0; index < used.length; index += 1) {
+            if (!used[index]) {
+              candidateIndex = index;
+              break;
+            }
+          }
+          if (candidateIndex >= 0) {
+            return {
+              path: path + "[Set]",
+              actual: item,
+              expected: expectedValues[candidateIndex]
+            };
+          }
+          return {
+            path: path + "[Set]",
+            actual: item,
+            expected: undefined,
+            missingExpected: true
+          };
+        }
+      }
+      for (let index = 0; index < expectedValues.length; index += 1) {
+        if (!used[index]) {
+          return {
+            path: path + "[Set]",
+            actual: undefined,
+            expected: expectedValues[index],
+            missingActual: true
+          };
+        }
+      }
+      return null;
+    }
+    if (isMapValue(actual) || isMapValue(expected)) {
+      if (!isMapValue(actual) || !isMapValue(expected)) {
+        return { path: path, actual: actual, expected: expected };
+      }
+      const actualEntries = Array.from(actual.entries());
+      const expectedEntries = Array.from(expected.entries());
+      if (actualEntries.length !== expectedEntries.length) {
+        return { path: path, actual: actual, expected: expected };
+      }
+      const used = [];
+      for (let index = 0; index < expectedEntries.length; index += 1) {
+        used.push(false);
+      }
+      for (const pair of actualEntries) {
+        let keyIndex = -1;
+        for (let index = 0; index < expectedEntries.length; index += 1) {
+          if (used[index]) {
+            continue;
+          }
+          if (findDiff(pair[0], expectedEntries[index][0], path + "[Map key]") === null) {
+            keyIndex = index;
+            break;
+          }
+        }
+        if (keyIndex < 0) {
+          return { path: path + "[Map key]", actual: pair[0], expected: expected };
+        }
+        used[keyIndex] = true;
+        const valueDiff = findDiff(
+          pair[1],
+          expectedEntries[keyIndex][1],
+          path + "[Map " + display(pair[0]) + "]"
+        );
+        if (valueDiff !== null) {
+          return valueDiff;
+        }
+      }
+      return null;
     }
     if (typeof actual !== typeof expected) {
       return { path: path, actual: actual, expected: expected };
@@ -1078,28 +1472,82 @@ const BOOTSTRAP_JS: &str = r##"
       const length = Math.max(actual.length, expected.length);
       for (let index = 0; index < length; index += 1) {
         if (index >= actual.length) {
-          return { path: path + "[" + index + "]", actual: undefined, expected: expected[index] };
+          return {
+            path: path + "[" + index + "]",
+            actual: undefined,
+            expected: expected[index],
+            missingActual: true
+          };
         }
         if (index >= expected.length) {
-          return { path: path + "[" + index + "]", actual: actual[index], expected: undefined };
+          return {
+            path: path + "[" + index + "]",
+            actual: actual[index],
+            expected: undefined,
+            missingExpected: true
+          };
         }
         const child = findDiff(actual[index], expected[index], path + "[" + index + "]");
         if (child !== null) {
           return child;
         }
       }
+      const actualKeysForArray = ownEnumerableKeys(actual);
+      const expectedKeysForArray = ownEnumerableKeys(expected);
+      for (const key of actualKeysForArray) {
+        if (!includesKey(expectedKeysForArray, key)) {
+          return {
+            path: keyLabel(path, key),
+            actual: actual[key],
+            expected: undefined,
+            missingExpected: true
+          };
+        }
+      }
+      for (const key of expectedKeysForArray) {
+        if (!includesKey(actualKeysForArray, key)) {
+          return {
+            path: keyLabel(path, key),
+            actual: undefined,
+            expected: expected[key],
+            missingActual: true
+          };
+        }
+      }
       return null;
     }
-    const keys = Array.from(new Set(Object.keys(actual).concat(Object.keys(expected)))).sort();
+    const actualKeys = ownEnumerableKeys(actual);
+    const expectedKeys = ownEnumerableKeys(expected);
+    const keys = actualKeys.slice();
+    for (const key of expectedKeys) {
+      if (!includesKey(keys, key)) {
+        keys.push(key);
+      }
+    }
+    keys.sort((left, right) => {
+      const a = String(left);
+      const b = String(right);
+      return a < b ? -1 : (a > b ? 1 : 0);
+    });
     for (const key of keys) {
-      const hasActual = Object.prototype.hasOwnProperty.call(actual, key);
-      const hasExpected = Object.prototype.hasOwnProperty.call(expected, key);
-      const childPath = path + "." + key;
+      const hasActual = includesKey(actualKeys, key);
+      const hasExpected = includesKey(expectedKeys, key);
+      const childPath = keyLabel(path, key);
       if (!hasActual) {
-        return { path: childPath, actual: undefined, expected: expected[key] };
+        return {
+          path: childPath,
+          actual: undefined,
+          expected: expected[key],
+          missingActual: true
+        };
       }
       if (!hasExpected) {
-        return { path: childPath, actual: actual[key], expected: undefined };
+        return {
+          path: childPath,
+          actual: actual[key],
+          expected: undefined,
+          missingExpected: true
+        };
       }
       const child = findDiff(actual[key], expected[key], childPath);
       if (child !== null) {
@@ -1133,7 +1581,9 @@ const BOOTSTRAP_JS: &str = r##"
     if (record.diff !== undefined && record.diff !== null) {
       out.diff = String(record.diff);
     }
-    hostRecordAssertion(JSON.stringify(out));
+    if (!hostRecordAssertion(JSON.stringify(out))) {
+      throw memoryLimitError("pm.test assertions");
+    }
   }
 
   function strictProxy(target, baseCall) {
@@ -1160,7 +1610,9 @@ const BOOTSTRAP_JS: &str = r##"
       set(key, value) {
         const name = key === undefined || key === null ? "" : String(key);
         const text = value === undefined || value === null ? "" : String(value);
-        hostVarSet(writeScope, name, text);
+        if (!hostVarSet(writeScope, name, text)) {
+          throw memoryLimitError(label + ".set");
+        }
       },
       unset(key) {
         const name = key === undefined || key === null ? "" : String(key);
@@ -1253,8 +1705,7 @@ const BOOTSTRAP_JS: &str = r##"
         if (diff === null) {
           return;
         }
-        const diffText = diff.path + ": expected " + display(diff.expected) +
-          ", actual " + display(diff.actual);
+        const diffText = formatDiff(diff);
         throw assertionError(
           "期望 " + display(actual) + " 深度等于 " + display(expected) + "（" + diffText + "）",
           expected,
@@ -1280,7 +1731,8 @@ const BOOTSTRAP_JS: &str = r##"
       const message = error && error.message !== undefined
         ? String(error.message)
         : String(error);
-      if (message.indexOf("KP_UNSUPPORTED:") === 0) {
+      if (message.indexOf("KP_UNSUPPORTED:") === 0 ||
+          message.indexOf("KP_MEMORY_LIMIT:") === 0) {
         throw error;
       }
       const record = { name: title, passed: false, message: message };

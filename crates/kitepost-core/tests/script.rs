@@ -756,6 +756,187 @@ fn memory_limit_failure_is_reported_and_host_remains_usable() {
 }
 
 #[test]
+fn host_variable_and_assertion_memory_budget_triggers_memory_limit_failure() {
+    let config = ScriptConfig::new(5_000, 2 * 1024 * 1024);
+
+    // Host-side variable storage created through pm.* must be bounded by the
+    // configured memory limit, not only the QuickJS heap.
+    let mut context = ScriptContext::new();
+    let result = run_pre_request_scripts(
+        &[r#"
+            const value = "x".repeat(1024);
+            for (let i = 0; i < 20000; i++) {
+                pm.environment.set("k" + i, value);
+            }
+        "#],
+        &mut context,
+        "Collection / HostMemoryVars",
+        &config,
+    );
+    let failure = result.failure.expect("宿主变量存储超限必须失败");
+    assert_eq!(failure.kind, ScriptFailureKind::MemoryLimit, "{failure:?}");
+    assert_eq!(failure.path, "Collection / HostMemoryVars");
+    assert_eq!(failure.stage, ScriptStage::PreRequest);
+    assert!(!result.passed);
+    assert!(!result.request_should_send);
+    assert!(!context.request_should_send);
+    // Failed memory-limit state is not written back to the caller context.
+    assert!(context.variables.environment.is_empty());
+
+    // Even if the script catches the bridge exception, the latched budget
+    // violation must still be reported as a memory-limit failure.
+    let mut caught_context = ScriptContext::new();
+    let result = run_pre_request_scripts(
+        &[r#"
+            const value = "x".repeat(1024);
+            try {
+                for (let i = 0; i < 20000; i++) {
+                    pm.environment.set("k" + i, value);
+                }
+            } catch (error) {
+                // swallowed by script
+            }
+            pm.variables.set("afterCatch", "not-applied");
+        "#],
+        &mut caught_context,
+        "Collection / HostMemoryCaught",
+        &config,
+    );
+    let failure = result.failure.expect("捕获异常也不能绕过宿主内存上限");
+    assert_eq!(failure.kind, ScriptFailureKind::MemoryLimit, "{failure:?}");
+    assert!(caught_context.variables.environment.is_empty());
+    assert!(caught_context.variables.local.is_empty());
+
+    // Host-side assertion records are also bounded.
+    let mut assertion_context = ScriptContext::new();
+    let result = run_post_response_scripts(
+        &[r#"
+            for (let i = 0; i < 20000; i++) {
+                pm.test("t" + i, () => {});
+            }
+        "#],
+        &mut assertion_context,
+        "Collection / HostMemoryAssertions",
+        &config,
+    );
+    let failure = result.failure.expect("断言记录超限必须失败");
+    assert_eq!(failure.kind, ScriptFailureKind::MemoryLimit, "{failure:?}");
+    assert!(!result.passed);
+    assert!(result.assertions.len() < 20000, "retained {}", result.assertions.len());
+    assert!(result.assertions.len() > 0);
+
+    // Host remains usable after host memory budget failures.
+    let mut next_context = ScriptContext::new();
+    let result = run_pre_request_scripts(
+        &[r#"
+            pm.environment.set("ok", "yes");
+            pm.test("usable", () => { pm.expect(pm.environment.get("ok")).to.eql("yes"); });
+        "#],
+        &mut next_context,
+        "Collection / AfterHostMemory",
+        &config,
+    );
+    assert!(result.failure.is_none(), "failure: {:?}", result.failure);
+    assert!(result.passed, "assertions: {:?}", result.assertions);
+}
+
+#[test]
+fn eql_handles_regexp_set_map_symbol_keys_and_missing_vs_undefined() {
+    let config = ScriptConfig::default();
+    let mut context = ScriptContext::new();
+    let script = r#"
+        const shared = Symbol("k");
+        pm.test("regexp equal", () => { pm.expect(/a/g).to.eql(/a/g); });
+        pm.test("regexp mismatch", () => { pm.expect(/a/).to.eql(/b/); });
+        pm.test("set equal", () => { pm.expect(new Set([1, 2])).to.eql(new Set([2, 1])); });
+        pm.test("set mismatch", () => { pm.expect(new Set([1])).to.eql(new Set([2])); });
+        pm.test("map equal", () => {
+            pm.expect(new Map([["a", 1], ["b", 2]])).to.eql(new Map([["b", 2], ["a", 1]]));
+        });
+        pm.test("map mismatch", () => {
+            pm.expect(new Map([["a", 1]])).to.eql(new Map([["a", 2]]));
+        });
+        pm.test("symbol equal", () => {
+            pm.expect({ a: 1, [shared]: 2 }).to.eql({ a: 1, [shared]: 2 });
+        });
+        pm.test("symbol mismatch", () => {
+            pm.expect({ a: 1, [shared]: 2 }).to.eql({ a: 1, [shared]: 3 });
+        });
+        pm.test("missing key in expected", () => {
+            pm.expect({ a: undefined }).to.eql({});
+        });
+        pm.test("missing key in actual", () => {
+            pm.expect({}).to.eql({ a: undefined });
+        });
+    "#;
+    let result = run_pre_request_scripts(&[script], &mut context, "Collection / Eql", &config);
+    assert!(result.failure.is_none(), "failure: {:?}", result.failure);
+    assert!(!result.passed);
+    assert_eq!(result.assertions.len(), 10);
+
+    assert!(assertion(&result, "regexp equal").passed);
+    let regexp = assertion(&result, "regexp mismatch");
+    assert!(!regexp.passed);
+    assert_eq!(regexp.expected, Some(serde_json::json!("/b/")));
+    assert_eq!(regexp.actual, Some(serde_json::json!("/a/")));
+
+    assert!(assertion(&result, "set equal").passed);
+    let set = assertion(&result, "set mismatch");
+    assert!(!set.passed);
+    let set_diff = set.diff.as_deref().unwrap_or("");
+    assert!(set_diff.contains("expected 2"), "diff: {set_diff}");
+    assert!(set_diff.contains("actual 1"), "diff: {set_diff}");
+    assert_ne!(set.expected, set.actual);
+
+    assert!(assertion(&result, "map equal").passed);
+    let map = assertion(&result, "map mismatch");
+    assert!(!map.passed);
+    let map_diff = map.diff.as_deref().unwrap_or("");
+    assert!(map_diff.contains("expected 2"), "diff: {map_diff}");
+    assert!(map_diff.contains("actual 1"), "diff: {map_diff}");
+    assert_ne!(map.expected, map.actual);
+
+    assert!(assertion(&result, "symbol equal").passed);
+    let symbol = assertion(&result, "symbol mismatch");
+    assert!(!symbol.passed);
+    let symbol_diff = symbol.diff.as_deref().unwrap_or("");
+    assert!(symbol_diff.contains("Symbol(k)"), "diff: {symbol_diff}");
+    assert!(symbol_diff.contains("expected 3"), "diff: {symbol_diff}");
+    assert!(symbol_diff.contains("actual 2"), "diff: {symbol_diff}");
+    assert_ne!(symbol.expected, symbol.actual);
+    assert_eq!(
+        symbol.actual,
+        Some(serde_json::json!({ "a": 1, "Symbol(k)": 2 }))
+    );
+    assert_eq!(
+        symbol.expected,
+        Some(serde_json::json!({ "a": 1, "Symbol(k)": 3 }))
+    );
+
+    let missing_in_expected = assertion(&result, "missing key in expected");
+    assert!(!missing_in_expected.passed);
+    let diff = missing_in_expected.diff.as_deref().unwrap_or("");
+    assert_eq!(diff, "$.a: expected <missing>, actual undefined");
+    assert_eq!(missing_in_expected.expected, Some(serde_json::json!({})));
+    assert_eq!(
+        missing_in_expected.actual,
+        Some(serde_json::json!({ "a": "<undefined>" }))
+    );
+    assert_ne!(missing_in_expected.expected, missing_in_expected.actual);
+
+    let missing_in_actual = assertion(&result, "missing key in actual");
+    assert!(!missing_in_actual.passed);
+    let diff = missing_in_actual.diff.as_deref().unwrap_or("");
+    assert_eq!(diff, "$.a: expected undefined, actual <missing>");
+    assert_eq!(
+        missing_in_actual.expected,
+        Some(serde_json::json!({ "a": "<undefined>" }))
+    );
+    assert_eq!(missing_in_actual.actual, Some(serde_json::json!({})));
+    assert_ne!(missing_in_actual.expected, missing_in_actual.actual);
+}
+
+#[test]
 fn script_without_pm_and_empty_sequences_are_handled() {
     let config = ScriptConfig::default();
     let mut context = ScriptContext::new();
