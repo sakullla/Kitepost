@@ -1,0 +1,12 @@
+[package]
+name = "kitepost-acceptance-tool"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "GPL-3.0-only"
+
+[workspace]
+
+[dependencies]
+kitepost-core = { path = "../../../crates/kitepost-core" }
+serde_json = "1"
