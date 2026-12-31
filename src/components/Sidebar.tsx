@@ -1,0 +1,668 @@
+import { useState } from "react";
+
+import { formatTimestamp } from "../lib";
+import type { Collection, Environment, Folder, HistoryEntry, Item, Request } from "../types";
+import { EnvironmentPanel } from "./EnvironmentPanel";
+
+export type SidebarTab = "collections" | "history" | "environments";
+
+type PendingAction =
+  | { kind: "newCollection" }
+  | { kind: "newFolder"; collectionId: string; parentFolderId: string | null }
+  | { kind: "newRequest"; collectionId: string; parentFolderId: string | null }
+  | { kind: "renameCollection"; collectionId: string; initial: string }
+  | { kind: "renameItem"; collectionId: string; item: Item; initial: string }
+  | { kind: "moveItem"; collectionId: string; item: Item };
+
+interface SidebarProps {
+  activeTab: SidebarTab;
+  onTabChange: (tab: SidebarTab) => void;
+  collections: Collection[];
+  environments: Environment[];
+  activeEnvironmentId: string | null;
+  history: HistoryEntry[];
+  selectedKey: string | null;
+  onOpenRequest: (collection: Collection, request: Request) => void;
+  onSelectCollection: (collection: Collection) => void;
+  onSelectFolder: (collection: Collection, folder: Folder) => void;
+  onCreateCollection: (name: string) => Promise<void>;
+  onRenameCollection: (id: string, name: string) => Promise<void>;
+  onDeleteCollection: (id: string) => Promise<void>;
+  onCreateFolder: (
+    collectionId: string,
+    parentFolderId: string | null,
+    name: string,
+  ) => Promise<void>;
+  onCreateRequest: (
+    collectionId: string,
+    parentFolderId: string | null,
+    name: string,
+  ) => Promise<void>;
+  onRenameItem: (collectionId: string, item: Item, name: string) => Promise<void>;
+  onDuplicateItem: (collectionId: string, itemId: string) => Promise<void>;
+  onMoveItem: (
+    collectionId: string,
+    itemId: string,
+    targetFolderId: string | null,
+  ) => Promise<void>;
+  onDeleteItem: (collectionId: string, item: Item) => Promise<void>;
+  onOpenHistory: (entry: HistoryEntry) => void;
+  onClearHistory: () => Promise<void>;
+  onCreateEnvironment: (name: string) => Promise<void>;
+  onSaveEnvironment: (environment: Environment) => Promise<void>;
+  onDeleteEnvironment: (id: string) => Promise<void>;
+}
+
+function flattenFolders(collection: Collection): { folder: Folder; depth: number }[] {
+  const out: { folder: Folder; depth: number }[] = [];
+  const walk = (items: Item[], depth: number) => {
+    for (const item of items) {
+      if (item.type === "folder") {
+        out.push({ folder: item, depth });
+        walk(item.items, depth + 1);
+      }
+    }
+  };
+  walk(collection.items, 0);
+  return out;
+}
+
+function folderDescendants(folder: Folder): Set<string> {
+  const ids = new Set<string>();
+  const walk = (items: Item[]) => {
+    for (const item of items) {
+      ids.add(item.id);
+      if (item.type === "folder") {
+        walk(item.items);
+      }
+    }
+  };
+  walk(folder.items);
+  return ids;
+}
+
+interface TreeRowProps {
+  collection: Collection;
+  item: Item;
+  depth: number;
+  selectedKey: string | null;
+  collapsed: Set<string>;
+  toggleCollapse: (id: string) => void;
+  onOpenRequest: (collection: Collection, request: Request) => void;
+  onSelectFolder: (collection: Collection, folder: Folder) => void;
+  onAction: (action: PendingAction, initial?: string) => void;
+  onDuplicateItem: (collectionId: string, itemId: string) => Promise<void>;
+  onDeleteItem: (collectionId: string, item: Item) => Promise<void>;
+}
+
+function ItemActionButtons({
+  collection,
+  item,
+  onAction,
+  onDuplicateItem,
+  onDeleteItem,
+}: {
+  collection: Collection;
+  item: Item;
+  onAction: (action: PendingAction, initial?: string) => void;
+  onDuplicateItem: (collectionId: string, itemId: string) => Promise<void>;
+  onDeleteItem: (collectionId: string, item: Item) => Promise<void>;
+}) {
+  return (
+    <span className="item-actions">
+      <button
+        type="button"
+        className="link-button"
+        aria-label={`复制 ${item.name}`}
+        onClick={() => void onDuplicateItem(collection.id, item.id)}
+      >
+        复制
+      </button>
+      <button
+        type="button"
+        className="link-button"
+        aria-label={`重命名 ${item.name}`}
+        onClick={() =>
+          onAction(
+            {
+              kind: "renameItem",
+              collectionId: collection.id,
+              item,
+              initial: item.name,
+            },
+            item.name,
+          )
+        }
+      >
+        重命名
+      </button>
+      <button
+        type="button"
+        className="link-button"
+        aria-label={`移动 ${item.name}`}
+        onClick={() =>
+          onAction({
+            kind: "moveItem",
+            collectionId: collection.id,
+            item,
+          })
+        }
+      >
+        移动
+      </button>
+      <button
+        type="button"
+        className="link-button danger"
+        aria-label={`删除 ${item.name}`}
+        onClick={() => void onDeleteItem(collection.id, item)}
+      >
+        删除
+      </button>
+    </span>
+  );
+}
+
+function TreeRow({
+  collection,
+  item,
+  depth,
+  selectedKey,
+  collapsed,
+  toggleCollapse,
+  onOpenRequest,
+  onSelectFolder,
+  onAction,
+  onDuplicateItem,
+  onDeleteItem,
+}: TreeRowProps) {
+  const indent = { paddingLeft: `${10 + depth * 16}px` };
+  if (item.type === "folder") {
+    const isCollapsed = collapsed.has(item.id);
+    const key = `folder:${item.id}`;
+    return (
+      <li className="tree-node">
+        <div className={`tree-row ${selectedKey === key ? "selected" : ""}`} style={indent}>
+          <button
+            type="button"
+            className="tree-toggle"
+            aria-label={`${isCollapsed ? "展开" : "折叠"} ${item.name}`}
+            onClick={() => toggleCollapse(item.id)}
+          >
+            {isCollapsed ? "▸" : "▾"}
+          </button>
+          <button
+            type="button"
+            className="tree-label folder-label"
+            onClick={() => onSelectFolder(collection, item)}
+          >
+            📁 {item.name}
+          </button>
+          <span className="tree-actions">
+            <button
+              type="button"
+              aria-label={`在文件夹 ${item.name} 新建请求`}
+              title="新建请求"
+              onClick={() =>
+                onAction({
+                  kind: "newRequest",
+                  collectionId: collection.id,
+                  parentFolderId: item.id,
+                })
+              }
+            >
+              ＋
+            </button>
+            <button
+              type="button"
+              aria-label={`在文件夹 ${item.name} 新建文件夹`}
+              title="新建文件夹"
+              onClick={() =>
+                onAction({
+                  kind: "newFolder",
+                  collectionId: collection.id,
+                  parentFolderId: item.id,
+                })
+              }
+            >
+              ＋📁
+            </button>
+          </span>
+        </div>
+        <div className="item-actions-row" style={{ paddingLeft: `${10 + (depth + 1) * 16}px` }}>
+          <ItemActionButtons
+            collection={collection}
+            item={item}
+            onAction={onAction}
+            onDuplicateItem={onDuplicateItem}
+            onDeleteItem={onDeleteItem}
+          />
+        </div>
+        {!isCollapsed && (
+          <ul className="tree-list">
+            {item.items.map((child) => (
+              <TreeRow
+                key={child.id}
+                collection={collection}
+                item={child}
+                depth={depth + 1}
+                selectedKey={selectedKey}
+                collapsed={collapsed}
+                toggleCollapse={toggleCollapse}
+                onOpenRequest={onOpenRequest}
+                onSelectFolder={onSelectFolder}
+                onAction={onAction}
+                onDuplicateItem={onDuplicateItem}
+                onDeleteItem={onDeleteItem}
+              />
+            ))}
+          </ul>
+        )}
+      </li>
+    );
+  }
+
+  const key = `request:${item.id}`;
+  return (
+    <li className="tree-node">
+      <div className={`tree-row ${selectedKey === key ? "selected" : ""}`} style={indent}>
+        <span className="tree-spacer" />
+        <button
+          type="button"
+          className="tree-label request-label"
+          aria-label={`${item.method} ${item.name}`}
+          onClick={() => onOpenRequest(collection, item)}
+        >
+          <span className={`method-tag method-${item.method.toLowerCase()}`}>{item.method}</span>
+          {item.name}
+        </button>
+        <ItemActionButtons
+          collection={collection}
+          item={item}
+          onAction={onAction}
+          onDuplicateItem={onDuplicateItem}
+          onDeleteItem={onDeleteItem}
+        />
+      </div>
+    </li>
+  );
+}
+
+export function Sidebar(props: SidebarProps) {
+  const {
+    activeTab,
+    onTabChange,
+    collections,
+    environments,
+    activeEnvironmentId,
+    history,
+    selectedKey,
+    onOpenRequest,
+    onSelectCollection,
+    onSelectFolder,
+    onCreateCollection,
+    onRenameCollection,
+    onDeleteCollection,
+    onCreateFolder,
+    onCreateRequest,
+    onRenameItem,
+    onDuplicateItem,
+    onMoveItem,
+    onDeleteItem,
+    onOpenHistory,
+    onClearHistory,
+    onCreateEnvironment,
+    onSaveEnvironment,
+    onDeleteEnvironment,
+  } = props;
+
+  const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
+  const [pending, setPending] = useState<PendingAction | null>(null);
+  const [nameInput, setNameInput] = useState("");
+  const [moveTarget, setMoveTarget] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  const toggleCollapse = (id: string) => {
+    setCollapsed((current) => {
+      const next = new Set(current);
+      if (next.has(id)) {
+        next.delete(id);
+      } else {
+        next.add(id);
+      }
+      return next;
+    });
+  };
+
+  const startAction = (action: PendingAction, initial = "") => {
+    setPending(action);
+    setNameInput(initial);
+    setMoveTarget("");
+  };
+
+  const submitPending = async () => {
+    if (!pending || busy) {
+      return;
+    }
+    setBusy(true);
+    try {
+      switch (pending.kind) {
+        case "newCollection":
+          if (nameInput.trim()) {
+            await onCreateCollection(nameInput.trim());
+          }
+          break;
+        case "newFolder":
+          if (nameInput.trim()) {
+            await onCreateFolder(pending.collectionId, pending.parentFolderId, nameInput.trim());
+          }
+          break;
+        case "newRequest":
+          if (nameInput.trim()) {
+            await onCreateRequest(pending.collectionId, pending.parentFolderId, nameInput.trim());
+          }
+          break;
+        case "renameCollection":
+          if (nameInput.trim()) {
+            await onRenameCollection(pending.collectionId, nameInput.trim());
+          }
+          break;
+        case "renameItem":
+          if (nameInput.trim()) {
+            await onRenameItem(pending.collectionId, pending.item, nameInput.trim());
+          }
+          break;
+        case "moveItem":
+          await onMoveItem(
+            pending.collectionId,
+            pending.item.id,
+            moveTarget === "" ? null : moveTarget,
+          );
+          break;
+      }
+      setPending(null);
+      setNameInput("");
+      setMoveTarget("");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const pendingLabel = (() => {
+    if (!pending) {
+      return "";
+    }
+    switch (pending.kind) {
+      case "newCollection":
+        return "新建集合";
+      case "newFolder":
+        return "新建文件夹";
+      case "newRequest":
+        return "新建请求";
+      case "renameCollection":
+        return "重命名集合";
+      case "renameItem":
+        return "重命名条目";
+      case "moveItem":
+        return `移动「${pending.item.name}」到`;
+    }
+  })();
+
+  const moveCollection =
+    pending?.kind === "moveItem"
+      ? collections.find((collection) => collection.id === pending.collectionId) ?? null
+      : null;
+  const moveOptions = (() => {
+    if (!pending || pending.kind !== "moveItem" || !moveCollection) {
+      return [];
+    }
+    const excluded = new Set<string>();
+    if (pending.item.type === "folder") {
+      excluded.add(pending.item.id);
+      for (const id of folderDescendants(pending.item)) {
+        excluded.add(id);
+      }
+    }
+    return flattenFolders(moveCollection).filter(({ folder }) => !excluded.has(folder.id));
+  })();
+
+  return (
+    <aside className="sidebar">
+      <div className="sidebar-tabs" role="tablist" aria-label="工作区导航">
+        {(
+          [
+            ["collections", "集合"],
+            ["history", "历史"],
+            ["environments", "环境"],
+          ] as [SidebarTab, string][]
+        ).map(([tab, label]) => (
+          <button
+            key={tab}
+            type="button"
+            role="tab"
+            aria-selected={activeTab === tab}
+            className={`sidebar-tab ${activeTab === tab ? "active" : ""}`}
+            onClick={() => onTabChange(tab)}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+
+      {activeTab === "collections" && (
+        <div className="sidebar-content" role="tabpanel" aria-label="集合">
+          <div className="sidebar-toolbar">
+            <button
+              type="button"
+              className="primary-button small"
+              onClick={() => startAction({ kind: "newCollection" })}
+            >
+              新建集合
+            </button>
+          </div>
+
+          {pending && (
+            <form
+              className="inline-form"
+              onSubmit={(event) => {
+                event.preventDefault();
+                void submitPending();
+              }}
+            >
+              <label className="inline-form-label">{pendingLabel}</label>
+              {pending.kind === "moveItem" ? (
+                <select
+                  aria-label="目标文件夹"
+                  value={moveTarget}
+                  onChange={(event) => setMoveTarget(event.target.value)}
+                >
+                  <option value="">根目录</option>
+                  {moveOptions.map(({ folder, depth }) => (
+                    <option key={folder.id} value={folder.id}>
+                      {`${"　".repeat(depth)}${folder.name}`}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <input
+                  autoFocus
+                  aria-label="名称输入"
+                  value={nameInput}
+                  placeholder="名称"
+                  onChange={(event) => setNameInput(event.target.value)}
+                />
+              )}
+              <div className="button-row">
+                <button type="submit" className="primary-button small" disabled={busy}>
+                  确定
+                </button>
+                <button
+                  type="button"
+                  className="secondary-button small"
+                  onClick={() => setPending(null)}
+                >
+                  取消
+                </button>
+              </div>
+            </form>
+          )}
+
+          {collections.length === 0 && <p className="muted">暂无集合，点击“新建集合”开始。</p>}
+
+          <ul className="collection-tree">
+            {collections.map((collection) => {
+              const isCollapsed = collapsed.has(collection.id);
+              return (
+                <li key={collection.id} className="collection-node">
+                  <div
+                    className={`tree-row collection-row ${
+                      selectedKey === `collection:${collection.id}` ? "selected" : ""
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      className="tree-toggle"
+                      aria-label={`${isCollapsed ? "展开" : "折叠"}集合 ${collection.name}`}
+                      onClick={() => toggleCollapse(collection.id)}
+                    >
+                      {isCollapsed ? "▸" : "▾"}
+                    </button>
+                    <button
+                      type="button"
+                      className="tree-label collection-label"
+                      onClick={() => onSelectCollection(collection)}
+                    >
+                      📦 {collection.name}
+                    </button>
+                    <span className="tree-actions">
+                      <button
+                        type="button"
+                        aria-label={`在 ${collection.name} 新建请求`}
+                        title="新建请求"
+                        onClick={() =>
+                          startAction({
+                            kind: "newRequest",
+                            collectionId: collection.id,
+                            parentFolderId: null,
+                          })
+                        }
+                      >
+                        ＋
+                      </button>
+                      <button
+                        type="button"
+                        aria-label={`在 ${collection.name} 新建文件夹`}
+                        title="新建文件夹"
+                        onClick={() =>
+                          startAction({
+                            kind: "newFolder",
+                            collectionId: collection.id,
+                            parentFolderId: null,
+                          })
+                        }
+                      >
+                        ＋📁
+                      </button>
+                      <button
+                        type="button"
+                        className="link-button"
+                        aria-label={`重命名集合 ${collection.name}`}
+                        onClick={() =>
+                          startAction(
+                            {
+                              kind: "renameCollection",
+                              collectionId: collection.id,
+                              initial: collection.name,
+                            },
+                            collection.name,
+                          )
+                        }
+                      >
+                        重命名
+                      </button>
+                      <button
+                        type="button"
+                        className="link-button danger"
+                        aria-label={`删除集合 ${collection.name}`}
+                        onClick={() => void onDeleteCollection(collection.id)}
+                      >
+                        删除
+                      </button>
+                    </span>
+                  </div>
+
+                  {!isCollapsed && (
+                    <ul className="tree-list collection-items">
+                      {collection.items.map((item) => (
+                        <TreeRow
+                          key={item.id}
+                          collection={collection}
+                          item={item}
+                          depth={1}
+                          selectedKey={selectedKey}
+                          collapsed={collapsed}
+                          toggleCollapse={toggleCollapse}
+                          onOpenRequest={onOpenRequest}
+                          onSelectFolder={onSelectFolder}
+                          onAction={(action, initial) => startAction(action, initial)}
+                          onDuplicateItem={onDuplicateItem}
+                          onDeleteItem={onDeleteItem}
+                        />
+                      ))}
+                    </ul>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+      )}
+
+      {activeTab === "history" && (
+        <div className="sidebar-content" role="tabpanel" aria-label="历史">
+          <div className="sidebar-toolbar">
+            <button
+              type="button"
+              className="secondary-button small danger-outline"
+              onClick={() => void onClearHistory()}
+            >
+              清空历史
+            </button>
+          </div>
+          {history.length === 0 && <p className="muted">暂无历史记录</p>}
+          <ul className="history-list">
+            {[...history]
+              .sort((a, b) => b.sent_at_ms - a.sent_at_ms)
+              .map((entry) => (
+                <li key={entry.id}>
+                  <button
+                    type="button"
+                    className="history-item"
+                    onClick={() => onOpenHistory(entry)}
+                  >
+                    <span className={`method-tag method-${entry.request.method.toLowerCase()}`}>
+                      {entry.request.method}
+                    </span>
+                    <span className="history-path">{entry.request_path}</span>
+                    <span className="history-meta">
+                      {entry.status_code ? `状态 ${entry.status_code} · ` : ""}
+                      {formatTimestamp(entry.sent_at_ms)}
+                    </span>
+                  </button>
+                </li>
+              ))}
+          </ul>
+        </div>
+      )}
+
+      {activeTab === "environments" && (
+        <EnvironmentPanel
+          environments={environments}
+          activeEnvironmentId={activeEnvironmentId}
+          onCreate={onCreateEnvironment}
+          onSave={onSaveEnvironment}
+          onDelete={onDeleteEnvironment}
+        />
+      )}
+    </aside>
+  );
+}
