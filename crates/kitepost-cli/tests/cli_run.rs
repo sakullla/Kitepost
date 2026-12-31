@@ -206,6 +206,12 @@ fn handle_connection(mut stream: TcpStream, requests: &Arc<Mutex<Vec<RecordedReq
                 json!({"error": "unauthorized"}).to_string(),
             )
         }
+    } else if path == "/brace-token" && method == "GET" {
+        (
+            "HTTP/1.1 200 OK".to_string(),
+            vec![("Content-Type".to_string(), "application/json".to_string())],
+            json!({"token": "sec{{ret}}val-UNIQUE-991"}).to_string(),
+        )
     } else if path == "/secure" && method == "GET" {
         if header_value("x-api-key") == "runtime-injected-secret-XYZ" {
             (
@@ -869,6 +875,169 @@ fn cli_folder_filter_runs_only_selected_subtree() {
     let recorded = server.recorded();
     assert_eq!(recorded.len(), 1);
     assert_eq!(recorded[0].path, "/echo");
+}
+
+#[test]
+fn cli_script_written_secret_with_braces_is_redacted_in_report() {
+    // Regression: a secret value that merely contains braces (for example
+    // `sec{{ret}}val-UNIQUE-991`, written into a secret-flagged variable by a
+    // response script) must still be registered with the redactor. It is a
+    // literal secret, not a pure `{{variable}}` reference.
+    let server = StdServer::start();
+    let secret_value = "sec{{ret}}val-UNIQUE-991";
+    let mut collection = Collection::new("Brace Secret");
+    let mut request = Request::new("Brace", HttpMethod::Get, "{{baseUrl}}/brace-token");
+    request.scripts.push_post_response(
+        "pm.environment.set('token', pm.response.json().token);\npm.test('brace secret mismatch', function () { pm.expect(pm.environment.get('token')).to.eql('expected-other'); });",
+    );
+    collection.items.push(Item::Request(request));
+
+    let mut environment = Environment::new("Dev");
+    environment
+        .variables
+        .push(Variable::new("baseUrl", server.base_url()));
+    environment
+        .variables
+        .push(Variable::new("token", "").secret());
+
+    let mut workspace = new_workspace();
+    workspace.workspace.save_collection(collection).unwrap();
+    workspace
+        .workspace
+        .save_environment(environment)
+        .unwrap();
+
+    let output = run_cli(&run_args(
+        &workspace.dir,
+        "Brace Secret",
+        "Dev",
+        &["--report", "json"],
+    ));
+    assert_eq!(exit_code(&output), 1, "stderr:\n{}", stderr_text(&output));
+    let stdout = stdout_text(&output);
+    let stderr = stderr_text(&output);
+    assert!(
+        !stdout.contains(secret_value),
+        "report leaked brace secret:\n{stdout}"
+    );
+    assert!(!stderr.contains(secret_value), "stderr leaked brace secret:\n{stderr}");
+    let value = parse_json_stdout(&output);
+    assert_eq!(value["exit_code"], 1);
+    let assertions = value["requests"][0]["assertions"].as_array().unwrap();
+    assert_eq!(assertions.len(), 1);
+    assert_eq!(assertions[0]["passed"], false);
+    assert_eq!(assertions[0]["actual"], kitepost_core::REDACTED_PLACEHOLDER);
+    for field in ["message", "diff"] {
+        if let Some(text) = assertions[0][field].as_str() {
+            assert!(!text.contains(secret_value), "{field} leaked: {text}");
+        }
+    }
+    assert!(stdout.contains(kitepost_core::REDACTED_PLACEHOLDER), "{stdout}");
+    assert!(scan_dir_for(&workspace.dir.join("history"), secret_value).is_empty());
+
+    // Text report is redacted as well.
+    let output = run_cli(&run_args(
+        &workspace.dir,
+        "Brace Secret",
+        "Dev",
+        &["--report", "text"],
+    ));
+    let stdout = stdout_text(&output);
+    assert_eq!(exit_code(&output), 1);
+    assert!(!stdout.contains(secret_value), "text report leaked:\n{stdout}");
+    assert!(stdout.contains(kitepost_core::REDACTED_PLACEHOLDER), "{stdout}");
+}
+
+#[test]
+fn cli_secret_variable_with_template_reference_keeps_history_references() {
+    // Regression: a secret-flagged variable whose value is itself a pure
+    // `{{token}}` reference (supported by the model/export) must not register
+    // the literal reference as a secret, otherwise other requests' URL/header/
+    // body references get replaced by the redaction placeholder in history.
+    let server = StdServer::start();
+    let mut collection = Collection::new("Ref Secret");
+    let mut request = Request::new(
+        "RefReq",
+        HttpMethod::Get,
+        "{{baseUrl}}/echo?access_token={{token}}",
+    );
+    request
+        .headers
+        .push(Param::new("Authorization", "Bearer {{token}}"));
+    request.body = RequestBody::Raw {
+        content_type: "application/json".to_string(),
+        text: r#"{"token":"{{token}}"}"#.to_string(),
+    };
+    collection.items.push(Item::Request(request));
+
+    let mut environment = Environment::new("Dev");
+    environment
+        .variables
+        .push(Variable::new("baseUrl", server.base_url()));
+    environment.variables.push(Variable::new("token", "abc"));
+    environment
+        .variables
+        .push(Variable::new("ref", "{{token}}").secret());
+
+    let mut workspace = new_workspace();
+    workspace.workspace.save_collection(collection).unwrap();
+    workspace
+        .workspace
+        .save_environment(environment)
+        .unwrap();
+
+    let output = run_cli(&run_args(
+        &workspace.dir,
+        "Ref Secret",
+        "Dev",
+        &["--report", "json"],
+    ));
+    assert_eq!(exit_code(&output), 0, "stderr:\n{}", stderr_text(&output));
+    let stdout = stdout_text(&output);
+    assert!(!stdout.contains(kitepost_core::REDACTED_PLACEHOLDER), "{stdout}");
+    let value = parse_json_stdout(&output);
+    assert_eq!(value["exit_code"], 0);
+    assert_eq!(value["summary"]["passed"], 1);
+
+    // The actual request still resolved `{{token}}` to its value.
+    let recorded = server.recorded();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].header("authorization"), Some("Bearer abc"));
+    assert_eq!(recorded[0].body, r#"{"token":"abc"}"#);
+
+    // History keeps the URL/header/body references intact.
+    let history = history_files(&workspace.dir);
+    assert_eq!(history.len(), 1);
+    let text = fs::read_to_string(&history[0]).unwrap();
+    assert!(text.contains("{{token}}"), "history lost reference: {text}");
+    assert!(
+        !text.contains(kitepost_core::REDACTED_PLACEHOLDER),
+        "history was wrongly redacted: {text}"
+    );
+    let entry: Value = serde_json::from_str(&text).unwrap();
+    let request = &entry["request"];
+    assert!(
+        request["url"]
+            .as_str()
+            .unwrap()
+            .contains("access_token={{token}}"),
+        "url: {}",
+        request["url"]
+    );
+    let headers = request["headers"].as_array().unwrap();
+    assert_eq!(headers[0]["value"], "Bearer {{token}}");
+    assert_eq!(request["body"]["text"], r#"{"token":"{{token}}"}"#);
+
+    // The secret-flagged reference variable itself stays in the environment.
+    let reopened = Workspace::open(&workspace.dir).unwrap();
+    let env = reopened.environment_by_name("Dev").unwrap();
+    let ref_var = env
+        .variables
+        .iter()
+        .find(|variable| variable.key == "ref")
+        .expect("ref variable");
+    assert!(ref_var.secret);
+    assert_eq!(ref_var.value, "{{token}}");
 }
 
 #[test]

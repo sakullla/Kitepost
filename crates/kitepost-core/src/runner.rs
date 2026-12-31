@@ -25,14 +25,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
 
-use crate::auth::{register_auth_secrets, resolve_auth};
+use crate::auth::resolve_auth;
 use crate::error::{ErrorKind, KitepostError, Result};
 use crate::http::{prepare_request, send_prepared, CancelToken, HttpResponse, SendOptions};
 use crate::model::{
     Auth, Collection, Environment, Folder, HistoryEntry, HttpMethod, Item, Request, ScriptStage,
     Variable,
 };
-use crate::redact::Redactor;
+use crate::redact::{is_variable_reference, Redactor};
 use crate::script::{
     collect_scripts_for_layers, run_post_response_scripts, run_pre_request_scripts,
     AssertionResult, ScriptConfig, ScriptContext, ScriptFailure, ScriptResponse, ScriptVariables,
@@ -756,7 +756,7 @@ impl ExecutionState {
             &ctx.variables.collection_variables,
         ] {
             for (key, value) in map {
-                if self.secret_names.contains(key) && is_literal_secret(value) {
+                if self.secret_names.contains(key) && should_register_secret_value(value) {
                     self.redactor.register_value(value);
                 }
             }
@@ -821,51 +821,44 @@ fn scope_from_variables(variables: &ScriptVariables) -> VariableScope {
     scope
 }
 
-/// A literal credential value that is safe to register with the redactor.
-/// Values that still look like `{{variable}}` templates are references, not
-/// secrets: registering them would scrub the reference text itself from
-/// unrelated report/history fields (for example `Authorization` headers using
-/// the same variable).
-fn is_literal_secret(value: &str) -> bool {
-    !value.is_empty() && !value.contains("{{") && !value.contains("}}")
+/// True for non-empty values that are secret literals rather than pure
+/// `{{variable}}` template references. Braces inside a literal secret (for
+/// example `sec{{ret}}val-UNIQUE-991`) do not make it a reference and must
+/// still be registered for redaction (R11).
+fn should_register_secret_value(value: &str) -> bool {
+    !value.is_empty() && !is_variable_reference(value)
+}
+
+/// Register a credential value carried by an auth configuration.
+///
+/// Pure template references (`{{token}}`) are skipped: their values are only
+/// registered when the referenced variable is secret-flagged or injected at
+/// runtime. Mixed literal/template auth fields register their resolved literal
+/// when possible and fall back to the raw literal value; literal credentials
+/// containing braces are always registered so they cannot leak into reports.
+fn register_auth_secret_value(value: &str, scope: &VariableScope, redactor: &mut Redactor) {
+    if !should_register_secret_value(value) {
+        return;
+    }
+    if value.contains("{{") && value.contains("}}") {
+        if let Ok(resolved) = crate::template::resolve_str(value, scope) {
+            if should_register_secret_value(&resolved) {
+                redactor.register_value(resolved);
+            }
+            return;
+        }
+    }
+    redactor.register_value(value);
 }
 
 /// Register literal credentials carried directly by an auth configuration.
-///
-/// Template references (`{{token}}`) are deliberately skipped: their resolved
-/// values are only registered when the referenced variable is secret-flagged
-/// or injected at runtime. Registering the raw reference here used to put the
-/// literal `{{token}}` into the redactor, which then corrupted history
-/// snapshots of other requests using the same variable reference (R4/R11).
-fn register_literal_auth_secrets(auth: &Auth, redactor: &mut Redactor) {
-    let literal_field = |value: &str| -> String {
-        if is_literal_secret(value) {
-            value.to_string()
-        } else {
-            String::new()
-        }
-    };
-    let literal_auth = match auth {
-        Auth::Inherit => Auth::Inherit,
-        Auth::None => Auth::None,
-        Auth::Basic { username, password } => Auth::Basic {
-            username: username.clone(),
-            password: literal_field(password),
-        },
-        Auth::Bearer { token } => Auth::Bearer {
-            token: literal_field(token),
-        },
-        Auth::ApiKey {
-            location,
-            key,
-            value,
-        } => Auth::ApiKey {
-            location: *location,
-            key: key.clone(),
-            value: literal_field(value),
-        },
-    };
-    register_auth_secrets(&literal_auth, redactor);
+fn register_literal_auth_secrets(auth: &Auth, scope: &VariableScope, redactor: &mut Redactor) {
+    match auth {
+        Auth::Inherit | Auth::None => {}
+        Auth::Basic { password, .. } => register_auth_secret_value(password, scope, redactor),
+        Auth::Bearer { token } => register_auth_secret_value(token, scope, redactor),
+        Auth::ApiKey { value, .. } => register_auth_secret_value(value, scope, redactor),
+    }
 }
 
 /// Redact every string in an assertion result (used for events and reports).
@@ -960,10 +953,10 @@ async fn run_one(
 
         // 2. Template resolution + auth inheritance + request preparation.
         let effective_auth = resolve_auth(collection, &folder_refs, request);
+        let scope = scope_from_variables(&ctx.variables);
         // Only literal auth credentials are registered as secrets; template
         // references must stay readable in history and reports.
-        register_literal_auth_secrets(&effective_auth, &mut state.redactor);
-        let scope = scope_from_variables(&ctx.variables);
+        register_literal_auth_secrets(&effective_auth, &scope, &mut state.redactor);
         let prepared = match prepare_request(request, collection, &folder_refs, &scope) {
             Ok(prepared) => prepared,
             Err(error) => {

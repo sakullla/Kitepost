@@ -42,10 +42,18 @@ impl Redactor {
     }
 
     /// Register a sensitive value. Empty values are ignored so that redaction
-    /// can never insert placeholders between every character.
+    /// can never insert placeholders between every character, and pure
+    /// `{{variable}}` references are never registered because they are
+    /// template references rather than secret literals (registering one would
+    /// corrupt unrelated history/report fields that use the same reference).
+    /// Literal values that merely contain braces (for example
+    /// `prefix{{x}}suffix-secret`) are still registered normally.
     pub fn register_value(&mut self, value: impl AsRef<str>) -> &mut Self {
         let value = value.as_ref();
-        if value.is_empty() || self.secrets.iter().any(|existing| existing == value) {
+        if value.is_empty()
+            || is_variable_reference(value)
+            || self.secrets.iter().any(|existing| existing == value)
+        {
             return self;
         }
         self.secrets.push(value.to_string());
