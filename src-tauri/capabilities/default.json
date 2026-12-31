@@ -3,5 +3,5 @@
   "identifier": "default",
   "description": "Default local window capability for Kitepost",
   "windows": ["main"],
-  "permissions": ["core:default"]
+  "permissions": ["core:default", "dialog:default"]
 }
