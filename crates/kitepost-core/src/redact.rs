@@ -6,7 +6,11 @@
 //! references such as `{{token}}` are never secret values themselves and stay
 //! readable so templates can still be edited.
 
-use percent_encoding::{percent_decode_str, utf8_percent_encode, NON_ALPHANUMERIC};
+use std::collections::BTreeSet;
+
+use percent_encoding::{
+    percent_decode_str, utf8_percent_encode, AsciiSet, CONTROLS, NON_ALPHANUMERIC,
+};
 use serde_json::Value;
 use url::{form_urlencoded, Url};
 
@@ -19,12 +23,32 @@ use crate::model::{
 /// Placeholder substituted for every registered sensitive value.
 pub const REDACTED_PLACEHOLDER: &str = "***REDACTED***";
 
+/// WHATWG URL standard special-query percent-encode set (`http`/`https` query
+/// component): C0 controls + space, `"`, `#`, `<`, `>`, `'`.
+///
+/// Using this set directly with [`utf8_percent_encode`] avoids the `#`
+/// fragment truncation and `\t`/`\r`/`\n` stripping performed by [`Url::parse`].
+const WHATWG_QUERY_ENCODE_SET: &AsciiSet = &CONTROLS
+    .add(b' ')
+    .add(b'"')
+    .add(b'#')
+    .add(b'<')
+    .add(b'>')
+    .add(b'\'');
+
 /// A reusable set of sensitive values.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Redactor {
-    /// Secrets sorted by descending byte length so longer values win when one
-    /// secret is a substring of another.
+    /// All registered secrets (original + derived URL-encoded variants) sorted
+    /// by descending byte length so longer values win when one secret is a
+    /// substring of another.
     secrets: Vec<String>,
+    /// Original (non-derived) sensitive values registered by callers.
+    raw_secrets: BTreeSet<String>,
+    /// Original sensitive values whose URL/form-encoded variants have already
+    /// been generated, keeping [`Self::register_url_encoded_variants_for_existing`]
+    /// strictly idempotent.
+    url_encoded_expanded: BTreeSet<String>,
 }
 
 impl Redactor {
@@ -44,6 +68,36 @@ impl Redactor {
         redactor
     }
 
+    fn insert_secret_entry(&mut self, value: &str) {
+        if value.is_empty()
+            || is_variable_reference(value)
+            || self.secrets.iter().any(|existing| existing == value)
+        {
+            return;
+        }
+        self.secrets.push(value.to_string());
+        self.secrets
+            .sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    }
+
+    fn expand_url_encoded_variants(&mut self, raw: &str) {
+        if !self.url_encoded_expanded.insert(raw.to_string()) {
+            return;
+        }
+        let form_encoded: String = form_urlencoded::byte_serialize(raw.as_bytes()).collect();
+        if form_encoded != raw {
+            self.insert_secret_entry(&form_encoded);
+        }
+        let pct_encoded = utf8_percent_encode(raw, NON_ALPHANUMERIC).to_string();
+        if pct_encoded != raw && pct_encoded != form_encoded {
+            self.insert_secret_entry(&pct_encoded);
+        }
+        let query_encoded = utf8_percent_encode(raw, WHATWG_QUERY_ENCODE_SET).to_string();
+        if query_encoded != raw && query_encoded != form_encoded && query_encoded != pct_encoded {
+            self.insert_secret_entry(&query_encoded);
+        }
+    }
+
     /// Register a sensitive value. Empty values are ignored so that redaction
     /// can never insert placeholders between every character, and pure
     /// `{{variable}}` references are never registered because they are
@@ -53,15 +107,11 @@ impl Redactor {
     /// `prefix{{x}}suffix-secret`) are still registered normally.
     pub fn register_value(&mut self, value: impl AsRef<str>) -> &mut Self {
         let value = value.as_ref();
-        if value.is_empty()
-            || is_variable_reference(value)
-            || self.secrets.iter().any(|existing| existing == value)
-        {
+        if value.is_empty() || is_variable_reference(value) {
             return self;
         }
-        self.secrets.push(value.to_string());
-        self.secrets
-            .sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        self.raw_secrets.insert(value.to_string());
+        self.insert_secret_entry(value);
         self
     }
 
@@ -71,49 +121,47 @@ impl Redactor {
     }
 
     /// Register a sensitive value together with its URL/form-encoded
-    /// representations so secrets containing `+`, `/`, `=`, `@`, spaces, etc.
-    /// are redacted even inside percent-encoded URLs and transport errors.
+    /// representations so secrets containing `+`, `/`, `=`, `@`, `#`, spaces,
+    /// etc. are redacted even inside percent-encoded URLs and transport errors.
     pub fn register_url_encoded_value(&mut self, value: impl AsRef<str>) -> &mut Self {
         let raw = value.as_ref();
         if raw.is_empty() || is_variable_reference(raw) {
             return self;
         }
         self.register_value(raw);
-        let form_encoded: String = form_urlencoded::byte_serialize(raw.as_bytes()).collect();
-        if form_encoded != raw {
-            self.register_value(&form_encoded);
-        }
-        let pct_encoded = utf8_percent_encode(raw, NON_ALPHANUMERIC).to_string();
-        if pct_encoded != raw && pct_encoded != form_encoded {
-            self.register_value(&pct_encoded);
-        }
-        if let Ok(parsed) = Url::parse(&format!("http://localhost/?q={raw}")) {
-            if let Some(query_encoded) = parsed.query().and_then(|q| q.strip_prefix("q=")) {
-                if query_encoded != raw
-                    && query_encoded != form_encoded
-                    && query_encoded != pct_encoded
-                {
-                    self.register_value(query_encoded);
-                }
-            }
-        }
+        self.expand_url_encoded_variants(raw);
         self
     }
 
-    /// Register URL/form-encoded variants for every secret already held by
-    /// this redactor.
+    /// Register URL/form-encoded variants for every original (non-derived)
+    /// secret held by this redactor that has not yet been expanded.
+    ///
+    /// Calling this method repeatedly (for example on each request in a batch)
+    /// is idempotent and never re-encodes already derived `%XX` variants.
     pub fn register_url_encoded_variants_for_existing(&mut self) -> &mut Self {
-        let existing = self.secrets.clone();
-        for secret in existing {
-            self.register_url_encoded_value(&secret);
+        let pending: Vec<String> = self
+            .raw_secrets
+            .iter()
+            .filter(|secret| !self.url_encoded_expanded.contains(*secret))
+            .cloned()
+            .collect();
+        for secret in pending {
+            self.expand_url_encoded_variants(&secret);
         }
         self
     }
 
-    /// Merge all registered secrets from another redactor.
+    /// Merge all registered secrets from another redactor while preserving
+    /// original vs. derived URL-encoded tracking.
     pub fn merge(&mut self, other: &Redactor) -> &mut Self {
         for secret in &other.secrets {
-            self.register_value(secret);
+            self.insert_secret_entry(secret);
+        }
+        for raw in &other.raw_secrets {
+            self.raw_secrets.insert(raw.clone());
+        }
+        for expanded in &other.url_encoded_expanded {
+            self.url_encoded_expanded.insert(expanded.clone());
         }
         self
     }
@@ -178,11 +226,15 @@ impl Redactor {
         if let Some(raw_url) = &proxy.url {
             if let Ok(parsed) = Url::parse(raw_url.trim()) {
                 if let Some(password) = parsed.password() {
-                    self.register_value(password);
                     if let Ok(decoded) = percent_decode_str(password).decode_utf8() {
                         if decoded != password {
                             self.register_value(decoded.as_ref());
+                            self.insert_secret_entry(password);
+                        } else {
+                            self.register_value(password);
                         }
+                    } else {
+                        self.register_value(password);
                     }
                 }
             }

@@ -21,9 +21,10 @@ use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, CONTROLS};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use url::Url;
+use url::{form_urlencoded, Url};
 use uuid::Uuid;
 
 use crate::auth::resolve_auth;
@@ -993,37 +994,170 @@ fn redact_sent_header_value(name: &str, value: &str, redactor: &Redactor) -> Str
     redactor.redact(value)
 }
 
+/// Percent-encode set used when re-encoding a decoded query component after
+/// redaction so delimiter characters (`&`, `#`, `=`, spaces) stay safe while
+/// keeping `***REDACTED***` readable.
+const QUERY_COMPONENT_REENCODE_SET: &AsciiSet = &CONTROLS
+    .add(b' ')
+    .add(b'"')
+    .add(b'#')
+    .add(b'&')
+    .add(b'\'')
+    .add(b'<')
+    .add(b'=')
+    .add(b'>');
+
+const PATH_SEGMENT_REENCODE_SET: &AsciiSet = &QUERY_COMPONENT_REENCODE_SET.add(b'/');
+
+fn decode_form_component(raw: &str) -> String {
+    let plus_as_space = raw.replace('+', " ");
+    percent_decode_str(&plus_as_space)
+        .decode_utf8_lossy()
+        .into_owned()
+}
+
+fn key_matches_secret_keys(raw_key: &str, secret_keys: &HashSet<String>) -> bool {
+    if secret_keys.is_empty() {
+        return false;
+    }
+    if secret_keys.contains(raw_key) {
+        return true;
+    }
+    if let Ok(pct_decoded) = percent_decode_str(raw_key).decode_utf8() {
+        if secret_keys.contains(pct_decoded.as_ref()) {
+            return true;
+        }
+    }
+    secret_keys.contains(&decode_form_component(raw_key))
+}
+
+fn redact_query_component(raw: &str, redactor: &Redactor) -> Option<String> {
+    let redacted_raw = redactor.redact(raw);
+    if redacted_raw != raw {
+        return Some(redacted_raw);
+    }
+    if let Ok(pct_decoded) = percent_decode_str(raw).decode_utf8() {
+        let redacted_pct = redactor.redact(&pct_decoded);
+        if redacted_pct != pct_decoded {
+            return Some(
+                utf8_percent_encode(&redacted_pct, QUERY_COMPONENT_REENCODE_SET).to_string(),
+            );
+        }
+    }
+    let form_decoded = decode_form_component(raw);
+    let redacted_form = redactor.redact(&form_decoded);
+    if redacted_form != form_decoded {
+        let encoded: String = form_urlencoded::byte_serialize(redacted_form.as_bytes()).collect();
+        return Some(encoded);
+    }
+    None
+}
+
 fn redact_url_for_summary(
     raw_url: &str,
     secret_query_keys: &HashSet<String>,
     redactor: &Redactor,
 ) -> String {
-    if let Ok(mut parsed) = Url::parse(raw_url) {
+    // 1. Scrub any literal userinfo password without decoding or re-encoding
+    //    the query string.
+    let pre_redacted = match Url::parse(raw_url) {
+        Ok(mut parsed) if parsed.password().is_some() => {
+            let _ = parsed.set_password(Some(REDACTED_PLACEHOLDER));
+            parsed.to_string()
+        }
+        _ => raw_url.to_string(),
+    };
+
+    // 2. Redact the raw URL first so inline query/path/fragment secrets
+    //    (including Base64 `+`, `/`, `=` and spaces) are matched before any
+    //    `application/x-www-form-urlencoded` decoding turns `+` into space.
+    let redacted_raw = redactor.redact(&pre_redacted);
+
+    // 3. Structural fallback for `secret_query_keys`, userinfo passwords, and
+    //    mixed percent-encoded/form-encoded components.
+    if let Ok(mut parsed) = Url::parse(&redacted_raw) {
         if parsed.password().is_some() {
             let _ = parsed.set_password(Some(REDACTED_PLACEHOLDER));
         }
-        if parsed.query().is_some() {
-            let pairs: Vec<(String, String)> = parsed
-                .query_pairs()
-                .map(|(k, v)| (k.into_owned(), v.into_owned()))
-                .collect();
-            {
-                let mut serializer = parsed.query_pairs_mut();
-                serializer.clear();
-                for (key, value) in pairs {
-                    let safe_key = redactor.redact(&key);
-                    let safe_value = if secret_query_keys.contains(&key) {
-                        REDACTED_PLACEHOLDER.to_string()
-                    } else {
-                        redactor.redact(&value)
+
+        if let Some(raw_query) = parsed.query().map(str::to_string) {
+            let mut effective_secret_keys = secret_query_keys.clone();
+            for key in secret_query_keys {
+                let redacted_key = redactor.redact(key);
+                if redacted_key != *key {
+                    effective_secret_keys.insert(redacted_key);
+                }
+            }
+
+            let mut changed = false;
+            let mut rebuilt_segments = Vec::new();
+            for segment in raw_query.split('&') {
+                if let Some((raw_k, raw_v)) = segment.split_once('=') {
+                    let is_secret_key = key_matches_secret_keys(raw_k, &effective_secret_keys);
+                    let new_k = match redact_query_component(raw_k, redactor) {
+                        Some(updated) => {
+                            changed = true;
+                            updated
+                        }
+                        None => raw_k.to_string(),
                     };
-                    serializer.append_pair(&safe_key, &safe_value);
+                    let new_v = if is_secret_key {
+                        if raw_v != REDACTED_PLACEHOLDER {
+                            changed = true;
+                        }
+                        REDACTED_PLACEHOLDER.to_string()
+                    } else if let Some(updated) = redact_query_component(raw_v, redactor) {
+                        changed = true;
+                        updated
+                    } else {
+                        raw_v.to_string()
+                    };
+                    rebuilt_segments.push(format!("{new_k}={new_v}"));
+                } else if let Some(updated) = redact_query_component(segment, redactor) {
+                    changed = true;
+                    rebuilt_segments.push(updated);
+                } else {
+                    rebuilt_segments.push(segment.to_string());
+                }
+            }
+            if changed {
+                parsed.set_query(Some(&rebuilt_segments.join("&")));
+            }
+        }
+
+        let raw_path = parsed.path().to_string();
+        let mut path_changed = false;
+        let mut rebuilt_path = Vec::new();
+        for seg in raw_path.split('/') {
+            if let Ok(decoded) = percent_decode_str(seg).decode_utf8() {
+                let redacted = redactor.redact(&decoded);
+                if redacted != decoded {
+                    path_changed = true;
+                    rebuilt_path.push(
+                        utf8_percent_encode(&redacted, PATH_SEGMENT_REENCODE_SET).to_string(),
+                    );
+                    continue;
+                }
+            }
+            rebuilt_path.push(seg.to_string());
+        }
+        if path_changed {
+            parsed.set_path(&rebuilt_path.join("/"));
+        }
+
+        if let Some(frag) = parsed.fragment().map(str::to_string) {
+            if let Ok(decoded) = percent_decode_str(&frag).decode_utf8() {
+                let redacted = redactor.redact(&decoded);
+                if redacted != decoded {
+                    parsed.set_fragment(Some(&redacted));
                 }
             }
         }
+
         return redactor.redact(parsed.as_str());
     }
-    redactor.redact(raw_url)
+
+    redacted_raw
 }
 
 fn build_sent_request_summary(
@@ -1158,9 +1292,7 @@ async fn run_one(
         if let RequestBody::UrlEncoded { params } = &request.body {
             register_secret_params(params, &scope, &mut state.redactor, true);
         }
-        state
-            .redactor
-            .register_url_encoded_variants_for_existing();
+        state.redactor.register_url_encoded_variants_for_existing();
         let secret_query_keys = collect_secret_query_keys(request, &effective_auth, &scope);
 
         let prepared = match prepare_request(request, collection, &folder_refs, &scope) {
@@ -1211,6 +1343,7 @@ async fn run_one(
             Ok(outcome) => outcome,
             Err(error) => {
                 state.cookie_jar.register_secrets(&mut state.redactor);
+                state.redactor.register_url_encoded_variants_for_existing();
                 result.sent_request = Some(build_sent_request_summary(
                     prepared.method,
                     &prepared.url,
@@ -1230,6 +1363,7 @@ async fn run_one(
         };
 
         state.cookie_jar.register_secrets(&mut state.redactor);
+        state.redactor.register_url_encoded_variants_for_existing();
         let response = outcome.response;
 
         result.sent_request = Some(build_sent_request_summary(

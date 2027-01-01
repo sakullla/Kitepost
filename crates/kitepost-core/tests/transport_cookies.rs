@@ -338,6 +338,22 @@ where
         .await;
     }
 
+    if path == "/hash-cookie" {
+        return write_http_response(
+            &mut stream,
+            "HTTP/1.1 200 OK",
+            &[
+                ("Content-Type".to_string(), "application/json".to_string()),
+                (
+                    "Set-Cookie".to_string(),
+                    "sid=1#session_token; Path=/; HttpOnly".to_string(),
+                ),
+            ],
+            br#"{"ok":true}"#,
+        )
+        .await;
+    }
+
     if path == "/logout" {
         return write_http_response(
             &mut stream,
@@ -1817,6 +1833,347 @@ async fn url_encoded_secret_query_params_and_query_apikey_are_redacted_in_summar
             special_env_var,
             "env%2Bval",
             "env+val",
+        ] {
+            assert!(
+                !surface.contains(forbidden),
+                "forbidden fragment {forbidden:?} leaked in surface: {surface}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn hash_and_control_char_secrets_never_truncate_and_batch_url_encoding_is_idempotent() {
+    // 1. Direct Redactor checks: `#` and ASCII control characters MUST NOT
+    //    truncate or strip into short prefixes, and repeated
+    //    `register_url_encoded_variants_for_existing()` MUST be idempotent.
+    let mut redactor = Redactor::new();
+    redactor.register_value("P#ssw0rd!2027");
+    redactor.register_value("p#ssword123");
+    redactor.register_value("1#abcdef0123");
+    redactor.register_value("a\tb\nc\rd12345");
+    redactor.register_value("abc+def/ghi=");
+    redactor.register_url_encoded_variants_for_existing();
+
+    let snapshot_after_first = redactor.secrets().to_vec();
+    for forbidden_short in ["P", "p", "1", "abcd12345"] {
+        assert!(
+            !snapshot_after_first.iter().any(|s| s == forbidden_short),
+            "unexpected truncated/stripped secret {forbidden_short:?} in {snapshot_after_first:?}"
+        );
+    }
+    assert_eq!(
+        redactor.redact("http://127.0.0.1:8787/v1/Profile/path"),
+        "http://127.0.0.1:8787/v1/Profile/path"
+    );
+    assert_eq!(redactor.redact("P#ssw0rd!2027"), REDACTED_PLACEHOLDER);
+    assert_eq!(redactor.redact("P%23ssw0rd!2027"), REDACTED_PLACEHOLDER);
+    assert_eq!(redactor.redact("1%23abcdef0123"), REDACTED_PLACEHOLDER);
+    assert_eq!(redactor.redact("abc%2Bdef%2Fghi%3D"), REDACTED_PLACEHOLDER);
+
+    for _ in 0..5 {
+        redactor.register_url_encoded_variants_for_existing();
+    }
+    assert_eq!(
+        redactor.secrets(),
+        snapshot_after_first.as_slice(),
+        "repeated register_url_encoded_variants_for_existing must be idempotent"
+    );
+    assert!(
+        !redactor.secrets().iter().any(|s| s.contains("%25")),
+        "multi-level re-encoding (%25) detected: {:?}",
+        redactor.secrets()
+    );
+
+    // Merging an already-expanded redactor into another redactor must also stay
+    // idempotent without producing `%25` variants.
+    let mut merged = Redactor::new();
+    merged.merge(&redactor);
+    merged.register_url_encoded_variants_for_existing();
+    assert_eq!(merged.secrets(), snapshot_after_first.as_slice());
+
+    // 2. Full batch run with `#`-containing env secret, auth password, proxy
+    //    password, and >=8-byte HttpOnly cookie (`1#session_token`), plus a
+    //    `+`/`/`/`=` secret across multiple sequential requests.
+    let server = LoopbackServer::http().await;
+    let temp = TempDir::new().unwrap();
+    let mut workspace = Workspace::open(temp.path()).unwrap();
+
+    let mut env = Environment::new("HashSecrets");
+    env.variables
+        .push(Variable::new("hashPass", "p#ssword123").secret());
+    env.variables
+        .push(Variable::new("upperHash", "P#ssw0rd!2027").secret());
+    env.variables
+        .push(Variable::new("b64Key", "abc+def/ghi=").secret());
+
+    let mut col = Collection::new("HashBatch");
+    let cookie_req = Request::new("GetHashCookie", HttpMethod::Get, server.url("/hash-cookie"));
+    let profile_url = server.url("/v1/Profile/1");
+    let mut r1 = Request::new("Profile 1", HttpMethod::Get, profile_url.clone());
+    r1.auth = Auth::Basic {
+        username: "alice".to_string(),
+        password: "P#ssw0rd!2027".to_string(),
+    };
+    let r2 = Request::new("Profile 2", HttpMethod::Get, profile_url.clone());
+    let r3 = Request::new("Profile 3", HttpMethod::Get, profile_url.clone());
+    col.items = vec![
+        Item::Request(cookie_req),
+        Item::Request(r1),
+        Item::Request(r2),
+        Item::Request(r3),
+    ];
+    workspace.save_collection(col.clone()).unwrap();
+
+    let mut run_config = RunConfig::default();
+    run_config.http_options.proxy = ProxyConfig {
+        mode: ProxyMode::Direct,
+        url: Some("http://user:1%23proxy_pass@127.0.0.1:8888".to_string()),
+        username: None,
+        password: Some("1#proxy_pass".to_string()),
+        no_proxy: None,
+    };
+
+    let plan = plan_run(&col, None, Some(&env), run_config).unwrap();
+    let report = run_batch(&plan, None).await;
+    assert_eq!(report.summary.passed, 4, "{:?}", report.requests);
+
+    // Every profile request's sent_request.url must stay intact (not mangled by
+    // `"p"`, `"P"`, or `"1"`), and the cookie header must redact `1#session_token`.
+    for req_res in &report.requests[1..] {
+        let sent = req_res.sent_request.as_ref().unwrap();
+        assert_eq!(
+            sent.url, profile_url,
+            "hash secret corrupted sent_request.url: {}",
+            sent.url
+        );
+        let sent_cookie = sent
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("");
+        assert_eq!(sent_cookie, format!("sid={REDACTED_PLACEHOLDER}"));
+    }
+
+    // Batch redactor must not have truncated prefixes or `%25` double-encoding.
+    for forbidden in ["p", "P", "1"] {
+        assert!(
+            !report.redactor.secrets().iter().any(|s| s == forbidden),
+            "batch redactor registered truncated prefix {forbidden:?}: {:?}",
+            report.redactor.secrets()
+        );
+    }
+    assert!(
+        !report.redactor.secrets().iter().any(|s| s.contains("%25")),
+        "batch redactor bloated with %25 variants: {:?}",
+        report.redactor.secrets()
+    );
+
+    // History files and reports keep real URLs intact and leak zero secrets.
+    record_run_history(&mut workspace, &report).unwrap();
+    let mut profile_history_count = 0usize;
+    for entry in fs::read_dir(temp.path().join("history")).unwrap() {
+        let raw = fs::read_to_string(entry.unwrap().path()).unwrap();
+        for secret in [
+            "p#ssword123",
+            "P#ssw0rd!2027",
+            "1#session_token",
+            "1#proxy_pass",
+            "abc+def/ghi=",
+        ] {
+            assert!(!raw.contains(secret), "secret {secret} leaked in history");
+        }
+        if raw.contains("/v1/Profile/1") {
+            profile_history_count += 1;
+            assert!(
+                raw.contains(&profile_url),
+                "history URL corrupted by hash secret: {raw}"
+            );
+        }
+    }
+    assert_eq!(profile_history_count, 3);
+
+    let text_report = render(&report, ReportFormat::Text).unwrap();
+    let json_report = render(&report, ReportFormat::Json).unwrap();
+    assert!(text_report.contains("HTTP 200"), "{text_report}");
+    assert!(!text_report.contains(REDACTED_PLACEHOLDER), "{text_report}");
+    assert!(!json_report.contains(REDACTED_PLACEHOLDER), "{json_report}");
+}
+
+#[tokio::test]
+async fn inline_url_query_secrets_with_plus_slash_equals_space_are_redacted_in_sent_request() {
+    let server = LoopbackServer::http().await;
+    let b64_tok = "abc+def/ghi=";
+    let space_plus_tok = "ab+cd ef";
+
+    let mut env = Environment::new("InlineQuerySecrets");
+    env.variables
+        .push(Variable::new("b64Tok", b64_tok).secret());
+    env.variables
+        .push(Variable::new("spacePlusTok", space_plus_tok).secret());
+
+    let mut col = Collection::new("InlineQueryCol");
+    // Inline query strings directly in `request.url` (empty `request.query`, so
+    // `secret_query_keys` is empty).
+    let req_b64 = Request::new(
+        "Inline Base64",
+        HttpMethod::Get,
+        server.url("/check?tok={{b64Tok}}&plain=keep+me"),
+    );
+    let req_space_plus = Request::new(
+        "Inline Space+Plus",
+        HttpMethod::Get,
+        server.url("/check?tok={{spacePlusTok}}&plain=a/b:c"),
+    );
+    // Redirect target with mixed percent-encoding (`+` and `=` encoded, `/` left raw).
+    let req_mixed_redirect = Request::new(
+        "Mixed Encoded Redirect",
+        HttpMethod::Get,
+        server.url(&format!(
+            "/redirect-to?url={}",
+            server.url("/check?tok=abc%2Bdef/ghi%3D&ok=1")
+        )),
+    );
+    col.items = vec![
+        Item::Request(req_b64),
+        Item::Request(req_space_plus),
+        Item::Request(req_mixed_redirect),
+    ];
+
+    let plan = plan_run(&col, None, Some(&env), RunConfig::default()).unwrap();
+    let report = run_batch(&plan, None).await;
+    assert_eq!(report.summary.passed, 3, "{:?}", report.requests);
+
+    // 1. Inline Base64 token: server received literal `abc+def/ghi=`, while
+    //    sent_request.url completely redacts it and keeps `plain=keep+me`.
+    let body_b64: Value = report.requests[0]
+        .response
+        .as_ref()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert!(
+        body_b64["target"]
+            .as_str()
+            .unwrap_or("")
+            .contains("tok=abc+def/ghi="),
+        "{body_b64}"
+    );
+    let sent_b64 = report.requests[0].sent_request.as_ref().unwrap();
+    for forbidden in [
+        b64_tok,
+        "abc+def",
+        "abc%2Bdef",
+        "def%2Fghi",
+        "def/ghi",
+        "ghi=",
+        "ghi%3D",
+    ] {
+        assert!(
+            !sent_b64.url.contains(forbidden),
+            "forbidden fragment {forbidden:?} leaked in sent_request.url: {}",
+            sent_b64.url
+        );
+    }
+    assert!(
+        sent_b64
+            .url
+            .contains(&format!("tok={REDACTED_PLACEHOLDER}")),
+        "{}",
+        sent_b64.url
+    );
+    assert!(sent_b64.url.contains("plain=keep+me"), "{}", sent_b64.url);
+
+    // 2. Inline `ab+cd ef`: server received `ab+cd%20ef`, while
+    //    sent_request.url completely redacts it and keeps `plain=a/b:c`.
+    let body_sp: Value = report.requests[1]
+        .response
+        .as_ref()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert!(
+        body_sp["target"]
+            .as_str()
+            .unwrap_or("")
+            .contains("tok=ab+cd%20ef"),
+        "{body_sp}"
+    );
+    let sent_sp = report.requests[1].sent_request.as_ref().unwrap();
+    for forbidden in [space_plus_tok, "ab+cd", "ab%2Bcd", "cd%20ef", "cd+ef"] {
+        assert!(
+            !sent_sp.url.contains(forbidden),
+            "forbidden fragment {forbidden:?} leaked in sent_request.url: {}",
+            sent_sp.url
+        );
+    }
+    assert!(
+        sent_sp.url.contains(&format!("tok={REDACTED_PLACEHOLDER}")),
+        "{}",
+        sent_sp.url
+    );
+    assert!(sent_sp.url.contains("plain=a/b:c"), "{}", sent_sp.url);
+
+    // 3. Mixed percent-encoded redirect target: redacted via pure percent-decode fallback.
+    let sent_mixed = report.requests[2].sent_request.as_ref().unwrap();
+    for forbidden in [
+        b64_tok,
+        "abc+def",
+        "abc%2Bdef",
+        "def%2Fghi",
+        "def/ghi",
+        "ghi=",
+        "ghi%3D",
+    ] {
+        assert!(
+            !sent_mixed.url.contains(forbidden),
+            "forbidden fragment {forbidden:?} leaked in mixed redirect sent_request.url: {}",
+            sent_mixed.url
+        );
+    }
+    assert!(
+        sent_mixed
+            .url
+            .contains(&format!("tok={REDACTED_PLACEHOLDER}")),
+        "{}",
+        sent_mixed.url
+    );
+    assert!(sent_mixed.url.contains("ok=1"), "{}", sent_mixed.url);
+
+    // 4. Failed transport send with inline secrets: neither sent_request.url,
+    //    error details, nor rendered reports leak any form.
+    let closed = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let closed_addr = closed.local_addr().unwrap();
+    drop(closed);
+
+    let mut fail_col = Collection::new("FailInlineQuery");
+    fail_col.items.push(Item::Request(Request::new(
+        "Fail Inline",
+        HttpMethod::Get,
+        format!("http://{closed_addr}/unreachable?tok={{{{b64Tok}}}}&sp={{{{spacePlusTok}}}}"),
+    )));
+    let fail_plan = plan_run(&fail_col, None, Some(&env), RunConfig::default()).unwrap();
+    let fail_report = run_batch(&fail_plan, None).await;
+    assert_eq!(fail_report.summary.failed, 1);
+
+    let err_json = serde_json::to_string(&fail_report.requests[0].error).unwrap();
+    let sent_fail_url = &fail_report.requests[0].sent_request.as_ref().unwrap().url;
+    let text_report = render(&fail_report, ReportFormat::Text).unwrap();
+    let json_report = render(&fail_report, ReportFormat::Json).unwrap();
+
+    for surface in [&err_json, sent_fail_url, &text_report, &json_report] {
+        for forbidden in [
+            b64_tok,
+            "abc+def",
+            "abc%2Bdef",
+            "def%2Fghi",
+            "ghi%3D",
+            space_plus_tok,
+            "ab+cd",
+            "ab%2Bcd",
+            "cd%20ef",
+            "cd+ef",
         ] {
             assert!(
                 !surface.contains(forbidden),

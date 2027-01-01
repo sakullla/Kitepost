@@ -3487,4 +3487,41 @@ mod tests {
         });
         assert!(raw.contains("LITERAL-CURL-SECRET"));
     }
+
+    #[test]
+    fn build_request_redactor_handles_hash_secrets_without_corrupting_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::open(dir.path()).unwrap();
+        let mut collection = Collection::new("ProfileApi");
+        let mut request = simple_request(
+            "Profile 1",
+            HttpMethod::Get,
+            "http://127.0.0.1/v1/Profile/1",
+        );
+        request.auth = kitepost_core::model::Auth::Basic {
+            username: "admin".to_string(),
+            password: "P#ssw0rd!2027".to_string(),
+        };
+        collection.items.push(Item::Request(request.clone()));
+
+        let mut env = Environment::new("Dev");
+        env.variables
+            .push(kitepost_core::model::Variable::new("hashSecret", "p#ssword123").secret());
+        env.variables
+            .push(kitepost_core::model::Variable::new("digitHash", "1#abcdef0123").secret());
+
+        let redactor = build_request_redactor(&workspace, &collection, Some(&env), &request);
+        assert_eq!(
+            redactor.redact("ProfileApi / Profile 1"),
+            "ProfileApi / Profile 1"
+        );
+        assert_eq!(
+            redactor.redact("http://127.0.0.1/v1/Profile/1"),
+            "http://127.0.0.1/v1/Profile/1"
+        );
+        assert_eq!(redactor.redact("P#ssw0rd!2027"), REDACTED_PLACEHOLDER);
+        assert_eq!(redactor.redact("P%23ssw0rd!2027"), REDACTED_PLACEHOLDER);
+        assert_eq!(redactor.redact("p#ssword123"), REDACTED_PLACEHOLDER);
+        assert_eq!(redactor.redact("1%23abcdef0123"), REDACTED_PLACEHOLDER);
+    }
 }

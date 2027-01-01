@@ -779,6 +779,7 @@ pub async fn send_prepared_with_cookies(
 
     let mut proxy_redactor = Redactor::new();
     proxy_redactor.register_proxy(&options.proxy);
+    proxy_redactor.register_url_encoded_variants_for_existing();
 
     let client = build_client(options).map_err(|error| error.redacted(&proxy_redactor))?;
     let timeout_ms = prepared
