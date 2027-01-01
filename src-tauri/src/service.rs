@@ -1091,19 +1091,32 @@ impl AppService {
         let workspace = if let Some(saved_dir) = prefs.active_workspace_dir.clone() {
             let candidate = PathBuf::from(&saved_dir);
             if candidate != default_root_path {
-                match Workspace::open(&candidate) {
-                    Ok(ws) => ws,
-                    Err(error) => {
-                        startup_logs.push((
-                            "warn",
-                            format!(
-                                "上次工作区不可用，已回退默认工作区: {}",
-                                error.message
-                            ),
-                        ));
-                        prefs.active_workspace_dir = None;
-                        let _ = save_preferences(&config_dir_path, &prefs);
-                        Workspace::open(&default_root_path)?
+                if !candidate.is_dir() {
+                    startup_logs.push((
+                        "warn",
+                        format!(
+                            "上次工作区目录不存在，已回退默认工作区: {}",
+                            candidate.display()
+                        ),
+                    ));
+                    prefs.active_workspace_dir = None;
+                    let _ = save_preferences(&config_dir_path, &prefs);
+                    Workspace::open(&default_root_path)?
+                } else {
+                    match Workspace::open(&candidate) {
+                        Ok(ws) => ws,
+                        Err(error) => {
+                            startup_logs.push((
+                                "warn",
+                                format!(
+                                    "上次工作区不可用，已回退默认工作区: {}",
+                                    error.message
+                                ),
+                            ));
+                            prefs.active_workspace_dir = None;
+                            let _ = save_preferences(&config_dir_path, &prefs);
+                            Workspace::open(&default_root_path)?
+                        }
                     }
                 }
             } else {
@@ -1230,7 +1243,7 @@ impl AppService {
     /// and target files completely untouched.
     pub fn switch_workspace(&self, path: impl AsRef<Path>) -> Result<WorkspaceSnapshot> {
         let target = path.as_ref();
-        if target.as_os_str().is_empty() {
+        if target.as_os_str().is_empty() || target.to_string_lossy().trim().is_empty() {
             return Err(KitepostError::input("工作区目录路径不能为空"));
         }
         let new_workspace = Workspace::open(target)?;
@@ -4949,6 +4962,73 @@ mod tests {
         assert!(reopened.data_dir_info().is_default);
         assert_eq!(default_snap.collections.len(), 1);
         assert_eq!(default_snap.collections[0].name, "DefaultCol");
+    }
+
+    #[test]
+    fn open_with_config_falls_back_without_recreating_removed_workspace_and_rejects_blank_switch() {
+        let default_dir = tempfile::tempdir().unwrap();
+        let config_dir = tempfile::tempdir().unwrap();
+        let parent_dir = tempfile::tempdir().unwrap();
+        let removed_ws = parent_dir.path().join("removed-workspace");
+        let sink = Arc::new(NoopEventSink);
+
+        let service =
+            AppService::open_with_config(default_dir.path(), config_dir.path(), sink.clone())
+                .unwrap();
+        service
+            .create_collection(CreateCollectionArgs {
+                name: "DefaultSaved".into(),
+                description: None,
+            })
+            .unwrap();
+
+        // Empty or whitespace-only paths must be rejected without touching the active workspace.
+        let empty_err = service
+            .switch_workspace("")
+            .expect_err("empty workspace path rejected");
+        assert_eq!(empty_err.kind, ErrorKind::Input);
+        let blank_err = service
+            .switch_workspace("   \t ")
+            .expect_err("whitespace workspace path rejected");
+        assert_eq!(blank_err.kind, ErrorKind::Input);
+        assert!(service.data_dir_info().is_default);
+        assert_eq!(service.list_collections().len(), 1);
+        assert_eq!(service.list_collections()[0].name, "DefaultSaved");
+
+        // Switch to a custom workspace inside an existing parent, then remove that directory.
+        service.switch_workspace(&removed_ws).unwrap();
+        assert!(removed_ws.is_dir());
+        assert_eq!(
+            service.app_prefs().active_workspace_dir.as_deref(),
+            Some(removed_ws.to_string_lossy().as_ref())
+        );
+        drop(service);
+        std::fs::remove_dir_all(&removed_ws).unwrap();
+        assert!(!removed_ws.exists());
+
+        // Reopening must fall back to default_root, log a warn, clear active_workspace_dir,
+        // and MUST NOT silently recreate the removed custom workspace directory.
+        let reopened =
+            AppService::open_with_config(default_dir.path(), config_dir.path(), sink).unwrap();
+        assert!(
+            !removed_ws.exists(),
+            "removed workspace directory must not be recreated on startup"
+        );
+        assert!(reopened.data_dir_info().is_default);
+        assert_eq!(reopened.app_prefs().active_workspace_dir, None);
+        assert_eq!(reopened.list_collections().len(), 1);
+        assert_eq!(reopened.list_collections()[0].name, "DefaultSaved");
+        assert!(
+            reopened
+                .logs()
+                .iter()
+                .any(|entry| entry.level == "warn" && entry.message.contains("上次工作区目录不存在")),
+            "expected startup warning log, got: {:?}",
+            reopened.logs()
+        );
+        // Persisted preferences.json should also have active_workspace_dir cleared.
+        let persisted = load_preferences(config_dir.path()).unwrap();
+        assert_eq!(persisted.active_workspace_dir, None);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

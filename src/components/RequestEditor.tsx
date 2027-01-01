@@ -43,6 +43,8 @@ function changeBodyType(type: RequestBody["type"]): RequestBody {
       return { type: "url_encoded", params: [] };
     case "multipart":
       return { type: "multipart", parts: [] };
+    case "binary":
+      return { type: "binary", path: "", content_type: null };
   }
 }
 
