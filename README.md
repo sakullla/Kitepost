@@ -2,23 +2,23 @@
 
 Kitepost 是面向个人开发者的本地优先、免登录开源 API 调试与自动化测试工具：
 
-- 桌面端：Tauri 2（Rust）应用壳 + React / TypeScript / Vite / CodeMirror 6 界面，支持浅色/深色/跟随系统主题、多标签页工作台、可拖拽/可切换方向分栏布局与全局命令面板；
-- 核心：`kitepost-core`（Rust）承载数据模型、变量模板、鉴权继承、HTTP/HTTPS 传输选项（重定向/TLS 校验/系统与自定义代理含 SOCKS5）、RFC 6265 Cookie Jar、QuickJS 脚本与断言、Postman v2.1 与 OpenAPI 3.x/Swagger 2.0 导入、6 语言代码片段生成、批量运行、统一脱敏与报告；
-- 命令行：`kitepost`（`kitepost-cli`）复用同一 `kitepost-core` 管线，可在无登录、无交互终端中运行集合、覆盖传输选项并输出文本/JSON 报告；
+- 桌面端：Tauri 2（Rust）应用壳 + React / TypeScript / Vite / CodeMirror 6 + `lucide-react` 矢量图标界面，采用「左侧活动栏 + 极简顶栏 + 多标签工作台 + 底部状态栏」四段式现代极简布局，提供 5 套精选主题（Porcelain / Obsidian / Nord / Tokyo Night / Catppuccin）与舒适/紧凑密度、标签拖拽排序/固定与重启会话恢复、内联 `{{变量}}` 高亮与全局命令面板；
+- 核心：`kitepost-core`（Rust）承载数据模型、变量模板与 9 项内置动态变量（`{{$uuid}}`、`{{$timestamp}}` 等）、URL `:param` 路径参数、鉴权继承、HTTP/HTTPS 传输选项（重定向/TLS 校验/系统与自定义代理含 SOCKS5）、RFC 6265 Cookie Jar、全链路请求时间线、QuickJS 脚本与断言、Postman v2.1 / OpenAPI 3.x / Swagger 2.0 / Insomnia v4 / HAR 1.2 导入与自动格式嗅探、脱敏 Markdown API 文档导出、6 语言代码片段生成、自主 WebDAV 工作区同步（可选 Argon2id + AES-256-GCM 端到端加密与三方冲突裁决）、批量运行、统一脱敏与报告；
+- 命令行：`kitepost`（`kitepost-cli`）复用同一 `kitepost-core` 管线，可在无登录、无交互终端中运行集合（含路径参数与动态变量）、覆盖传输选项并输出文本/JSON 报告；
 - 数据：可读的本地 JSON 工作区目录（支持多本地工作区切换），桌面端与 CLI 共用同一目录格式；
 - 许可证：GNU General Public License v3（SPDX：`GPL-3.0-only`，见 [`LICENSE`](LICENSE)）。
 
-需求与演进文档见 `docs/requirements/2026-12-31-Postman开源替代.md` 与 `docs/requirements/2027-01-01-产品体验升级与能力补齐.md`。
+需求与演进文档见 `docs/requirements/2026-12-31-Postman开源替代.md`、`docs/requirements/2027-01-01-产品体验升级与能力补齐.md` 与 `docs/requirements/2027-01-01-现代UI重塑与深度能力升级.md`。
 
 ## 范围边界
 
 本仓库**不包含**以下能力，也未实现相关入口或依赖：
 
-- 账号体系、登录/注册、云同步、团队权限、自托管协作平台、独立 Web 端、移动端；
+- 账号体系、登录/注册、官方托管云同步、团队权限、自托管协作平台、独立 Web 端、移动端（多设备同步仅提供默认关闭、用户自主配置的 WebDAV 工作区同步）；
 - GraphQL、WebSocket、gRPC、SSE 专用调试功能（HTTP/HTTPS 请求模型仍可调用返回这些内容的接口，但不提供专用协议编辑器）；
 - 将工作区本地存储破坏性重构为非 JSON 格式（继续保持既有 JSON 目录格式，确保桌面端与 CLI 零迁移兼容）；
 - 完整 Postman 沙箱或全部 Postman 扩展脚本 API（只实现既有 `pm.*` 兼容基线）；
-- 遥测、崩溃上报、自动更新检查、云端代理中转或内置 AI；除用户主动发起的请求与本地文件/回环操作外不进行网络访问。
+- 遥测、崩溃上报、自动更新检查、云端代理中转或内置 AI；除用户主动发起的 HTTP 请求与显式开启的 WebDAV 同步外不进行任何网络访问。
 
 ## 目录结构
 
@@ -87,15 +87,15 @@ git push origin v0.1.0
 
 ### 主要能力
 
-- **主题、多标签与分栏布局**　支持「浅色 / 深色 / 跟随系统」主题切换并持久化；侧栏宽度与请求/响应分栏比例支持拖拽缩放及左右/上下一键切换；关闭含未保存修改的标签页会弹出确认提示，支持中键与右键批量关闭。
-- **全局命令面板**　按 `Ctrl/⌘ + K` 唤起，支持中英文模糊搜索跳转任意请求/文件夹、快速切换活动环境、切换主题/布局以及打开设置、导入/导出、cURL 导入与 Cookie 管理器。
-- **请求构建与 CodeMirror 6 编辑器**　Raw 请求体与前置/响应脚本集成 CodeMirror 6（支持 JSON / JavaScript / XML / HTML / 纯文本语法高亮、行号、折叠、查找与主题联动）；无损 JSON 格式化保留大整数与重复键；脚本编辑器支持一键插入常用 `pm.*` 片段。URL 与 Query 参数表双向同步并保留禁用行与 `{{变量}}`；URL 栏粘贴 `curl ` 命令自动提示一键导入；参数/请求头支持表格与 Bulk Edit 批量文本切换、常见 Header 补全与行顺序调整；支持 `binary` 本地文件请求体与 Auth 密码/Token 显隐切换。
-- **变量智能提示与独立环境管理**　在 URL、参数、请求头、请求体与鉴权输入框中高亮区分已定义与缺失的 `{{变量}}`，输入 `{{` 提供作用域补全，悬停预览显示来源与值（敏感变量严格脱敏，绝不暴露明文），缺失变量支持一键跳转补充。环境变量编辑迁移至主区宽敞标签页，支持搜索筛选、批量编辑、复制环境与切走自动重遮罩；顶栏提供当前环境只读变量快查。
-- **响应 6 标签页与富媒体预览**　响应区包含顶部状态摘要栏与 6 个标签页：`正文`（CodeMirror 只读高亮/折叠/换行/查找、图片内联预览、沙箱化 HTML 静态预览、超过 2 MiB 自动截断保护并支持查看完整文本或保存原始字节）、`响应头`、`Cookie`、`断言`（支持全部/仅失败筛选）、`脚本与错误`、`请求详情`（展示脱敏后的实际方法、最终 URL 与请求头）。响应原始字节仅暂存内存并随标签释放，绝不写入 `history/`。
-- **集合组织、工作区设置与多本地工作区**　侧栏集合树支持同集合内拖拽移动/排序（自动阻止拖入自身子树）、右键菜单、全部展开/折叠、HTTP 方法过滤与历史状态码区间过滤。顶部「设置」面板提供工作区默认超时、重定向、TLS 校验、代理、Cookie 策略、外观与布局偏好、目录复制/系统打开、多本地工作区切换与脱敏诊断日志查看。
+- **现代视觉体系、多主题与四段式工作台**　支持「跟随系统 / 浅色 / 深色」与 5 套精选配色方案（`Porcelain`、`Obsidian`、`Nord`、`Tokyo Night`、`Catppuccin`）、舒适/紧凑界面密度与编辑器字号调节，切换即时生效、零闪烁持久化并同步联动 CodeMirror 语法高亮；统一采用 `lucide-react` 矢量图标与键盘无障碍定制下拉/弹出菜单/Toast 浮层。主界面采用「48px 左侧活动栏 + 极简顶栏 + 多标签工作台 + 底部状态栏」结构，标签页支持拖拽排序、固定/取消固定防误关、复制标签与按工作区自动记忆/重启恢复会话；空标签态展示快速开始欢迎工作台。
+- **全局命令面板**　按 `Ctrl/⌘ + K` 唤起，支持中英文模糊搜索跳转任意请求/文件夹、快速切换活动环境、切换主题/预设/密度/布局以及打开设置、导入/导出、cURL 导入、WebDAV 同步与 Cookie 管理器。
+- **现代请求工坊、路径参数与内置动态变量**　请求顶部采用单行面包屑（点击内联重命名）+ 紧凑图标栏（保存、有改动时一键撤销/还原修改、代码片段、Markdown 说明编辑与零 XSS 预览）；临时请求保存弹出目标集合/文件夹选择窗。下方为一体式胶囊请求栏（语义色 Method + URL + 发送/取消），URL 栏粘贴 `curl ` 自动提示一键导入。URL、参数、请求头、鉴权与请求体支持**输入框内联 `{{变量}}` 高亮**（已解析 / 敏感 / 缺失 / 动态变量四态）、安全悬停预览（敏感值严格脱敏）与分组 `{{` 自动补全。原生支持 URL `:param` 路径参数自动识别、分区编辑与路径段安全编码，以及 9 项零脚本内置动态变量（`{{$uuid}}`、`{{$guid}}`、`{{$timestamp}}`、`{{$timestampMs}}`、`{{$isoTimestamp}}`、`{{$randomInt}}`、`{{$randomString}}`、`{{$randomEmail}}`、`{{$randomBoolean}}`）。键值对编辑器支持无摩擦幽灵空行自动追加、拖拽排序、常见 Header 补全与 Bulk Edit；CodeMirror 6 编辑器支持 Flex 自适应全高填充，无固定高度截断。
+- **响应深度调试与全链路请求时间线**　响应区包含顶部状态摘要栏（含响应头/体体积细分与一键最大化聚焦开关）与 7 个标签页：`正文`（CodeMirror 只读高亮/折叠/换行/查找、JSONPath 实时过滤与命中计数、JSON 树形视图一键复制路径/复制值/提取到环境变量/追加 `pm.test` 断言、图片内联预览、沙箱化 HTML 静态预览、超过 2 MiB 自动截断保护并支持查看完整文本或保存原始字节）、`响应头`、`Cookie`、`断言`（全部/仅失败筛选）、`脚本与错误`、`时间线`（逐跳重定向、脱敏请求头/Cookie 概要、前置/响应脚本耗时与中断现场诊断摘要复制）、`对比`（内存会话保留最近 10 次响应快照，支持并排/行内 Diff 与状态码/耗时/体积变化对比）。响应原始字节与会话快照仅暂存内存并随标签释放，绝不写入 `history/`。
+- **集合组织、按日分组历史与多本地工作区**　侧栏集合树提供层级缩进引导线、悬停快捷 `+` 新建与图标菜单、同集合内拖拽移动/排序（自动阻止拖入自身子树）、全部展开/折叠与 HTTP 方法过滤；历史列表按「今天 / 昨天 / 7 天内 / 更早」分组，支持状态码区间过滤与一键保存为集合请求；环境侧栏与主区宽敞环境标签页联动编辑。
 - **HTTP 传输选项与 Cookie 管理器**　支持工作区默认与单请求覆盖：重定向开关与最大次数、TLS 证书校验开关（默认严格校验，跳过时在界面醒目提示）、系统/直连/自定义代理（HTTP/HTTPS/SOCKS5 与 `no_proxy`，凭据统一脱敏）。内置 RFC 6265 Cookie Jar 支持自动收发与 Cookie 管理器按域增删清，默认仅内存会话保留，可在设置中显式开启持久化至工作区 `cookies.json`。
-- **导入导出与 6 语言代码片段**　支持本地导入 Postman Collection v2.1 / 环境 JSON 以及 OpenAPI 3.0 / 3.1 / Swagger 2.0（JSON 与 YAML，支持按 Tag 或路径分组并展示 `ImportWarning`）。「代码片段」弹窗支持实时生成 cURL、JavaScript (fetch)、Python (requests)、Go (net/http)、Rust (reqwest) 与 HTTP 原始报文 6 种代码，默认保留 `{{变量}}` 并脱敏敏感字面值，显式勾选后才包含明文。
-- **批量运行与报告导出**　支持在顶部按钮或集合/文件夹右键触发批量运行，以可收起抽屉展示进度与结果；支持按全部/仅失败/仅通过筛选、查看响应摘要，并直接导出脱敏后的 Text 或 JSON 报告文件（复用 `kitepost-core::report`）。桌面服务在内存中保留最近 32 份运行报告，重启后清空。
+- **导入导出生态、窗口拖拽直导与 6 语言代码片段**　支持本地导入 Postman Collection v2.1 / 环境 JSON、OpenAPI 3.0 / 3.1 / Swagger 2.0（JSON/YAML）、Insomnia v4（JSON/YAML）以及浏览器 HAR 1.2（`.har`，支持静态资源与噪声头过滤，自动将敏感鉴权头标记为 `secret`）；支持将本地 `.json`/`.yaml`/`.yml`/`.har` 文件直接拖入应用窗口自动嗅探格式确认导入。支持将集合或文件夹导出为结构化、默认严格脱敏的 Markdown API 文档（预览/复制/保存）；「代码片段」弹窗实时生成 cURL、JavaScript (fetch)、Python (requests)、Go (net/http)、Rust (reqwest) 与 HTTP 原始报文 6 种代码（同步处理 `:param` 路径参数编码与默认脱敏）。
+- **自主可控 WebDAV 工作区同步**　默认关闭，未开启时严格保持 100% 离线、零非主动联网。可在设置「同步」页或活动栏/状态栏入口配置自建或兼容 WebDAV 服务（Nextcloud、坚果云、Alist、群晖 NAS 等），尊重工作区代理与 TLS 选项并提供「测试连接」。仅同步 `collections/` 与 `environments/`（明确排除 `history/`、`cookies.json`、`settings.json` 与个人偏好）；推荐开启 Argon2id + AES-256-GCM 端到端加密（E2EE），未开启时默认脱敏上传敏感值。支持双向增量同步、仅拉取、仅推送、可选自动同步及三方哈希并发冲突可视化裁决（保留本地 / 采用远端 / 保留双份）。WebDAV 密码与 E2EE 口令独立存放于本机受限配置（或仅当前会话记住），绝不写入工作区 JSON、绝不上传并纳入统一脱敏。
+- **批量运行与报告导出**　支持在活动栏或集合/文件夹右键触发批量运行，以可收起抽屉展示进度与结果；支持按全部/仅失败/仅通过筛选、查看响应摘要，并直接导出脱敏后的 Text 或 JSON 报告文件（复用 `kitepost-core::report`）。桌面服务在内存中保留最近 32 份运行报告，重启后清空。
 
 ## 环境依赖
 
@@ -196,11 +196,14 @@ node scripts/acceptance.mjs     # 构建 CLI/验收辅助程序并执行离线�
 ```
 
 - 桌面端默认数据目录来自 Tauri `app.path().app_data_dir()`，即系统应用数据目录下标识 `dev.kitepost.app` 的目录（Windows 通常为 `%APPDATA%\dev.kitepost.app`，macOS 通常为 `~/Library/Application Support/dev.kitepost.app`，Linux 通常为 `$XDG_DATA_HOME/dev.kitepost.app` 或 `~/.local/share/dev.kitepost.app`）；也可在界面顶部工作区指示器或「设置」中切换到任意本地目录作为工作区，或一键切回默认工作区。
-- 应用级界面偏好（主题、侧栏宽度、分栏方向与比例、最近工作区路径列表）保存在系统 `app_config_dir()` 下的独立 `preferences.json`，不污染项目工作区目录，便于将项目工作区纳入 Git 管理。
+- 应用级界面偏好与同步元数据保存在系统 `app_config_dir()` 下的独立文件，不污染项目工作区目录，便于将项目工作区纳入 Git 管理：
+  - `preferences.json`：主题模式、配色预设、界面密度、编辑器字号、侧栏与分栏偏好、最近工作区列表及按工作区记录的标签页会话；
+  - `sync-config.json` 与 `sync-state/`：WebDAV 同步远端配置与三方基线状态（不含密码与口令）；
+  - `credentials.json`：本机隔离凭据文件（Unix 权限 `0600` 原子写入，仅在未勾选「仅当前会话记住」时落盘），用于保存 WebDAV 密码与 E2EE 同步口令，绝不写入工作区 JSON 或上传至远端。
 - CLI 使用 `--workspace <dir>`（别名 `--data-dir <dir>`）指向同一目录。
 - 写入采用同目录临时文件 + 原子重命名；损坏文件、非法导入或切换到含损坏 JSON 的工作区目录不会改动已有工作区文件；同名集合/环境默认拒绝覆盖。
 - 清空历史只删除 `history/` 下文件，不影响集合与环境。
-- 桌面端“导入/导出”对话框支持导入 Postman Collection v2.1、环境 JSON 以及 OpenAPI 3.0/3.1 / Swagger 2.0（JSON/YAML）并写入该工作区；CLI 直接读取工作区运行（当前不提供独立 `import` 子命令，导入由桌面端或核心导入器完成）。
+- 桌面端「导入/导出」对话框及窗口拖拽直导支持导入 Postman Collection v2.1、环境 JSON、OpenAPI 3.0/3.1 / Swagger 2.0（JSON/YAML）、Insomnia v4（JSON/YAML）与 HAR 1.2 并写入该工作区，并支持导出脱敏 Markdown API 文档；CLI 直接读取工作区运行（当前不提供独立 `import` 子命令，导入由桌面端或核心导入器完成）。
 
 ## CLI 用法（`kitepost`）
 
@@ -231,8 +234,8 @@ kitepost --help | --version
 
 行为要点：
 
-- 无交互、无登录；按保存顺序串行执行所选集合或文件夹中的请求，默认继承工作区 `settings.json` 中的超时、重定向、TLS、代理与 Cookie 策略，并在单次运行会话内自动传递 Cookie（仅当 `persist_cookies=true` 时才写回 `cookies.json`）；
-- 运行时注入的敏感值与代理密码始终登记到统一脱敏器：终端输出、错误信息、报告文件与写入的历史中不出现该明文；不写回环境的 workspace 文件；
+- 无交互、无登录；按保存顺序串行执行所选集合或文件夹中的请求，自动支持 URL `:param` 路径参数编码与 9 项内置 `{{$...}}` 动态变量单次求值，默认继承工作区 `settings.json` 中的超时、重定向、TLS、代理与 Cookie 策略，并在单次运行会话内自动传递 Cookie（仅当 `persist_cookies=true` 时才写回 `cookies.json`）；
+- 运行时注入的敏感值、含动态变量的敏感参数/请求头以及代理密码始终登记到统一脱敏器：终端输出、错误信息、报告文件与写入的历史中不出现该明文；不写回环境的 workspace 文件；
 - 脚本通过 `pm.environment.set` 修改的环境值只在本次运行内存中生效，CLI 不回写环境文件；
 - 报告包含每个请求的路径、状态、耗时、HTTP 状态、逐条断言、脚本错误（阶段/调用名/原因）与错误分类；`json` 报告附加 `exit_code` 与 `exit_reason`；
 - 支持 Ctrl+C 停止：当前请求被取消，后续请求标记 `not_executed`，退出码按请求失败处理（3）。
@@ -298,13 +301,13 @@ node examples/acceptance/server.mjs --port 8787 --expected-secret ENV_SECRET_PLA
 | `GET /redirect/1` / `GET /redirect/final` | `/redirect/1` 返回 `302` 与 `Location: /redirect/final`；`/redirect/final` 返回 `200 {"reached":"final","ok":true}` |
 | `POST /cookie/login` / `GET /cookie/whoami` | 登录响应下发 `Set-Cookie: sid=<expectedCookie>; Path=/; HttpOnly`；`/cookie/whoami` 校验对应 Cookie 返回 `200` 或 `401` |
 | `POST /binary-echo` / `GET /binary-sample` | `/binary-echo` 回显原始请求字节长度、SHA-256 与 Base64；`/binary-sample` 返回 1×1 PNG 二进制响应 |
-| 任意方法 `/echo` | 返回方法、目标、路径、查询、请求头数组与正文 JSON |
+| 任意方法 `/echo`、`/echo/*` | 返回方法、目标、路径、查询、请求头数组与正文 JSON |
 | `/error/401`、`/error/500`、`/error/<400-599>` | 返回对应状态码的 JSON 错误正文 |
 | `GET /slow?ms=500` | 延迟后返回 `200`（用于超时/取消验证） |
 | `GET /__requests`、`POST /__requests/reset` | 读取/清空已记录的应用请求，供验收断言 |
 | `POST /__shutdown` | 优雅关闭服务；也响应 `SIGINT` / `SIGTERM` |
 
-自动化验收（脚本会构建并调用 `kitepost-cli`、启动本地服务并执行 7 个场景）：
+自动化验收（脚本会构建并调用 `kitepost-cli`、启动本地服务并执行 8 个场景）：
 
 ```bash
 node scripts/acceptance.mjs
@@ -318,7 +321,8 @@ node scripts/acceptance.mjs
 4. 敏感变量：带 `--secret` 运行时注入的值实际到达 `/secure`；历史、终端输出、报告、默认 cURL 及 6 语言代码片段导出、默认集合/环境导出中检索不到集合/环境/运行时明文，失败断言的 `actual` 被替换为 `***REDACTED***`；
 5. 重定向控制：默认跟随重定向到达 `/redirect/final`（200）；传入 `--no-follow-redirects` 时停留在 `302` 并保留 `Location: /redirect/final`；
 6. Cookie 会话与脱敏：批量运行中 `POST /cookie/login` 下发的 `Set-Cookie` 自动传递至 `GET /cookie/whoami`（200），默认内存模式不写入 `cookies.json`，单请求设置 `auto_send_cookies: false` 可禁止携带，历史/报告/终端均零明文泄露；
-7. Binary 请求体与代理脱敏：发送含非 UTF-8 字节的本地二进制文件至 `/binary-echo`，服务端校验字节长度、SHA-256、Base64 与 `Content-Type` 完全一致；通过不可达本机回环 `--proxy` 触发失败（退出码 3）时，代理密码绝不出现在终端输出、报告与历史中。
+7. Binary 请求体与代理脱敏：发送含非 UTF-8 字节的本地二进制文件至 `/binary-echo`，服务端校验字节长度、SHA-256、Base64 与 `Content-Type` 完全一致；通过不可达本机回环 `--proxy` 触发失败（退出码 3）时，代理密码绝不出现在终端输出、报告与历史中；
+8. URL `:param` 路径参数与内置 `{{$...}}` 动态变量脱敏：验证路径段编码（如 `alice/1` → `alice%2F1`、`item 2` → `item%202`，不误把主机端口 `:PORT` 识别为路径参数）、连续两次运行生成不同 `{{$uuid}}` 及合法 `{{$timestamp}}`/`{{$timestampMs}}`/`{{$isoTimestamp}}`、敏感路径参数/请求头/环境变量中动态求值后的明文在终端、报告与历史中零泄露（单次求值脱敏一致），以及缺失路径参数或未知 `$` 动态变量时阻断发送并返回退出码 5。
 
 设置环境变量 `KITEPOST_ACCEPTANCE_KEEP=1` 可保留脚本创建的临时工作区以便排查。
 

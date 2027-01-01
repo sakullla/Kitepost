@@ -39,7 +39,7 @@ node examples/acceptance/server.mjs --port 8787 \
 | `GET /cookie/whoami` | 校验请求 `Cookie` 含 `sid=<expectedCookie>`，匹配返回 `200`，否则 `401` |
 | `POST /binary-echo` | 回显原始请求字节的 `content_type`、`byte_length`、`sha256` 与 `base64` |
 | `GET /binary-sample` | 返回 `200` 原始 1×1 PNG 图片字节（`image/png`） |
-| 任意方法 `/echo` | 回显 `{method,target,path,query,queryParams,headers,body}` |
+| 任意方法 `/echo`、`/echo/*` | 回显 `{method,target,path,query,queryParams,headers,body}` |
 | `/error/401`、`/error/500`、`/error/<400-599>` | 返回对应状态码与 JSON 错误正文 |
 | `GET /slow?ms=500` | 延迟后返回 `200`（用于超时/取消验证） |
 | `GET /__requests` | 返回服务已记录的应用请求（含 `body_base64` 与 `body_bytes`） |
@@ -48,7 +48,7 @@ node examples/acceptance/server.mjs --port 8787 \
 
 ## 用法
 
-- 自动化验收：在仓库根目录运行 `node scripts/acceptance.mjs`（会构建 `kitepost-cli` 与 `tool/` 辅助程序、启动服务并执行 7 个验收场景，含重定向、Cookie、二进制请求体与脱敏校验）。
+- 自动化验收：在仓库根目录运行 `node scripts/acceptance.mjs`（会构建 `kitepost-cli` 与 `tool/` 辅助程序、启动服务并执行 8 个验收场景，含重定向、Cookie、二进制请求体、路径参数与动态变量脱敏校验）。
 - 桌面端人工验收：按仓库根目录 `README.md` 的“桌面端离线回环验收步骤”导入 `collection.json` 与 `environment.json` 后运行。
 - 直接使用辅助程序（示例）：
 

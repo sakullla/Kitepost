@@ -14,7 +14,7 @@
 //   GET  /cookie/whoami      -> requires `Cookie` containing sid=<expectedCookie>, returns 200 or 401
 //   POST /binary-echo        -> echoes content_type, byte_length, sha256, and base64 of raw bytes
 //   GET  /binary-sample      -> 200 raw 1x1 PNG bytes (`image/png`)
-//   ANY  /echo               -> echoes method, path, query, headers and body
+//   ANY  /echo[/...]         -> echoes method, target, path, query, headers and body
 //   GET  /error/401          -> 401 JSON error body
 //   GET  /error/500          -> 500 JSON error body
 //   GET  /error/<code>       -> arbitrary 400-599 JSON error body
@@ -247,7 +247,7 @@ export function createAcceptanceServer(options = {}) {
       return;
     }
 
-    if (path === "/echo") {
+    if (path === "/echo" || path.startsWith("/echo/")) {
       sendJson(res, 200, {
         method,
         target,

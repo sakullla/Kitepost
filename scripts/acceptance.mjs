@@ -22,7 +22,11 @@
 //      `cookies.json`, and cookie plaintext never leaks to history/logs/report;
 //   7. Binary request body & proxy password redaction: non-UTF-8 binary file
 //      uploads echo exact bytes and Content-Type; custom proxy password never
-//      leaks in error output, report, or history on transport failure.
+//      leaks in error output, report, or history on transport failure;
+//   8. URL `:param` path parameters & built-in `{{$...}}` dynamic variables:
+//      path segment encoding (ignoring `:port`), fresh `{{$uuid}}`/`{{$timestamp}}`
+//      resolution per run, single-evaluation secret redaction across history,
+//      logs, and reports, and exit code 5 on missing path param / unknown `$` var.
 //
 // Only Node.js standard library modules are used. No external network access
 // happens: the test server binds to 127.0.0.1.
@@ -1044,6 +1048,304 @@ async function caseBinaryBodyAndProxyRedaction(cliExe) {
   log("[PASS] binary body & proxy redaction: raw non-UTF-8 bytes echoed verbatim; proxy password redacted on failure");
 }
 
+function isUuidV4(value) {
+  return (
+    typeof value === "string" &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value)
+  );
+}
+
+async function casePathParamsAndDynamicVariables(cliExe) {
+  const env = {
+    id: crypto.randomUUID(),
+    name: "Path Dynamic Env",
+    variables: [
+      { key: "baseUrl", value: server.url, enabled: true, secret: false },
+      { key: "dynSecret", value: "env-sec-{{$uuid}}", enabled: true, secret: true },
+    ],
+  };
+
+  const okCollection = makeCollection("Path And Dynamic", [
+    makeRequest({
+      name: "PathDynamicEcho",
+      method: "POST",
+      url: "{{baseUrl}}/echo/users/:userId/items/:itemId/tokens/:secretToken?limit=5",
+      path_params: [
+        { key: "userId", value: "alice/1", enabled: true, secret: false },
+        { key: "itemId", value: "item 2", enabled: true, secret: false },
+        { key: "secretToken", value: "path-sec-{{$uuid}}", enabled: true, secret: true },
+      ],
+      headers: [
+        { key: "X-Request-Id", value: "{{$uuid}}", enabled: true, secret: false },
+        { key: "X-Dynamic-Secret", value: "hdr-sec-{{$uuid}}", enabled: true, secret: true },
+        { key: "X-Env-Dynamic", value: "{{dynSecret}}", enabled: true, secret: false },
+      ],
+      body: {
+        type: "raw",
+        content_type: "application/json",
+        text: '{"ts":"{{$timestamp}}","tsMs":"{{$timestampMs}}","iso":"{{$isoTimestamp}}","id":"{{$uuid}}"}',
+      },
+      scripts: {
+        events: [
+          {
+            stage: "post_response",
+            code: [
+              'pm.test("status 200", function () {',
+              "  pm.expect(pm.response.code).to.eql(200);",
+              "});",
+              'pm.test("encoded path and query preserved", function () {',
+              "  const data = pm.response.json();",
+              '  pm.expect(data.path.startsWith("/echo/users/alice%2F1/items/item%202/tokens/path-sec-")).to.eql(true);',
+              '  pm.expect(data.query).to.eql("limit=5");',
+              "});",
+            ].join("\n"),
+          },
+        ],
+      },
+    }),
+  ]);
+
+  const { workspace } = await seedCustomWorkspace("path-dynamic", {
+    collection: okCollection,
+    environment: env,
+  });
+
+  // First run: verify path segment encoding, dynamic variable resolution, and zero secret leak.
+  await resetServerRequests();
+  const reportFile1 = path.join(workspace, "reports", "path-dynamic-1.json");
+  const run1 = runProcess(
+    cliExe,
+    cliRunArgs(workspace, okCollection.name, env.name, [
+      "--report",
+      "json",
+      "--report-file",
+      reportFile1,
+    ]),
+  );
+  assertEqual(run1.status, 0, `path/dynamic run 1 CLI exit code (stderr: ${run1.stderr})`);
+  const report1 = parseJson(run1.stdout, "path/dynamic run 1 JSON report");
+  assertEqual(report1.exit_code, 0, "path/dynamic run 1 exit_code");
+  assertEqual(report1.summary.passed, 1, "path/dynamic run 1 passed count");
+  assertEqual(report1.summary.assertions_passed, 2, "path/dynamic run 1 assertions passed");
+
+  const recorded1 = await serverRequests();
+  assertEqual(recorded1.length, 1, "path/dynamic run 1 sent 1 request");
+  const req1 = recorded1[0];
+  const pathPrefix = "/echo/users/alice%2F1/items/item%202/tokens/";
+  assert(
+    req1.path.startsWith(pathPrefix),
+    `encoded path must start with ${pathPrefix}, got ${req1.path}`,
+  );
+  assertEqual(req1.query, "limit=5", "query string preserved alongside path params");
+  const pathSecret1 = req1.path.slice(pathPrefix.length);
+  assert(pathSecret1.startsWith("path-sec-"), `path secret starts with path-sec-, got ${pathSecret1}`);
+  assert(isUuidV4(pathSecret1.slice("path-sec-".length)), `path secret embeds valid UUID v4: ${pathSecret1}`);
+
+  const requestId1 = findHeaderFromPairs(req1.headers, "x-request-id");
+  const hdrSecret1 = findHeaderFromPairs(req1.headers, "x-dynamic-secret");
+  const envSecret1 = findHeaderFromPairs(req1.headers, "x-env-dynamic");
+  assert(isUuidV4(requestId1), `X-Request-Id must be UUID v4, got ${requestId1}`);
+  assert(
+    hdrSecret1 && hdrSecret1.startsWith("hdr-sec-") && isUuidV4(hdrSecret1.slice("hdr-sec-".length)),
+    `X-Dynamic-Secret must resolve dynamic UUID, got ${hdrSecret1}`,
+  );
+  assert(
+    envSecret1 && envSecret1.startsWith("env-sec-") && isUuidV4(envSecret1.slice("env-sec-".length)),
+    `X-Env-Dynamic must resolve env dynamic UUID, got ${envSecret1}`,
+  );
+
+  const body1 = parseJson(req1.body, "path/dynamic run 1 request body");
+  assert(/^\d{10,}$/.test(body1.ts), `body.ts must be Unix timestamp seconds, got ${body1.ts}`);
+  assert(/^\d{13,}$/.test(body1.tsMs), `body.tsMs must be Unix timestamp millis, got ${body1.tsMs}`);
+  assert(
+    /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(body1.iso),
+    `body.iso must be RFC3339 UTC timestamp, got ${body1.iso}`,
+  );
+  assert(isUuidV4(body1.id), `body.id must be UUID v4, got ${body1.id}`);
+
+  const secrets1 = [pathSecret1, hdrSecret1, envSecret1];
+  const reportText1 = await fs.readFile(reportFile1, "utf8");
+  for (const [label, text] of [
+    ["path/dynamic stdout", run1.stdout],
+    ["path/dynamic stderr", run1.stderr],
+    ["path/dynamic report file", reportText1],
+  ]) {
+    assertNoPlaintext(text, secrets1, label);
+  }
+  const historyDir = path.join(workspace, "history");
+  for (const secret of secrets1) {
+    const hits = await scanDirFor(historyDir, secret);
+    assertEqual(hits.length, 0, `history must not leak dynamically evaluated secret ${secret}`);
+  }
+  const historyFiles = await fs.readdir(historyDir);
+  assert(historyFiles.length >= 1, "path/dynamic run 1 wrote history snapshot");
+  const historyContents = await Promise.all(
+    historyFiles.map((file) => fs.readFile(path.join(historyDir, file), "utf8")),
+  );
+  assert(
+    historyContents.some((text) => text.includes("{{dynSecret}}")),
+    "history snapshot keeps template reference without resolved secret plaintext",
+  );
+
+  // Second run: verify dynamic variables re-evaluate to fresh values on every run.
+  await resetServerRequests();
+  const run2 = runProcess(
+    cliExe,
+    cliRunArgs(workspace, okCollection.name, env.name, ["--report", "json"]),
+  );
+  assertEqual(run2.status, 0, `path/dynamic run 2 CLI exit code (stderr: ${run2.stderr})`);
+  const recorded2 = await serverRequests();
+  assertEqual(recorded2.length, 1, "path/dynamic run 2 sent 1 request");
+  const requestId2 = findHeaderFromPairs(recorded2[0].headers, "x-request-id");
+  const hdrSecret2 = findHeaderFromPairs(recorded2[0].headers, "x-dynamic-secret");
+  const envSecret2 = findHeaderFromPairs(recorded2[0].headers, "x-env-dynamic");
+  const pathSecret2 = recorded2[0].path.slice(pathPrefix.length);
+  assert(isUuidV4(requestId2), `run 2 X-Request-Id must be UUID v4, got ${requestId2}`);
+  assert(requestId2 !== requestId1, "consecutive runs must generate distinct {{$uuid}} values");
+  assert(hdrSecret2 !== hdrSecret1, "consecutive runs must generate distinct secret dynamic values");
+  for (const secret of [pathSecret2, hdrSecret2, envSecret2]) {
+    assertNoPlaintext(run2.stdout, [secret], "path/dynamic run 2 stdout");
+    const hits = await scanDirFor(historyDir, secret);
+    assertEqual(hits.length, 0, `history must not leak run 2 dynamic secret ${secret}`);
+  }
+
+  // Verify single-evaluation redaction consistency when echoed dynamic secrets appear in failed assertions.
+  const redactCheckCollection = makeCollection("Path Dynamic Redact Check", [
+    makeRequest({
+      name: "RedactDynamicSecret",
+      method: "GET",
+      url: "{{baseUrl}}/echo/tokens/:secretToken",
+      path_params: [
+        { key: "secretToken", value: "path-sec-{{$uuid}}", enabled: true, secret: true },
+      ],
+      headers: [
+        { key: "X-Dynamic-Secret", value: "hdr-sec-{{$uuid}}", enabled: true, secret: true },
+        { key: "X-Env-Dynamic", value: "{{dynSecret}}", enabled: true, secret: false },
+      ],
+      scripts: {
+        events: [
+          {
+            stage: "post_response",
+            code: [
+              'pm.test("echo dynamic header redacted on mismatch", function () {',
+              "  const hdrs = pm.response.json().headers;",
+              '  const found = hdrs.find((pair) => pair[0] === "x-dynamic-secret");',
+              '  pm.expect(found && found[1]).to.eql("intentional-mismatch");',
+              "});",
+              'pm.test("echo env dynamic secret redacted on mismatch", function () {',
+              "  const hdrs = pm.response.json().headers;",
+              '  const found = hdrs.find((pair) => pair[0] === "x-env-dynamic");',
+              '  pm.expect(found && found[1]).to.eql("intentional-mismatch");',
+              "});",
+              'pm.test("echo path secret redacted on mismatch", function () {',
+              '  pm.expect(pm.response.json().path).to.eql("intentional-mismatch");',
+              "});",
+            ].join("\n"),
+          },
+        ],
+      },
+    }),
+  ]);
+  await fs.writeFile(
+    path.join(workspace, "collections", `${redactCheckCollection.id}.json`),
+    `${JSON.stringify(redactCheckCollection, null, 2)}\n`,
+    "utf8",
+  );
+  await resetServerRequests();
+  const redactReportFile = path.join(workspace, "reports", "path-dynamic-redact.json");
+  const redactRun = runProcess(
+    cliExe,
+    cliRunArgs(workspace, redactCheckCollection.name, env.name, [
+      "--report",
+      "json",
+      "--report-file",
+      redactReportFile,
+    ]),
+  );
+  assertEqual(redactRun.status, 1, "intentional dynamic secret mismatch exits with code 1");
+  const redactReport = parseJson(redactRun.stdout, "dynamic secret redact JSON report");
+  assertEqual(redactReport.exit_code, 1, "dynamic secret redact report.exit_code");
+  const redactRecorded = await serverRequests();
+  assertEqual(redactRecorded.length, 1, "redact check sent 1 request");
+  const rPathSecret = redactRecorded[0].path.slice("/echo/tokens/".length);
+  const rHdrSecret = findHeaderFromPairs(redactRecorded[0].headers, "x-dynamic-secret");
+  const rEnvSecret = findHeaderFromPairs(redactRecorded[0].headers, "x-env-dynamic");
+  const redactAssertions = redactReport.requests[0].assertions;
+  assertEqual(redactAssertions.length, 3, "redact check has 3 assertions");
+  assertEqual(redactAssertions[0].actual, REDACTED, "dynamic secret header actual is redacted");
+  assertEqual(redactAssertions[1].actual, REDACTED, "env dynamic secret actual is redacted");
+  assert(
+    typeof redactAssertions[2].actual === "string" && redactAssertions[2].actual.includes(REDACTED),
+    `path secret actual must contain redaction placeholder, got ${JSON.stringify(redactAssertions[2].actual)}`,
+  );
+  const redactReportText = await fs.readFile(redactReportFile, "utf8");
+  for (const [label, text] of [
+    ["redact check stdout", redactRun.stdout],
+    ["redact check stderr", redactRun.stderr],
+    ["redact check report file", redactReportText],
+  ]) {
+    assertNoPlaintext(text, [rPathSecret, rHdrSecret, rEnvSecret], label);
+  }
+  for (const secret of [rPathSecret, rHdrSecret, rEnvSecret]) {
+    const hits = await scanDirFor(historyDir, secret);
+    assertEqual(hits.length, 0, `history must not leak redact-check secret ${secret}`);
+  }
+
+  // Negative checks: missing path parameter & unknown dynamic `$` variable block send with exit code 5.
+  const invalidCollection = makeCollection("Path Dynamic Invalid", [
+    makeRequest({
+      name: "MissingPathParam",
+      method: "GET",
+      url: "{{baseUrl}}/echo/users/:missingId",
+    }),
+  ]);
+  await fs.writeFile(
+    path.join(workspace, "collections", `${invalidCollection.id}.json`),
+    `${JSON.stringify(invalidCollection, null, 2)}\n`,
+    "utf8",
+  );
+  await resetServerRequests();
+  const missingPathRes = runProcess(
+    cliExe,
+    cliRunArgs(workspace, invalidCollection.name, env.name, ["--report", "json"]),
+  );
+  assertEqual(missingPathRes.status, 5, "missing path param exits with code 5");
+  const missingPathReport = parseJson(missingPathRes.stdout, "missing path param report");
+  assertEqual(missingPathReport.exit_code, 5, "missing path param report.exit_code");
+  assertEqual(missingPathReport.requests[0].error.kind, "input", "missing path param error kind");
+  assertEqual((await serverRequests()).length, 0, "missing path param must not send request");
+
+  const unknownDynCollection = makeCollection("Unknown Dynamic Var", [
+    makeRequest({
+      name: "UnknownDynamic",
+      method: "GET",
+      url: "{{baseUrl}}/echo?id={{$notARealDynamicVar}}",
+    }),
+  ]);
+  await fs.writeFile(
+    path.join(workspace, "collections", `${unknownDynCollection.id}.json`),
+    `${JSON.stringify(unknownDynCollection, null, 2)}\n`,
+    "utf8",
+  );
+  await resetServerRequests();
+  const unknownDynRes = runProcess(
+    cliExe,
+    cliRunArgs(workspace, unknownDynCollection.name, env.name, ["--report", "json"]),
+  );
+  assertEqual(unknownDynRes.status, 5, "unknown dynamic variable exits with code 5");
+  const unknownDynReport = parseJson(unknownDynRes.stdout, "unknown dynamic variable report");
+  assertEqual(unknownDynReport.exit_code, 5, "unknown dynamic variable report.exit_code");
+  assertEqual(
+    unknownDynReport.requests[0].error.kind,
+    "missing_variable",
+    "unknown dynamic variable error kind",
+  );
+  assertEqual((await serverRequests()).length, 0, "unknown dynamic variable must not send request");
+
+  passedCases += 1;
+  log("[PASS] path params & dynamic vars: :param encoding, fresh {{$uuid}}/{{$timestamp}}, zero secret leak, exit 5 on invalid");
+}
+
 let helperExeGlobal = null;
 
 async function main() {
@@ -1072,6 +1374,7 @@ async function main() {
   await caseRedirects(cliExe);
   await caseCookiesAndRedaction(cliExe);
   await caseBinaryBodyAndProxyRedaction(cliExe);
+  await casePathParamsAndDynamicVariables(cliExe);
 
   log(`== Acceptance passed: ${passedCases} scenarios ==`);
 }

@@ -4,7 +4,7 @@
 
 Kitepost 本仓库代码按 GNU GPL v3（SPDX：`GPL-3.0-only`）发布；下方第三方组件分别保留其各自许可证。分发桌面端或 CLI 二进制、安装包或源码时，请同时遵守各第三方许可证的署名、许可证副本与再分发要求。各组件完整许可证文本位于对应 crate 源码包或 `node_modules/<package>/` 目录中。
 
-## Rust 依赖（462 个第三方 crate）
+## Rust 依赖（483 个第三方 crate）
 
 工作区自有 crate 不计入第三方列表：`kitepost-app` 0.1.0、`kitepost-cli` 0.1.0、`kitepost-core` 0.1.0。列表覆盖 `Cargo.lock` 中解析到的全部第三方依赖（含平台相关、构建期与测试依赖）。
 
@@ -12,11 +12,15 @@ Kitepost 本仓库代码按 GNU GPL v3（SPDX：`GPL-3.0-only`）发布；下方
 | --- | --- | --- |
 | adler2 | 2.0.1 | 0BSD OR MIT OR Apache-2.0 |
 | adler32furious | 0.1.2 | MIT OR Apache-2.0 |
+| aead | 0.5.2 | MIT OR Apache-2.0 |
+| aes | 0.8.4 | MIT OR Apache-2.0 |
+| aes-gcm | 0.10.3 | Apache-2.0 OR MIT |
 | aho-corasick | 1.1.5 | Unlicense OR MIT |
 | alloc-no-stdlib | 3.0.0 | BSD-3-Clause |
 | alloc-stdlib | 0.3.0 | BSD-3-Clause |
 | allocator-api2 | 0.2.22 | MIT OR Apache-2.0 |
 | anyhow | 1.0.105 | MIT OR Apache-2.0 |
+| argon2 | 0.5.3 | MIT OR Apache-2.0 |
 | arraydeque | 0.5.1 | MIT/Apache-2.0 |
 | asn1-rs | 0.7.2 | MIT OR Apache-2.0 |
 | asn1-rs-derive | 0.6.0 | MIT OR Apache-2.0 |
@@ -33,10 +37,13 @@ Kitepost 本仓库代码按 GNU GPL v3（SPDX：`GPL-3.0-only`）发布；下方
 | base64 | 0.21.7 | MIT OR Apache-2.0 |
 | base64 | 0.22.1 | MIT OR Apache-2.0 |
 | base64 | 0.23.1 | MIT OR Apache-2.0 |
+| base64ct | 1.8.3 | Apache-2.0 OR MIT |
 | bit-set | 0.11.1 | Apache-2.0 OR MIT |
 | bit-vec | 0.10.2 | Apache-2.0 OR MIT |
 | bit-vec | 0.9.1 | Apache-2.0 OR MIT |
 | bitflags | 2.13.4 | MIT OR Apache-2.0 |
+| blake2 | 0.10.6 | MIT OR Apache-2.0 |
+| block-buffer | 0.10.4 | MIT OR Apache-2.0 |
 | block-buffer | 0.12.3 | MIT OR Apache-2.0 |
 | block2 | 0.6.2 | MIT |
 | brotli | 9.1.6 | BSD-3-Clause AND MIT |
@@ -57,19 +64,23 @@ Kitepost 本仓库代码按 GNU GPL v3（SPDX：`GPL-3.0-only`）发布；下方
 | cfg-expr | 0.20.11 | MIT OR Apache-2.0 |
 | cfg-if | 1.0.5 | MIT OR Apache-2.0 |
 | chacha20 | 0.10.2 | MIT OR Apache-2.0 |
+| cipher | 0.4.4 | MIT OR Apache-2.0 |
 | cmake | 0.1.58 | MIT OR Apache-2.0 |
 | combine | 4.6.10 | MIT |
 | concurrent-queue | 2.5.0 | Apache-2.0 OR MIT |
 | const-oid | 0.10.3 | Apache-2.0 OR MIT |
 | cookie | 0.18.4 | MIT OR Apache-2.0 |
+| cpufeatures | 0.2.17 | MIT OR Apache-2.0 |
 | cpufeatures | 0.3.2 | MIT OR Apache-2.0 |
 | crc32fast | 1.5.6 | MIT OR Apache-2.0 |
 | crossbeam-channel | 0.5.17 | MIT OR Apache-2.0 |
 | crossbeam-utils | 0.8.23 | MIT OR Apache-2.0 |
+| crypto-common | 0.1.7 | MIT OR Apache-2.0 |
 | crypto-common | 0.2.2 | MIT OR Apache-2.0 |
 | cssparser | 0.38.0 | MPL-2.0 |
 | cssparser-macros | 0.7.1 | MPL-2.0 |
 | ctor | 1.0.15 | Apache-2.0 OR MIT |
+| ctr | 0.9.2 | MIT OR Apache-2.0 |
 | darling | 0.24.1 | MIT |
 | darling_core | 0.24.1 | MIT |
 | darling_macro | 0.24.1 | MIT |
@@ -79,6 +90,7 @@ Kitepost 本仓库代码按 GNU GPL v3（SPDX：`GPL-3.0-only`）发布；下方
 | deranged | 0.5.9 | MIT OR Apache-2.0 |
 | derive_more | 2.1.1 | MIT |
 | derive_more-impl | 2.1.1 | MIT |
+| digest | 0.10.7 | MIT OR Apache-2.0 |
 | digest | 0.11.3 | MIT OR Apache-2.0 |
 | dirs | 7.0.0 | MIT OR Apache-2.0 |
 | dirs-sys | 0.5.0 | MIT OR Apache-2.0 |
@@ -122,9 +134,11 @@ Kitepost 本仓库代码按 GNU GPL v3（SPDX：`GPL-3.0-only`）发布；下方
 | gdkwayland-sys | 0.19.0 | MIT |
 | gdkx11 | 0.19.0 | MIT |
 | gdkx11-sys | 0.19.0 | MIT |
+| generic-array | 0.14.7 | MIT |
 | getrandom | 0.2.17 | MIT OR Apache-2.0 |
 | getrandom | 0.3.4 | MIT OR Apache-2.0 |
 | getrandom | 0.4.4 | MIT OR Apache-2.0 |
+| ghash | 0.5.1 | Apache-2.0 OR MIT |
 | gio | 0.22.11 | MIT |
 | gio-sys | 0.22.11 | MIT |
 | glib | 0.22.11 | MIT |
@@ -163,6 +177,7 @@ Kitepost 本仓库代码按 GNU GPL v3（SPDX：`GPL-3.0-only`）发布；下方
 | indexmap | 1.9.3 | Apache-2.0 OR MIT |
 | indexmap | 2.15.0 | Apache-2.0 OR MIT |
 | infer | 0.22.0 | MIT |
+| inout | 0.1.4 | MIT OR Apache-2.0 |
 | ipnet | 2.12.3 | MIT OR Apache-2.0 |
 | itoa | 1.0.19 | MIT OR Apache-2.0 |
 | javascriptcore-rs | 2.1.0 | MIT |
@@ -232,12 +247,14 @@ Kitepost 本仓库代码按 GNU GPL v3（SPDX：`GPL-3.0-only`）发布；下方
 | objc2-web-kit | 0.3.2 | Zlib OR Apache-2.0 OR MIT |
 | oid-registry | 0.8.1 | MIT OR Apache-2.0 |
 | once_cell | 1.21.4 | MIT OR Apache-2.0 |
+| opaque-debug | 0.3.1 | MIT OR Apache-2.0 |
 | option-ext | 0.2.0 | MPL-2.0 |
 | pango | 0.22.9 | MIT |
 | pango-sys | 0.22.11 | MIT |
 | parking | 2.2.1 | Apache-2.0 OR MIT |
 | parking_lot | 0.12.5 | MIT OR Apache-2.0 |
 | parking_lot_core | 0.9.12 | MIT OR Apache-2.0 |
+| password-hash | 0.5.0 | MIT OR Apache-2.0 |
 | pem | 4.0.1 | MIT |
 | percent-encoding | 2.3.2 | MIT OR Apache-2.0 |
 | phf | 0.14.0 | MIT |
@@ -249,6 +266,7 @@ Kitepost 本仓库代码按 GNU GPL v3（SPDX：`GPL-3.0-only`）发布；下方
 | pkg-config | 0.3.34 | MIT OR Apache-2.0 |
 | plist | 1.11.1 | MIT |
 | png | 0.18.1 | MIT OR Apache-2.0 |
+| polyval | 0.6.2 | Apache-2.0 OR MIT |
 | potential_utf | 0.1.6 | Unicode-3.0 |
 | powerfmt | 0.2.1 | MIT OR Apache-2.0 |
 | precomputed-hash | 0.1.1 | MIT |
@@ -263,6 +281,7 @@ Kitepost 本仓库代码按 GNU GPL v3（SPDX：`GPL-3.0-only`）发布；下方
 | r-efi | 7.2.0 | MIT OR Apache-2.0 OR LGPL-2.1-or-later |
 | rand | 0.10.5 | MIT OR Apache-2.0 |
 | rand_core | 0.10.1 | MIT OR Apache-2.0 |
+| rand_core | 0.6.4 | MIT OR Apache-2.0 |
 | rand_pcg | 0.10.3 | MIT OR Apache-2.0 |
 | raw-window-handle | 0.6.2 | MIT OR Apache-2.0 OR Zlib |
 | rcgen | 0.14.12 | MIT OR Apache-2.0 |
@@ -310,6 +329,7 @@ Kitepost 本仓库代码按 GNU GPL v3（SPDX：`GPL-3.0-only`）发布；下方
 | serialize-to-javascript | 0.1.2 | MIT OR Apache-2.0 |
 | serialize-to-javascript-impl | 0.1.2 | MIT OR Apache-2.0 |
 | servo_arc | 0.5.0 | MIT OR Apache-2.0 |
+| sha2 | 0.10.9 | MIT OR Apache-2.0 |
 | sha2 | 0.11.3 | MIT OR Apache-2.0 |
 | shlex | 2.0.1 | MIT OR Apache-2.0 |
 | signal-hook-registry | 1.4.9 | MIT OR Apache-2.0 |
@@ -383,6 +403,7 @@ Kitepost 本仓库代码按 GNU GPL v3（SPDX：`GPL-3.0-only`）发布；下方
 | unicase | 2.10.0 | MIT OR Apache-2.0 |
 | unicode-ident | 1.0.27 | (MIT OR Apache-2.0) AND Unicode-3.0 |
 | unicode-segmentation | 1.14.0 | MIT OR Apache-2.0 |
+| universal-hash | 0.5.1 | MIT OR Apache-2.0 |
 | untrusted | 0.9.0 | ISC |
 | url | 2.5.9 | MIT OR Apache-2.0 |
 | urlpattern | 0.6.0 | MIT |
@@ -473,7 +494,7 @@ Kitepost 本仓库代码按 GNU GPL v3（SPDX：`GPL-3.0-only`）发布；下方
 | zlib-rs | 0.6.10 | Zlib |
 | zmij | 1.0.23 | MIT |
 
-## npm 依赖（179 个包）
+## npm 依赖（180 个包）
 
 列表覆盖 `package-lock.json` 中全部已锁定包（含运行时、开发与可选平台包）；`Scope` 中 `dev` 表示仅开发/测试/构建期使用。
 
@@ -544,7 +565,7 @@ Kitepost 本仓库代码按 GNU GPL v3（SPDX：`GPL-3.0-only`）发布；下方
 | node_modules/@types/deep-eql | 4.0.2 | MIT | dev |
 | node_modules/@types/estree | 1.0.11 | MIT | dev |
 | node_modules/@types/node | 26.6.12 | MIT | dev |
-| node_modules/@types/react | 19.3.4 | MIT | dev |
+| node_modules/@types/react | 19.3.4 | MIT | runtime |
 | node_modules/@types/react-dom | 19.3.0 | MIT | dev |
 | node_modules/@typescript/typescript-aix-ppc64 | 7.1.2 | Apache-2.0 | dev/optional |
 | node_modules/@typescript/typescript-android-arm64 | 7.1.2 | Apache-2.0 | dev/optional |
@@ -581,7 +602,7 @@ Kitepost 本仓库代码按 GNU GPL v3（SPDX：`GPL-3.0-only`）发布；下方
 | node_modules/codemirror | 6.0.2 | MIT | runtime |
 | node_modules/crelt | 1.0.7 | MIT | runtime |
 | node_modules/css.escape | 1.5.1 | MIT | dev |
-| node_modules/csstype | 3.2.4 | MIT | dev |
+| node_modules/csstype | 3.2.4 | MIT | runtime |
 | node_modules/data-urls | 8.0.0 | MIT | dev |
 | node_modules/decimal.js | 10.6.0 | MIT | dev |
 | node_modules/dequal | 2.0.3 | MIT | dev |
@@ -614,6 +635,7 @@ Kitepost 本仓库代码按 GNU GPL v3（SPDX：`GPL-3.0-only`）发布；下方
 | node_modules/lightningcss-win32-arm64-msvc | 1.33.0 | MPL-2.0 | dev/optional |
 | node_modules/lightningcss-win32-x64-msvc | 1.33.0 | MPL-2.0 | dev/optional |
 | node_modules/lru-cache | 11.6.8 | BlueOak-1.0.0 | dev |
+| node_modules/lucide-react | 1.98.0 | ISC | runtime |
 | node_modules/lz-string | 1.5.0 | MIT | dev |
 | node_modules/magic-string | 1.5.4 | MIT | dev |
 | node_modules/min-indent | 1.0.1 | MIT | dev |
