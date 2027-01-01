@@ -6,6 +6,12 @@ afterEach(() => {
   cleanup();
 });
 
+// jsdom implements the element but not the native dialog methods.
+if (!HTMLDialogElement.prototype.showModal) {
+  HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+  HTMLDialogElement.prototype.close = function () { this.open = false; };
+}
+
 if (typeof globalThis.ResizeObserver === "undefined") {
   class ResizeObserverStub {
     observe() {}

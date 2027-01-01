@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 
+import { Modal } from "./Modal";
 import type { Backend } from "../backend";
 import { errorKindLabel, normalizeError } from "../lib";
 import type {
@@ -11,7 +12,6 @@ import type {
 } from "../types";
 
 interface ImportExportDialogProps {
-  open: boolean;
   onClose: () => void;
   backend: Backend;
   collections: Collection[];
@@ -24,7 +24,6 @@ interface ImportExportDialogProps {
 const JSON_FILTERS = [{ name: "JSON", extensions: ["json"] }];
 
 export function ImportExportDialog({
-  open,
   onClose,
   backend,
   collections,
@@ -45,9 +44,6 @@ export function ImportExportDialog({
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
-    if (!open) {
-      return;
-    }
     setExportCollectionId((current) => {
       if (current && collections.some((collection) => collection.id === current)) {
         return current;
@@ -60,11 +56,7 @@ export function ImportExportDialog({
       }
       return selectedEnvironmentId ?? environments[0]?.id ?? "";
     });
-  }, [open, collections, environments, selectedCollectionId, selectedEnvironmentId]);
-
-  if (!open) {
-    return null;
-  }
+  }, [collections, environments, selectedCollectionId, selectedEnvironmentId]);
 
   const handleImportResult = async (result: ImportResultDto) => {
     setImportResult(result);
@@ -118,6 +110,12 @@ export function ImportExportDialog({
     }
   };
 
+  const clearPreview = () => {
+    setExportPayload(null);
+    setExportMessage("");
+    setExportError(null);
+  };
+
   const runExport = async (
     action: () => Promise<ExportPayload>,
   ) => {
@@ -125,8 +123,7 @@ export function ImportExportDialog({
       return;
     }
     setBusy(true);
-    setExportError(null);
-    setExportMessage("");
+    clearPreview();
     try {
       const payload = await action();
       setExportPayload(payload);
@@ -139,9 +136,10 @@ export function ImportExportDialog({
   };
 
   const saveExportFile = async () => {
-    if (!exportPayload) {
+    if (!exportPayload || busy) {
       return;
     }
+    setBusy(true);
     try {
       const path = await backend.pickSaveFile({
         title: "保存导出文件",
@@ -154,211 +152,223 @@ export function ImportExportDialog({
       const written = await backend.writeTextFile(path, exportPayload.content);
       const message = `已导出到 ${written}`;
       setExportMessage(message);
-      if (typeof navigator !== "undefined" && navigator.clipboard) {
-        // best-effort only, not required
-      }
     } catch (error) {
       setExportError(normalizeError(error));
+    } finally {
+      setBusy(false);
     }
   };
 
   return (
-    <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="导入导出">
-      <div className="modal-card wide">
-        <div className="modal-header">
-          <h2>导入 / 导出</h2>
-          <button type="button" className="link-button" onClick={onClose}>
-            关闭
-          </button>
-        </div>
+    <Modal label="导入导出" onClose={onClose} className="wide">
+      <div className="modal-header">
+        <h2>导入 / 导出</h2>
+        <button type="button" className="link-button" onClick={onClose}>
+          关闭
+        </button>
+      </div>
 
-        <div className="modal-body two-column">
-          <section className="modal-section">
-            <h3>导入 Postman 集合 / 环境</h3>
-            <textarea
-              className="code-textarea"
-              aria-label="Postman JSON 文本"
-              rows={6}
-              spellCheck={false}
-              placeholder="粘贴 Collection v2.1 或环境 JSON"
-              value={postmanText}
-              onChange={(event) => setPostmanText(event.target.value)}
+      <div className="modal-body two-column">
+        <section className="modal-section">
+          <h3>导入 Postman 集合 / 环境</h3>
+          <textarea
+            className="code-textarea"
+            aria-label="Postman JSON 文本"
+            rows={6}
+            spellCheck={false}
+            placeholder="粘贴 Collection v2.1 或环境 JSON"
+            value={postmanText}
+            onChange={(event) => setPostmanText(event.target.value)}
+          />
+          <div className="button-row">
+            <button
+              type="button"
+              className="primary-button small"
+              disabled={busy || !postmanText.trim()}
+              onClick={() =>
+                void runImport(() => backend.importPostmanText(postmanText))
+              }
+            >
+              导入 Postman 文本
+            </button>
+            <button
+              type="button"
+              className="secondary-button small"
+              disabled={busy}
+              onClick={() => void importPostmanFile()}
+            >
+              从文件导入 Postman
+            </button>
+            <button
+              type="button"
+              className="secondary-button small"
+              disabled={busy || !postmanText.trim()}
+              onClick={() =>
+                void runImport(() => backend.importEnvironmentText(postmanText))
+              }
+            >
+              导入环境文本
+            </button>
+            <button
+              type="button"
+              className="secondary-button small"
+              disabled={busy}
+              onClick={() => void importEnvironmentFile()}
+            >
+              从文件导入环境
+            </button>
+          </div>
+
+          {importError && (
+            <div className="banner error" role="alert" data-testid="import-error">
+              <strong>{errorKindLabel(importError)}</strong>
+              <p>{importError.message}</p>
+            </div>
+          )}
+
+          {importResult && (
+            <div className="banner success" role="status" data-testid="import-success">
+              <strong>
+                导入成功：
+                {importResult.kind === "collection"
+                  ? `集合「${importResult.collection?.name ?? ""}」`
+                  : `环境「${importResult.environment?.name ?? ""}」`}
+              </strong>
+              {importResult.warnings.length > 0 ? (
+                <div data-testid="import-warnings">
+                  <p>以下字段无法转换（共 {importResult.warnings.length} 项）：</p>
+                  <ul>
+                    {importResult.warnings.map((warning, index) => (
+                      <li key={index}>
+                        <code>{warning.path}</code>：{warning.reason}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ) : (
+                <p>没有警告。</p>
+              )}
+            </div>
+          )}
+        </section>
+
+        <section className="modal-section">
+          <h3>导出</h3>
+          <label className="checkbox-field">
+            <input
+              type="checkbox"
+              aria-label="导出包含敏感明文"
+              checked={includeSecrets}
+              disabled={busy}
+              onChange={(event) => {
+                clearPreview();
+                setIncludeSecrets(event.target.checked);
+              }}
             />
-            <div className="button-row">
+            包含敏感变量明文（默认不包含，仅保留变量引用）
+          </label>
+
+          <div className="button-row">
+            <select
+              aria-label="导出集合"
+              value={exportCollectionId}
+              disabled={busy}
+              onChange={(event) => {
+                clearPreview();
+                setIncludeSecrets(false);
+                setExportCollectionId(event.target.value);
+              }}
+            >
+              {collections.length === 0 && <option value="">暂无集合</option>}
+              {collections.map((collection) => (
+                <option key={collection.id} value={collection.id}>
+                  {collection.name}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              className="secondary-button small"
+              disabled={busy || !exportCollectionId}
+              onClick={() =>
+                void runExport(() =>
+                  backend.exportCollection(exportCollectionId, includeSecrets),
+                )
+              }
+            >
+              导出集合
+            </button>
+          </div>
+
+          <div className="button-row">
+            <select
+              aria-label="导出环境"
+              value={exportEnvironmentId}
+              disabled={busy}
+              onChange={(event) => {
+                clearPreview();
+                setIncludeSecrets(false);
+                setExportEnvironmentId(event.target.value);
+              }}
+            >
+              {environments.length === 0 && <option value="">暂无环境</option>}
+              {environments.map((environment) => (
+                <option key={environment.id} value={environment.id}>
+                  {environment.name}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              className="secondary-button small"
+              disabled={busy || !exportEnvironmentId}
+              onClick={() =>
+                void runExport(() =>
+                  backend.exportEnvironment(exportEnvironmentId, includeSecrets),
+                )
+              }
+            >
+              导出环境
+            </button>
+          </div>
+
+          {exportError && (
+            <div className="banner error" role="alert" data-testid="export-error">
+              <strong>{errorKindLabel(exportError)}</strong>
+              <p>{exportError.message}</p>
+            </div>
+          )}
+
+          {exportPayload && (
+            <div className="export-preview" data-testid="export-preview">
+              <p className="hint">
+                文件：{exportPayload.file_name}（
+                {exportPayload.include_secrets ? "包含敏感明文" : "已脱敏，不含敏感明文"}）
+              </p>
+              <textarea
+                className="code-textarea"
+                aria-label="导出内容"
+                rows={8}
+                readOnly
+                value={exportPayload.content}
+              />
               <button
                 type="button"
                 className="primary-button small"
-                disabled={busy || !postmanText.trim()}
-                onClick={() =>
-                  void runImport(() => backend.importPostmanText(postmanText))
-                }
-              >
-                导入 Postman 文本
-              </button>
-              <button
-                type="button"
-                className="secondary-button small"
                 disabled={busy}
-                onClick={() => void importPostmanFile()}
+                onClick={() => void saveExportFile()}
               >
-                从文件导入 Postman
-              </button>
-              <button
-                type="button"
-                className="secondary-button small"
-                disabled={busy || !postmanText.trim()}
-                onClick={() =>
-                  void runImport(() => backend.importEnvironmentText(postmanText))
-                }
-              >
-                导入环境文本
-              </button>
-              <button
-                type="button"
-                className="secondary-button small"
-                disabled={busy}
-                onClick={() => void importEnvironmentFile()}
-              >
-                从文件导入环境
+                保存导出文件
               </button>
             </div>
-
-            {importError && (
-              <div className="banner error" role="alert" data-testid="import-error">
-                <strong>{errorKindLabel(importError)}</strong>
-                <p>{importError.message}</p>
-              </div>
-            )}
-
-            {importResult && (
-              <div className="banner success" role="status" data-testid="import-success">
-                <strong>
-                  导入成功：
-                  {importResult.kind === "collection"
-                    ? `集合「${importResult.collection?.name ?? ""}」`
-                    : `环境「${importResult.environment?.name ?? ""}」`}
-                </strong>
-                {importResult.warnings.length > 0 ? (
-                  <div data-testid="import-warnings">
-                    <p>以下字段无法转换（共 {importResult.warnings.length} 项）：</p>
-                    <ul>
-                      {importResult.warnings.map((warning, index) => (
-                        <li key={index}>
-                          <code>{warning.path}</code>：{warning.reason}
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-                ) : (
-                  <p>没有警告。</p>
-                )}
-              </div>
-            )}
-          </section>
-
-          <section className="modal-section">
-            <h3>导出</h3>
-            <label className="checkbox-field">
-              <input
-                type="checkbox"
-                aria-label="导出包含敏感明文"
-                checked={includeSecrets}
-                onChange={(event) => setIncludeSecrets(event.target.checked)}
-              />
-              包含敏感变量明文（默认不包含，仅保留变量引用）
-            </label>
-
-            <div className="button-row">
-              <select
-                aria-label="导出集合"
-                value={exportCollectionId}
-                onChange={(event) => setExportCollectionId(event.target.value)}
-              >
-                {collections.length === 0 && <option value="">暂无集合</option>}
-                {collections.map((collection) => (
-                  <option key={collection.id} value={collection.id}>
-                    {collection.name}
-                  </option>
-                ))}
-              </select>
-              <button
-                type="button"
-                className="secondary-button small"
-                disabled={busy || !exportCollectionId}
-                onClick={() =>
-                  void runExport(() =>
-                    backend.exportCollection(exportCollectionId, includeSecrets),
-                  )
-                }
-              >
-                导出集合
-              </button>
-            </div>
-
-            <div className="button-row">
-              <select
-                aria-label="导出环境"
-                value={exportEnvironmentId}
-                onChange={(event) => setExportEnvironmentId(event.target.value)}
-              >
-                {environments.length === 0 && <option value="">暂无环境</option>}
-                {environments.map((environment) => (
-                  <option key={environment.id} value={environment.id}>
-                    {environment.name}
-                  </option>
-                ))}
-              </select>
-              <button
-                type="button"
-                className="secondary-button small"
-                disabled={busy || !exportEnvironmentId}
-                onClick={() =>
-                  void runExport(() =>
-                    backend.exportEnvironment(exportEnvironmentId, includeSecrets),
-                  )
-                }
-              >
-                导出环境
-              </button>
-            </div>
-
-            {exportError && (
-              <div className="banner error" role="alert" data-testid="export-error">
-                <strong>{errorKindLabel(exportError)}</strong>
-                <p>{exportError.message}</p>
-              </div>
-            )}
-
-            {exportPayload && (
-              <div className="export-preview" data-testid="export-preview">
-                <p className="hint">
-                  文件：{exportPayload.file_name}（
-                  {exportPayload.include_secrets ? "包含敏感明文" : "已脱敏，不含敏感明文"}）
-                </p>
-                <textarea
-                  className="code-textarea"
-                  aria-label="导出内容"
-                  rows={8}
-                  readOnly
-                  value={exportPayload.content}
-                />
-                <button
-                  type="button"
-                  className="primary-button small"
-                  onClick={() => void saveExportFile()}
-                >
-                  保存导出文件
-                </button>
-              </div>
-            )}
-            {exportMessage && (
-              <p className="hint" role="status">
-                {exportMessage}
-              </p>
-            )}
-          </section>
-        </div>
+          )}
+          {exportMessage && (
+            <p className="hint" role="status">
+              {exportMessage}
+            </p>
+          )}
+        </section>
       </div>
-    </div>
+    </Modal>
   );
 }

@@ -1,11 +1,12 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
+import { formatJsonText } from "../lib";
 import { HTTP_METHODS, type Auth, type Collection, type CurlWarning, type FormPart, type Param, type Request, type RequestBody } from "../types";
 import { AuthEditor } from "./AuthEditor";
 import { ParamListEditor } from "./KeyValueEditor";
 import { ScriptsEditor } from "./ScriptsEditor";
 
-type EditorTab = "params" | "headers" | "body" | "auth" | "scripts";
+type EditorTab = "params" | "headers" | "body" | "auth" | "scripts" | "settings";
 
 export type DraftKind = "collection" | "history" | "curl" | "new";
 
@@ -18,9 +19,12 @@ interface RequestEditorProps {
   effectiveAuthValue: Auth;
   inheritLabel: string;
   loading: boolean;
+  saving: boolean;
+  shortcutsEnabled: boolean;
   curlWarnings: CurlWarning[];
   curlBlocked: boolean;
   onChange: (draft: Request) => void;
+  onPickFile: (index: number) => void;
   onSend: () => void;
   onCancel: () => void;
   onSave: () => void;
@@ -45,9 +49,11 @@ function changeBodyType(type: RequestBody["type"]): RequestBody {
 function MultipartEditor({
   parts,
   onChange,
+  onPickFile,
 }: {
   parts: FormPart[];
   onChange: (parts: FormPart[]) => void;
+  onPickFile: (index: number) => void;
 }) {
   const update = (index: number, patch: Partial<FormPart>) => {
     onChange(parts.map((part, i) => (i === index ? ({ ...part, ...patch } as FormPart) : part)));
@@ -99,6 +105,14 @@ function MultipartEditor({
                 placeholder="本地文件路径"
                 onChange={(event) => update(index, { path: event.target.value } as Partial<FormPart>)}
               />
+              <button
+                type="button"
+                className="secondary-button small"
+                aria-label={`选择文件 ${index + 1}`}
+                onClick={() => onPickFile(index)}
+              >
+                选择文件
+              </button>
               <input
                 aria-label={`表单文件类型 ${index + 1}`}
                 value={part.content_type ?? ""}
@@ -155,9 +169,12 @@ export function RequestEditor({
   effectiveAuthValue,
   inheritLabel,
   loading,
+  saving,
+  shortcutsEnabled,
   curlWarnings,
   curlBlocked,
   onChange,
+  onPickFile,
   onSend,
   onCancel,
   onSave,
@@ -167,6 +184,7 @@ export function RequestEditor({
 }: RequestEditorProps) {
   const [tab, setTab] = useState<EditorTab>("params");
   const [saveTarget, setSaveTarget] = useState<string>("");
+  const [jsonError, setJsonError] = useState(false);
 
   const patch = (changes: Partial<Request>) => onChange({ ...draft, ...changes });
 
@@ -175,9 +193,42 @@ export function RequestEditor({
 
   const setBody = (body: RequestBody) => patch({ body });
 
-  const updateBody = (next: RequestBody) => setBody(next);
+  const updateBody = (next: RequestBody) => {
+    setJsonError(false);
+    setBody(next);
+  };
 
-  const targetCollection = saveTarget || collections[0]?.id || "";
+  const formatBody = () => {
+    if (draft.body.type !== "raw") return;
+    try {
+      updateBody({ ...draft.body, text: formatJsonText(draft.body.text) });
+    } catch {
+      setJsonError(true);
+    }
+  };
+
+  const targetCollection = collections.some((c) => c.id === saveTarget)
+    ? saveTarget
+    : collections[0]?.id ?? "";
+
+  useEffect(() => {
+    const handleShortcut = (event: KeyboardEvent) => {
+      if (!shortcutsEnabled || event.defaultPrevented || event.isComposing || event.altKey ||
+          event.shiftKey || !(event.ctrlKey || event.metaKey)) return;
+      if (event.target instanceof Element && event.target.closest(".sidebar, .run-panel")) return;
+      if (event.key === "Enter") {
+        event.preventDefault();
+        if (!event.repeat && !loading && !curlBlocked) onSend();
+      } else if (event.key.toLowerCase() === "s") {
+        event.preventDefault();
+        if (event.repeat || saving || curlBlocked) return;
+        if (collectionId) onSave();
+        else if (targetCollection) onSaveAs(targetCollection);
+      }
+    };
+    window.addEventListener("keydown", handleShortcut);
+    return () => window.removeEventListener("keydown", handleShortcut);
+  }, [collectionId, curlBlocked, loading, onSave, onSaveAs, onSend, saving, shortcutsEnabled, targetCollection]);
 
   return (
     <section className="request-editor" aria-label="请求编辑">
@@ -219,7 +270,7 @@ export function RequestEditor({
         </div>
       )}
 
-      <div className="request-line">
+      <div className="request-actions">
         <input
           className="name-input"
           aria-label="请求名称"
@@ -227,49 +278,8 @@ export function RequestEditor({
           placeholder="请求名称"
           onChange={(event) => patch({ name: event.target.value })}
         />
-        <select
-          aria-label="请求方法"
-          value={draft.method}
-          onChange={(event) => patch({ method: event.target.value as Request["method"] })}
-        >
-          {HTTP_METHODS.map((method) => (
-            <option key={method} value={method}>
-              {method}
-            </option>
-          ))}
-        </select>
-        <input
-          className="url-input"
-          aria-label="请求 URL"
-          value={draft.url}
-          placeholder="https://example.com/{{path}} 或 {{baseUrl}}/me"
-          onChange={(event) => patch({ url: event.target.value })}
-        />
-        {loading ? (
-          <>
-            <button type="button" className="primary-button" disabled>
-              发送中…
-            </button>
-            <button type="button" className="danger-button" onClick={onCancel}>
-              取消请求
-            </button>
-          </>
-        ) : (
-          <button
-            type="button"
-            className="primary-button"
-            disabled={curlBlocked}
-            title={curlBlocked ? "cURL 导入存在未处理警告，已阻止发送" : undefined}
-            onClick={onSend}
-          >
-            发送
-          </button>
-        )}
-      </div>
-
-      <div className="request-actions">
         {collectionId ? (
-          <button type="button" className="secondary-button" onClick={onSave}>
+          <button type="button" className="secondary-button" disabled={saving} title="Ctrl / ⌘ + S" onClick={onSave}>
             保存请求
           </button>
         ) : (
@@ -290,7 +300,8 @@ export function RequestEditor({
             <button
               type="button"
               className="secondary-button"
-              disabled={!targetCollection}
+              disabled={!targetCollection || saving || curlBlocked}
+              title={targetCollection ? "Ctrl / ⌘ + S" : "请先在左侧新建集合"}
               onClick={() => onSaveAs(targetCollection)}
             >
               另存为新请求
@@ -308,6 +319,52 @@ export function RequestEditor({
         )}
       </div>
 
+      <div className="request-line">
+        <select
+          aria-label="请求方法"
+          value={draft.method}
+          onChange={(event) => patch({ method: event.target.value as Request["method"] })}
+        >
+          {HTTP_METHODS.map((method) => (
+            <option key={method} value={method}>
+              {method}
+            </option>
+          ))}
+        </select>
+        <input
+          className="url-input"
+          autoFocus={draftKind === "new"}
+          autoComplete="off"
+          spellCheck={false}
+          onKeyDown={(event) => {
+            if (event.key === "Enter" && !event.nativeEvent.isComposing &&
+                !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey) {
+              event.preventDefault();
+              if (!event.repeat && !loading && !curlBlocked) onSend();
+            }
+          }}
+          aria-label="请求 URL"
+          value={draft.url}
+          placeholder="https://example.com/{{path}} 或 {{baseUrl}}/me"
+          onChange={(event) => patch({ url: event.target.value })}
+        />
+        {loading ? (
+          <button type="button" className="danger-button" onClick={onCancel}>
+            取消请求
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="primary-button"
+            disabled={curlBlocked}
+            title={curlBlocked ? "cURL 导入存在未处理警告，已阻止发送" : "Ctrl / ⌘ + Enter"}
+            onClick={onSend}
+          >
+            发送
+          </button>
+        )}
+      </div>
+
       <div className="tabs" role="tablist" aria-label="请求配置">
         {(
           [
@@ -316,6 +373,7 @@ export function RequestEditor({
             ["body", "请求体"],
             ["auth", "鉴权"],
             ["scripts", "脚本"],
+            ["settings", "设置"],
           ] as [EditorTab, string][]
         ).map(([key, label]) => (
           <button
@@ -401,6 +459,21 @@ export function RequestEditor({
                     }
                   />
                 </label>
+                <div className="button-row">
+                  <button
+                    type="button"
+                    className="secondary-button small"
+                    onClick={formatBody}
+                    disabled={!draft.body.text.trim()}
+                  >
+                    格式化 JSON
+                  </button>
+                  {jsonError && (
+                    <span role="alert" className="hint">
+                      当前文本不是有效的 JSON，已保留原文。未加引号的变量可在发送时解析。
+                    </span>
+                  )}
+                </div>
               </>
             )}
             {draft.body.type === "url_encoded" && (
@@ -414,6 +487,7 @@ export function RequestEditor({
             {draft.body.type === "multipart" && (
               <MultipartEditor
                 parts={draft.body.parts}
+                onPickFile={onPickFile}
                 onChange={(parts) => updateBody({ type: "multipart", parts })}
               />
             )}
@@ -429,6 +503,27 @@ export function RequestEditor({
         )}
         {tab === "scripts" && (
           <ScriptsEditor scripts={draft.scripts} onChange={(scripts) => patch({ scripts })} />
+        )}
+        {tab === "settings" && (
+          <label className="field">
+            <span>请求超时（毫秒）</span>
+            <input
+              aria-label="请求超时（毫秒）"
+              type="number"
+              min={0}
+              step={1}
+              placeholder="沿用工作区默认值"
+              value={draft.timeout_ms ?? ""}
+              onChange={(event) => {
+                const { value, valueAsNumber } = event.target;
+                if (value === "") patch({ timeout_ms: null });
+                else if (Number.isSafeInteger(valueAsNumber) && valueAsNumber >= 0) {
+                  patch({ timeout_ms: valueAsNumber });
+                }
+              }}
+            />
+            <span>留空使用工作区设置，0 表示不限制时长。保存后批量运行和 CLI 也会使用该值。</span>
+          </label>
         )}
       </div>
     </section>

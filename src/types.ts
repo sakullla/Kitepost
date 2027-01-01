@@ -367,6 +367,7 @@ export interface CreateRequestArgs {
   name: string;
   method?: HttpMethod | null;
   url?: string | null;
+  draft?: Request;
 }
 
 export interface MoveItemArgs {

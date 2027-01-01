@@ -1,18 +1,19 @@
 import { useEffect, useState } from "react";
 
-import { clone } from "../lib";
 import type { Environment } from "../types";
 import { VariablesEditor } from "./KeyValueEditor";
 
 interface EnvironmentPanelProps {
+  visible: boolean;
   environments: Environment[];
   activeEnvironmentId: string | null;
-  onCreate: (name: string) => Promise<void>;
-  onSave: (environment: Environment) => Promise<void>;
+  onCreate: (name: string) => Promise<boolean>;
+  onSave: (environment: Environment) => Promise<boolean>;
   onDelete: (id: string) => Promise<void>;
 }
 
 export function EnvironmentPanel({
+  visible,
   environments,
   activeEnvironmentId,
   onCreate,
@@ -20,40 +21,29 @@ export function EnvironmentPanel({
   onDelete,
 }: EnvironmentPanelProps) {
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [draft, setDraft] = useState<Environment | null>(null);
+  const [drafts, setDrafts] = useState<Record<string, Environment>>({});
   const [newName, setNewName] = useState("");
   const [busy, setBusy] = useState(false);
+  const selected = environments.find((item) => item.id === selectedId) ?? environments[0];
+  const draft = selected && (drafts[selected.id] ?? selected);
+  const setDraft = (value: Environment) => {
+    setDrafts((current) => ({ ...current, [value.id]: value }));
+  };
 
   useEffect(() => {
-    if (environments.length === 0) {
-      setSelectedId(null);
-      setDraft(null);
-      return;
-    }
-    const currentExists =
-      selectedId !== null &&
-      environments.some((environment) => environment.id === selectedId);
-    const nextId = currentExists ? selectedId : environments[0].id;
-    if (nextId !== selectedId) {
-      setSelectedId(nextId);
-    }
-    setDraft((current) => {
-      // Keep unsaved edits for the currently selected environment across
-      // unrelated workspace reloads; only load a draft when switching to a
-      // different environment (or when none exists yet).
-      if (current && current.id === nextId) {
-        return current;
-      }
-      const selected = environments.find((environment) => environment.id === nextId);
-      return selected ? clone(selected) : null;
+    if (selected?.id) setSelectedId(selected.id);
+    setDrafts((current) => {
+      const removed = Object.keys(current).filter((id) => !environments.some((env) => env.id === id));
+      if (!removed.length) return current;
+      const next = { ...current };
+      for (const id of removed) delete next[id];
+      return next;
     });
-  }, [environments, selectedId]);
+  }, [environments, selected?.id]);
 
-  const selectEnvironment = (id: string) => {
-    setSelectedId(id);
-    const environment = environments.find((item) => item.id === id);
-    setDraft(environment ? clone(environment) : null);
-  };
+  // Unmount the variable editor on tab changes so revealed secrets are masked
+  // again, while preserving unsaved values in memory for each environment.
+  if (!visible) return null;
 
   const create = async () => {
     if (!newName.trim() || busy) {
@@ -61,8 +51,7 @@ export function EnvironmentPanel({
     }
     setBusy(true);
     try {
-      await onCreate(newName.trim());
-      setNewName("");
+      if (await onCreate(newName.trim())) setNewName("");
     } finally {
       setBusy(false);
     }
@@ -74,7 +63,14 @@ export function EnvironmentPanel({
     }
     setBusy(true);
     try {
-      await onSave(draft);
+      if (await onSave(draft)) {
+        setDrafts((current) => {
+          if (current[draft.id] !== draft) return current;
+          const next = { ...current };
+          delete next[draft.id];
+          return next;
+        });
+      }
     } finally {
       setBusy(false);
     }
@@ -107,11 +103,12 @@ export function EnvironmentPanel({
           <li key={environment.id}>
             <button
               type="button"
-              className={`env-item ${selectedId === environment.id ? "active" : ""}`}
+              className={`env-item ${selected?.id === environment.id ? "active" : ""}`}
               aria-label={`选择环境 ${environment.name}`}
-              onClick={() => selectEnvironment(environment.id)}
+              onClick={() => setSelectedId(environment.id)}
             >
-              {environment.name}
+              <span>{environment.name}</span>
+              {drafts[environment.id] && <span className="dirty-pill">未保存</span>}
               {environment.id === activeEnvironmentId && (
                 <span className="badge ok">当前</span>
               )}
@@ -121,7 +118,15 @@ export function EnvironmentPanel({
       </ul>
 
       {draft && (
-        <div className="env-editor">
+        <div
+          className="env-editor"
+          onKeyDown={(event) => {
+            if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") {
+              event.preventDefault();
+              if (!event.repeat && !event.nativeEvent.isComposing) void save();
+            }
+          }}
+        >
           <label className="field">
             <span>环境名称</span>
             <input

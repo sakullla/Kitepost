@@ -685,7 +685,7 @@ fn cli_invalid_inputs_exit_4_and_help_version_work() {
     assert!(help.contains("退出码:"), "{help}");
     let output = run_cli(&["--version".to_string()]);
     assert_eq!(exit_code(&output), 0);
-    assert!(stdout_text(&output).contains("kitepost 0.1.0"));
+    assert_eq!(stdout_text(&output).trim(), concat!("kitepost ", env!("CARGO_PKG_VERSION")));
 
     // No subcommand / unknown subcommand / unknown option.
     let output = run_cli(&[]);

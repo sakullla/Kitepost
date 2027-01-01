@@ -13,6 +13,7 @@ import type {
   Environment,
   KitepostError,
   RequestResultDto,
+  RunEventPayload,
   RunProgress,
   RunResultDto,
   RunSummary,
@@ -35,20 +36,10 @@ interface LiveRequest {
   duration_ms: number;
 }
 
-type BufferedRunEvent =
-  | { runId: string; kind: "run_started"; total: number }
-  | { runId: string; kind: "request_started"; index: number; path: string }
-  | {
-      runId: string;
-      kind: "request_finished";
-      request_id: string;
-      path: string;
-      status: RequestResultDto["status"];
-      http_status?: number | null;
-      duration_ms: number;
-    }
-  | { runId: string; kind: "run_progress"; progress: RunProgress }
-  | { runId: string; kind: "run_finished"; progress: RunProgress };
+const RUN_EVENTS = [
+  "run_started", "request_started", "request_finished", "run_progress", "run_finished",
+] as const;
+type BufferedRunEvent = Extract<RunEventPayload, { type: typeof RUN_EVENTS[number] }>;
 
 function initialProgress(runId: string, total: number): RunProgress {
   return {
@@ -155,28 +146,30 @@ export function RunPanel({
 
   const runIdRef = useRef<string | null>(null);
   const startingRef = useRef(false);
+  const completedRef = useRef<string | null>(null);
   const pendingEventsRef = useRef<BufferedRunEvent[]>([]);
   const finishedRef = useRef(onFinished);
   finishedRef.current = onFinished;
 
   const applyEvent = useCallback(
     (incoming: BufferedRunEvent) => {
-      switch (incoming.kind) {
+      if (completedRef.current === incoming.run_id) return;
+      switch (incoming.type) {
         case "run_started":
           setTotal(incoming.total);
-          setProgress(initialProgress(incoming.runId, incoming.total));
+          setProgress(initialProgress(incoming.run_id, incoming.total));
           break;
         case "request_started":
           setProgress((current) => ({
-            ...(current ?? initialProgress(incoming.runId, 0)),
-            run_id: incoming.runId,
+            ...(current ?? initialProgress(incoming.run_id, 0)),
+            run_id: incoming.run_id,
             current_index: incoming.index,
             current_path: incoming.path,
           }));
           break;
         case "request_finished":
           setLiveRequests((current) => [
-            ...current.filter((item) => item.path !== incoming.path),
+            ...current.filter((item) => item.request_id !== incoming.request_id),
             {
               request_id: incoming.request_id,
               path: incoming.path,
@@ -193,7 +186,8 @@ export function RunPanel({
           setProgress(incoming.progress);
           setRunning(false);
           setStopping(false);
-          const finishedRunId = incoming.runId;
+          const finishedRunId = incoming.run_id;
+          completedRef.current = finishedRunId;
           backend
             .getRunResult(finishedRunId)
             .then((runResult) => {
@@ -225,7 +219,7 @@ export function RunPanel({
         pendingEventsRef.current.push(incoming);
         return;
       }
-      if (runIdRef.current === null || incoming.runId !== runIdRef.current) {
+      if (runIdRef.current === null || incoming.run_id !== runIdRef.current) {
         return;
       }
       applyEvent(incoming);
@@ -241,6 +235,12 @@ export function RunPanel({
     () => (selectedCollection ? collectFolderOptions(selectedCollection) : []),
     [selectedCollection],
   );
+
+  useEffect(() => {
+    if (!running && folder && !folderOptions.some((option) => option.path === folder)) {
+      setFolder("");
+    }
+  }, [folder, folderOptions, running]);
 
   useEffect(() => {
     if (collections.length === 0) {
@@ -259,67 +259,16 @@ export function RunPanel({
     let disposed = false;
     const unlisteners: Array<() => void> = [];
 
-    const register = async () => {
-      const un1 = await backend.listen("run_started", (payload) => {
-        handleIncoming({ runId: payload.run_id, kind: "run_started", total: payload.total });
-      });
-      if (disposed) {
-        un1();
-      } else {
-        unlisteners.push(un1);
-      }
-
-      const un2 = await backend.listen("request_started", (payload) => {
-        handleIncoming({
-          runId: payload.run_id,
-          kind: "request_started",
-          index: payload.index,
-          path: payload.path,
+    for (const name of RUN_EVENTS) {
+      void backend.listen(name, handleIncoming)
+        .then((unlisten) => {
+          if (disposed) unlisten();
+          else unlisteners.push(unlisten);
+        })
+        .catch((err) => {
+          if (!disposed) setError(normalizeError(err));
         });
-      });
-      if (disposed) {
-        un2();
-      } else {
-        unlisteners.push(un2);
-      }
-
-      const un3 = await backend.listen("request_finished", (payload) => {
-        handleIncoming({
-          runId: payload.run_id,
-          kind: "request_finished",
-          request_id: payload.request_id,
-          path: payload.path,
-          status: payload.status,
-          http_status: payload.http_status,
-          duration_ms: payload.duration_ms,
-        });
-      });
-      if (disposed) {
-        un3();
-      } else {
-        unlisteners.push(un3);
-      }
-
-      const un4 = await backend.listen("run_progress", (payload) => {
-        handleIncoming({ runId: payload.run_id, kind: "run_progress", progress: payload.progress });
-      });
-      if (disposed) {
-        un4();
-      } else {
-        unlisteners.push(un4);
-      }
-
-      const un5 = await backend.listen("run_finished", (payload) => {
-        handleIncoming({ runId: payload.run_id, kind: "run_finished", progress: payload.progress });
-      });
-      if (disposed) {
-        un5();
-      } else {
-        unlisteners.push(un5);
-      }
-    };
-
-    void register();
+    }
     return () => {
       disposed = true;
       for (const unlisten of unlisteners) {
@@ -327,6 +276,33 @@ export function RunPanel({
       }
     };
   }, [backend, handleIncoming]);
+
+  // Reset this timer on progress. A missing final event (for example while
+  // listeners are registering) must not leave the panel permanently running.
+  useEffect(() => {
+    if (!running || !runId) return;
+    let disposed = false;
+    const timer = window.setTimeout(async () => {
+      try {
+        const snapshot = await backend.getRunProgress(runId);
+        if (disposed || runIdRef.current !== runId || completedRef.current === runId) return;
+        handleIncoming({
+          type: snapshot.finished ? "run_finished" : "run_progress",
+          run_id: runId,
+          progress: snapshot,
+        });
+      } catch (err) {
+        if (disposed || runIdRef.current !== runId || completedRef.current === runId) return;
+        setError(normalizeError(err));
+        setStopping(false);
+        setRunning(false);
+      }
+    }, 2000);
+    return () => {
+      disposed = true;
+      window.clearTimeout(timer);
+    };
+  }, [backend, handleIncoming, progress, runId, running]);
 
   const start = async () => {
     if (!collectionId || running || startingRef.current) {
@@ -336,6 +312,7 @@ export function RunPanel({
     // invoke response returns the new run_id, and a previous run_id must never
     // filter the new run's events.
     startingRef.current = true;
+    completedRef.current = null;
     pendingEventsRef.current = [];
     runIdRef.current = null;
     setRunId(null);
@@ -364,7 +341,7 @@ export function RunPanel({
       pendingEventsRef.current = [];
       startingRef.current = false;
       for (const incoming of buffered) {
-        if (incoming.runId === newRunId) {
+        if (incoming.run_id === newRunId) {
           applyEvent(incoming);
         }
       }
@@ -402,7 +379,7 @@ export function RunPanel({
     result && selectedIndex !== null ? result.requests[selectedIndex] ?? null : null;
 
   return (
-    <aside className="run-panel" aria-label="批量运行面板">
+    <aside className="run-panel" id="batch-runner" aria-label="批量运行面板">
       <h2>批量运行</h2>
 
       <label className="field">
@@ -508,7 +485,7 @@ export function RunPanel({
       {running && liveRequests.length > 0 && !result && (
         <ul className="live-request-list">
           {liveRequests.map((item) => (
-            <li key={item.path}>
+            <li key={item.request_id}>
               <span className={`badge ${item.status === "passed" ? "ok" : "bad"}`}>
                 {requestStatusLabel(item.status)}
               </span>

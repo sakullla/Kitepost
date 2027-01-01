@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { tauriBackend, type Backend } from "./backend";
+import { ConfirmDialog, type Confirmation } from "./components/Modal";
 import { ContainerEditor } from "./components/ContainerEditor";
 import { CurlExportDialog, CurlImportDialog } from "./components/CurlDialogs";
 import { ImportExportDialog } from "./components/ImportExportDialog";
@@ -10,11 +11,13 @@ import { RunPanel } from "./components/RunPanel";
 import { Sidebar, type SidebarTab } from "./components/Sidebar";
 import {
   clone,
+  createEmptyRequest,
   effectiveAuth,
   errorKindLabel,
   findFolderInCollection,
   findRequestContext,
   findRequestInCollection,
+  formatTimestamp,
   itemToFolder,
   itemToRequest,
   newId,
@@ -72,6 +75,8 @@ const IDLE_RESPONSE: ResponseState = {
   locallyCancelled: false,
 };
 
+const COMPACT_WINDOW = "(max-width: 1120px)";
+
 function findFolderChain(collection: Collection, folderId: string): Folder[] | null {
   const walk = (items: Item[], chain: Folder[]): Folder[] | null => {
     for (const item of items) {
@@ -127,28 +132,47 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
   const [selection, setSelection] = useState<Selection>({ kind: "none" });
   const [response, setResponse] = useState<ResponseState>(IDLE_RESPONSE);
 
+  const [confirmation, setConfirmation] = useState<Confirmation | null>(null);
+  const [compact, setCompact] = useState(() => !!window.matchMedia?.(COMPACT_WINDOW).matches);
+  const [runVisible, setRunVisible] = useState(!compact);
+  const showingRunOnly = compact && runVisible;
+  const [saving, setSaving] = useState(false);
   const [showImportExport, setShowImportExport] = useState(false);
   const [showCurlImport, setShowCurlImport] = useState(false);
   const [showCurlExport, setShowCurlExport] = useState(false);
 
   const requestSeqRef = useRef(0);
   const activeSendRef = useRef<{ seq: number; requestId: string } | null>(null);
-  const cancelledSeqsRef = useRef<Set<number>>(new Set());
+  const savingRef = useRef(false);
   const selectionRef = useRef<Selection>(selection);
   selectionRef.current = selection;
+
+  useEffect(() => {
+    const media = window.matchMedia?.(COMPACT_WINDOW);
+    if (!media) return;
+    const resize = () => {
+      setCompact(media.matches);
+      setRunVisible(!media.matches);
+    };
+    media.addEventListener("change", resize);
+    return () => media.removeEventListener("change", resize);
+  }, []);
 
   const applyWorkspace = useCallback((snapshot: WorkspaceSnapshot) => {
     setDataDir(snapshot.data_dir);
     setCollections(snapshot.collections);
     setEnvironments(snapshot.environments);
     setSettings(snapshot.settings ?? {});
-    setHistory(snapshot.history ?? []);
+    setHistory([...(snapshot.history ?? [])].sort((a, b) => b.sent_at_ms - a.sent_at_ms));
     setWarnings(snapshot.warnings ?? []);
   }, []);
 
+  const reloadSeq = useRef(0);
   const reloadWorkspace = useCallback(async () => {
+    const seq = ++reloadSeq.current;
     const snapshot = await backend.getWorkspace();
-    applyWorkspace(snapshot);
+    if (seq === reloadSeq.current) applyWorkspace(snapshot);
+    return snapshot;
   }, [backend, applyWorkspace]);
 
   useEffect(() => {
@@ -178,9 +202,11 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
   const activeEnvironmentId = settings.active_environment_id ?? null;
 
   const resetResponse = useCallback(() => {
+    const active = activeSendRef.current;
+    if (active) void backend.cancelRequest(active.seq, active.requestId).catch(() => undefined);
     activeSendRef.current = null;
     setResponse(IDLE_RESPONSE);
-  }, []);
+  }, [backend]);
 
   const reportError = useCallback((error: unknown) => {
     const normalized = normalizeError(error);
@@ -194,8 +220,10 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
         if (successMessage) {
           setNotice({ kind: "info", message: successMessage });
         }
+        return true;
       } catch (error) {
         reportError(error);
+        return false;
       }
     },
     [reportError],
@@ -205,15 +233,56 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
   // Selection helpers
   // ---------------------------------------------------------------------
 
+  const navigate = useCallback((key: string | null, next: Selection) => {
+    const current = selectionRef.current;
+    if (compact) setRunVisible(false);
+    if (key && selectedKey === key && current.kind !== "none") return;
+    const proceed = () => {
+      resetResponse();
+      setSelectedKey(key);
+      setSelection(next);
+    };
+    if (current.kind !== "none" && current.dirty) {
+      const name = current.kind === "request" ? current.draft.name : current.value.name;
+      setConfirmation({
+        title: "放弃未保存的修改？",
+        message: `「${name || "未命名"}」中的修改将丢失。可以取消并先保存。`,
+        action: "放弃修改",
+        proceed,
+      });
+    } else {
+      proceed();
+    }
+  }, [compact, resetResponse, selectedKey]);
+
+  const newRequest = useCallback(() => {
+    navigate(null, {
+      kind: "request",
+      draft: createEmptyRequest("未命名请求"),
+      collectionId: null,
+      source: "new",
+      dirty: false,
+      curlWarnings: [],
+      curlBlocked: false,
+    });
+  }, [navigate]);
+
+  const confirmRemoval = useCallback((name: string, proceed: () => void, children = false) => {
+    setConfirmation({
+      title: `删除「${name}」？`,
+      message: children ? "其中的文件夹和请求也会一并删除，此操作无法撤销。" : "此操作无法撤销。",
+      action: "确认删除",
+      proceed,
+    });
+  }, []);
+
   const openRequest = useCallback(
     (
       collection: Collection,
       request: Request & { type?: string },
     ) => {
       const clean = itemToRequest(request);
-      resetResponse();
-      setSelectedKey(`request:${clean.id}`);
-      setSelection({
+      navigate(`request:${clean.id}`, {
         kind: "request",
         draft: clone(clean),
         collectionId: collection.id,
@@ -223,14 +292,12 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
         curlBlocked: false,
       });
     },
-    [resetResponse],
+    [navigate],
   );
 
   const openCollection = useCallback(
     (collection: Collection) => {
-      resetResponse();
-      setSelectedKey(`collection:${collection.id}`);
-      setSelection({
+      navigate(`collection:${collection.id}`, {
         kind: "container",
         target: "collection",
         collectionId: collection.id,
@@ -239,14 +306,12 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
         dirty: false,
       });
     },
-    [resetResponse],
+    [navigate],
   );
 
   const openFolder = useCallback(
     (collection: Collection, folder: Folder) => {
-      resetResponse();
-      setSelectedKey(`folder:${folder.id}`);
-      setSelection({
+      navigate(`folder:${folder.id}`, {
         kind: "container",
         target: "folder",
         collectionId: collection.id,
@@ -255,16 +320,14 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
         dirty: false,
       });
     },
-    [resetResponse],
+    [navigate],
   );
 
   const openHistoryEntry = useCallback(
     (entry: HistoryEntry) => {
-      resetResponse();
       const draft = clone(entry.request);
       draft.id = newId();
-      setSelectedKey(`history:${entry.id}`);
-      setSelection({
+      navigate(`history:${entry.id}`, {
         kind: "request",
         draft,
         collectionId: null,
@@ -274,7 +337,7 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
         curlBlocked: false,
       });
     },
-    [resetResponse],
+    [navigate],
   );
 
   // ---------------------------------------------------------------------
@@ -300,7 +363,7 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
           current.kind === "container" &&
           current.target === "collection" &&
           current.collectionId === id
-            ? { ...current, value: { ...current.value, name }, dirty: false }
+            ? { ...current, value: { ...current.value, name } }
             : current,
         );
       });
@@ -308,30 +371,29 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
     [backend, reloadWorkspace, runAction],
   );
 
+  const refreshAfterDelete = useCallback(async () => {
+    const snapshot = await reloadWorkspace();
+    const current = selectionRef.current;
+    if (current.kind === "none" || !current.collectionId) return;
+    const collection = snapshot.collections.find((item) => item.id === current.collectionId);
+    const exists = collection && (current.kind === "request"
+      ? findRequestInCollection(collection, current.draft.id)
+      : !current.folderId || findFolderInCollection(collection, current.folderId));
+    if (!exists) {
+      resetResponse();
+      setSelectedKey(null);
+      setSelection({ kind: "none" });
+    }
+  }, [reloadWorkspace, resetResponse]);
+
   const handleDeleteCollection = useCallback(
     async (id: string) => {
       await runAction(async () => {
         await backend.deleteCollection(id);
-        await reloadWorkspace();
-        setSelection((current) => {
-          if (
-            current.kind === "container" &&
-            current.target === "collection" &&
-            current.collectionId === id
-          ) {
-            return { kind: "none" };
-          }
-          if (
-            current.kind === "request" &&
-            current.collectionId === id
-          ) {
-            return { kind: "none" };
-          }
-          return current;
-        });
+        await refreshAfterDelete();
       });
     },
-    [backend, reloadWorkspace, runAction],
+    [backend, refreshAfterDelete, runAction],
   );
 
   const handleCreateFolder = useCallback(
@@ -354,15 +416,14 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
           method: "GET",
           url: "",
         });
-        const snapshot = await backend.getWorkspace();
-        applyWorkspace(snapshot);
+        const snapshot = await reloadWorkspace();
         const collection = snapshot.collections.find((item) => item.id === collectionId);
         if (collection) {
           openRequest(collection, created);
         }
       });
     },
-    [applyWorkspace, backend, openRequest, runAction],
+    [backend, openRequest, reloadWorkspace, runAction],
   );
 
   const handleRenameItem = useCallback(
@@ -446,23 +507,10 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
         } else {
           await backend.deleteFolder(collectionId, item.id);
         }
-        await reloadWorkspace();
-        setSelection((current) => {
-          if (current.kind === "request" && current.draft.id === item.id) {
-            return { kind: "none" };
-          }
-          if (
-            current.kind === "container" &&
-            current.target === "folder" &&
-            current.folderId === item.id
-          ) {
-            return { kind: "none" };
-          }
-          return current;
-        });
+        await refreshAfterDelete();
       });
     },
-    [backend, reloadWorkspace, runAction],
+    [backend, refreshAfterDelete, runAction],
   );
 
   // ---------------------------------------------------------------------
@@ -471,7 +519,7 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
 
   const handleCreateEnvironment = useCallback(
     async (name: string) => {
-      await runAction(async () => {
+      return runAction(async () => {
         await backend.createEnvironment(name);
         await reloadWorkspace();
       }, `已创建环境「${name}」`);
@@ -481,7 +529,7 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
 
   const handleSaveEnvironment = useCallback(
     async (environment: Environment) => {
-      await runAction(async () => {
+      return runAction(async () => {
         await backend.saveEnvironment(environment);
         await reloadWorkspace();
       }, `已保存环境「${environment.name}」`);
@@ -524,6 +572,31 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
     }, "已清空历史");
   }, [backend, reloadWorkspace, runAction]);
 
+  // Stable callbacks let the sidebar skip rebuilding the entire collection
+  // tree on every keystroke in the request editor.
+  const askDeleteCollection = useCallback(async (id: string) => {
+    const name = collections.find((item) => item.id === id)?.name ?? "集合";
+    confirmRemoval(name, () => void handleDeleteCollection(id), true);
+  }, [collections, confirmRemoval, handleDeleteCollection]);
+
+  const askDeleteItem = useCallback(async (id: string, item: Item) => {
+    confirmRemoval(item.name, () => void handleDeleteItem(id, item), item.type === "folder");
+  }, [confirmRemoval, handleDeleteItem]);
+
+  const askDeleteEnvironment = useCallback(async (id: string) => {
+    const name = environments.find((item) => item.id === id)?.name ?? "环境";
+    confirmRemoval(name, () => void handleDeleteEnvironment(id));
+  }, [confirmRemoval, environments, handleDeleteEnvironment]);
+
+  const askClearHistory = useCallback(async () => {
+    setConfirmation({
+      title: "清空所有历史记录？",
+      message: "历史记录将被永久删除，已保存的集合与环境不受影响。",
+      action: "确认清空",
+      proceed: () => void handleClearHistory(),
+    });
+  }, [handleClearHistory]);
+
   // ---------------------------------------------------------------------
   // Request editor actions
   // ---------------------------------------------------------------------
@@ -534,56 +607,85 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
     );
   }, []);
 
+  const pickMultipartFile = useCallback(async (index: number) => {
+    const current = selectionRef.current;
+    if (current.kind !== "request" || current.draft.body.type !== "multipart") return;
+    const part = current.draft.body.parts[index];
+    if (part?.type !== "file") return;
+    try {
+      const path = await backend.pickOpenFile({ title: "选择上传文件" });
+      if (!path) return;
+      setSelection((latest) => {
+        if (latest.kind !== "request" || latest.draft.body.type !== "multipart" ||
+            latest.draft.body.parts[index] !== part) return latest;
+        const parts = latest.draft.body.parts.slice();
+        parts[index] = { ...part, path };
+        return {
+          ...latest,
+          dirty: true,
+          draft: { ...latest.draft, body: { type: "multipart", parts } },
+        };
+      });
+    } catch (error) {
+      reportError(error);
+    }
+  }, [backend, reportError]);
+
+  const persistRequest = useCallback(async (work: () => Promise<void>, message: string) => {
+    if (savingRef.current) return;
+    savingRef.current = true;
+    setSaving(true);
+    try {
+      await runAction(work, message);
+    } finally {
+      savingRef.current = false;
+      setSaving(false);
+    }
+  }, [runAction]);
+
   const saveRequest = useCallback(async () => {
     const current = selectionRef.current;
     if (current.kind !== "request" || !current.collectionId) {
       return;
     }
-    await runAction(async () => {
-      const saved = await backend.saveRequest(current.collectionId as string, current.draft);
+    const collectionId = current.collectionId;
+    await persistRequest(async () => {
+      const saved = await backend.saveRequest(collectionId, current.draft);
       await reloadWorkspace();
       setSelection((latest) =>
-        latest.kind === "request" && latest.draft.id === saved.id
+        latest.kind === "request" && latest === current
           ? { ...latest, draft: saved, dirty: false, source: "collection" }
           : latest,
       );
     }, `已保存请求「${current.draft.name}」`);
-  }, [backend, reloadWorkspace, runAction]);
+  }, [backend, reloadWorkspace, persistRequest]);
 
   const saveRequestAs = useCallback(
     async (targetCollectionId: string) => {
       const current = selectionRef.current;
-      if (current.kind !== "request") {
-        return;
-      }
-      await runAction(async () => {
-        const created = await backend.createRequest({
+      if (current.kind !== "request" || current.curlBlocked) return;
+      const name = current.draft.name.trim() || "未命名请求";
+      await persistRequest(async () => {
+        const saved = await backend.createRequest({
           collection_id: targetCollectionId,
-          parent_folder_id: null,
-          name: current.draft.name || "未命名请求",
-          method: current.draft.method,
-          url: current.draft.url,
+          name,
+          draft: current.draft,
         });
-        const saved = await backend.saveRequest(targetCollectionId, {
-          ...current.draft,
-          id: created.id,
-        });
+        const latest = selectionRef.current;
+        if (latest.kind === "request" && latest.draft.id === current.draft.id) {
+          setSelectedKey(`request:${saved.id}`);
+          setSelection({
+            ...latest,
+            draft: latest === current ? saved : { ...latest.draft, id: saved.id },
+            collectionId: targetCollectionId,
+            source: "collection",
+            dirty: latest !== current,
+          });
+        }
         await reloadWorkspace();
-        setSelectedKey(`request:${saved.id}`);
-        setSelection((latest) =>
-          latest.kind === "request" && latest === current
-            ? {
-                ...latest,
-                draft: saved,
-                collectionId: targetCollectionId,
-                source: "collection",
-                dirty: false,
-              }
-            : latest,
-        );
-      }, `已另存请求「${current.draft.name}」`);
+      }, `已另存请求「${name}」`);
     },
-    [backend, reloadWorkspace, runAction],
+    [backend, reloadWorkspace, persistRequest],
   );
 
   const isActiveSend = useCallback((seq: number, requestId: string) => {
@@ -591,14 +693,18 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
     return (
       !!active &&
       active.seq === seq &&
-      active.requestId === requestId &&
-      !cancelledSeqsRef.current.has(seq)
+      active.requestId === requestId
     );
   }, []);
 
   const send = useCallback(async () => {
     const current = selectionRef.current;
     if (current.kind !== "request") {
+      return;
+    }
+    if (activeSendRef.current) return;
+    if (!current.draft.url.trim()) {
+      setNotice({ kind: "error", message: "请先填写请求 URL。" });
       return;
     }
     if (current.curlBlocked) {
@@ -608,11 +714,11 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
       });
       return;
     }
+    setNotice(null);
     const seq = requestSeqRef.current + 1;
     requestSeqRef.current = seq;
     const requestId = current.draft.id;
     activeSendRef.current = { seq, requestId };
-    cancelledSeqsRef.current.delete(seq);
     setResponse({
       loading: true,
       result: null,
@@ -652,6 +758,7 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
       }
       activeSendRef.current = null;
       if (!responseValue.result) {
+        setResponse({ ...IDLE_RESPONSE, error: { kind: "internal", message: "请求未返回结果，请重试。" } });
         return;
       }
       setResponse({
@@ -681,7 +788,6 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
     if (!active) {
       return;
     }
-    cancelledSeqsRef.current.add(active.seq);
     activeSendRef.current = null;
     setResponse({
       loading: false,
@@ -704,9 +810,7 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
 
   const handleCurlImported = useCallback(
     (result: CurlImportDto) => {
-      resetResponse();
-      setSelectedKey(null);
-      setSelection({
+      navigate(null, {
         kind: "request",
         draft: clone(result.request),
         collectionId: null,
@@ -716,7 +820,7 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
         curlBlocked: result.blocked || (result.warnings?.length ?? 0) > 0,
       });
     },
-    [resetResponse],
+    [navigate],
   );
 
   // ---------------------------------------------------------------------
@@ -795,10 +899,9 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
       } else if (current.folderId) {
         await backend.deleteFolder(current.collectionId, current.folderId);
       }
-      await reloadWorkspace();
-      setSelection({ kind: "none" });
+      await refreshAfterDelete();
     });
-  }, [backend, reloadWorkspace, runAction]);
+  }, [backend, refreshAfterDelete, runAction]);
 
   // ---------------------------------------------------------------------
   // Derived view data
@@ -842,17 +945,53 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
     return { effective: effectiveFolderAuth(collection, folder) };
   }, [collections, selection]);
 
+  useEffect(() => {
+    const handleShortcut = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing || event.repeat || event.altKey ||
+          event.shiftKey || !(event.ctrlKey || event.metaKey) ||
+          confirmation || showCurlImport || showCurlExport || showImportExport || !workspaceLoaded || initError) return;
+      if (event.key.toLowerCase() === "n") {
+        event.preventDefault();
+        newRequest();
+      } else if (!showingRunOnly && selection.kind === "container" && event.key.toLowerCase() === "s") {
+        event.preventDefault();
+        void saveContainer();
+      }
+    };
+    window.addEventListener("keydown", handleShortcut);
+    return () => window.removeEventListener("keydown", handleShortcut);
+  }, [confirmation, initError, newRequest, saveContainer, selection.kind, showCurlExport, showCurlImport, showImportExport, showingRunOnly, workspaceLoaded]);
+
+  useEffect(() => {
+    if (notice?.kind !== "info") return;
+    const timer = window.setTimeout(() => setNotice(null), 3500);
+    return () => window.clearTimeout(timer);
+  }, [notice]);
+
   const workspaceWarnings = warnings;
 
   return (
     <main className="app-shell">
       <header className="app-header">
         <div className="brand">
-          <h1>Kitepost</h1>
-          <p title={dataDir}>本地优先的开源 API 客户端 · 免登录</p>
+          <svg aria-hidden="true" width="30" height="32" viewBox="0 0 30 32" fill="none">
+            <path d="M2 10 17 1l11 8-14 16Z" fill="#2555db"/>
+            <path d="M17 1 14 25 28 9Z" fill="#5889ff"/>
+            <path d="m2 10 12 3 14-4M14 13l3-12" stroke="white" strokeWidth="1.6"/>
+            <path d="M14 25c-3 6-7 1-10 5" stroke="#2555db" strokeWidth="2" strokeLinecap="round"/>
+          </svg>
+          <h1 title={dataDir}>
+            <button type="button" aria-label="返回工作区首页" onClick={() => navigate(null, { kind: "none" })}>
+              Kitepost
+            </button>
+          </h1>
         </div>
 
         <div className="header-controls">
+          <button type="button" className="primary-button" title="Ctrl / ⌘ + N"
+            onClick={newRequest} disabled={!workspaceLoaded || !!initError}>
+            ＋ 新请求
+          </button>
           <label className="header-env">
             <span>环境</span>
             <select
@@ -882,7 +1021,11 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
           >
             导入/导出
           </button>
-          <span className="offline-pill">本地离线</span>
+          <button type="button" className="secondary-button run-toggle" aria-controls="batch-runner"
+            aria-pressed={runVisible} onClick={() => setRunVisible(!runVisible)}>
+            {showingRunOnly ? "返回编辑" : "批量运行"}
+          </button>
+          <span title={dataDir} className="offline-pill">本地工作区</span>
         </div>
       </header>
 
@@ -921,7 +1064,7 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
           正在加载本地工作区…
         </div>
       ) : (
-        <div className="workspace-grid">
+        <div className={`workspace-grid${runVisible ? "" : " run-hidden"}`}>
           <Sidebar
             activeTab={sidebarTab}
             onTabChange={setSidebarTab}
@@ -935,27 +1078,44 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
             onSelectFolder={openFolder}
             onCreateCollection={handleCreateCollection}
             onRenameCollection={handleRenameCollection}
-            onDeleteCollection={handleDeleteCollection}
+            onDeleteCollection={askDeleteCollection}
             onCreateFolder={handleCreateFolder}
             onCreateRequest={handleCreateRequest}
             onRenameItem={handleRenameItem}
             onDuplicateItem={handleDuplicateItem}
             onMoveItem={handleMoveItem}
-            onDeleteItem={handleDeleteItem}
+            onDeleteItem={askDeleteItem}
             onOpenHistory={openHistoryEntry}
-            onClearHistory={handleClearHistory}
+            onClearHistory={askClearHistory}
             onCreateEnvironment={handleCreateEnvironment}
             onSaveEnvironment={handleSaveEnvironment}
-            onDeleteEnvironment={handleDeleteEnvironment}
+            onDeleteEnvironment={askDeleteEnvironment}
           />
 
-          <section className="main-panel">
+          <section className="main-panel" hidden={showingRunOnly}>
             {selection.kind === "none" && (
               <div className="empty-state">
-                <h2>开始使用 Kitepost</h2>
-                <p>
-                  从左侧集合选择请求，或新建集合与请求。所有集合、环境、脚本与历史仅保存在本机。
-                </p>
+                <h2>{collections.length || history.length ? "继续调试" : "发送第一个请求"}</h2>
+                <p>直接输入 URL 试发请求，也可以导入 cURL 或 Postman 集合。</p>
+                <button type="button" className="primary-button" onClick={newRequest} disabled={!!initError}>
+                  新建临时请求 <kbd>Ctrl / ⌘ N</kbd>
+                </button>
+                {history.length > 0 && sidebarTab !== "history" && (
+                  <section className="recent-requests" aria-label="最近请求">
+                    <h3>最近请求</h3>
+                    <p>点击打开历史草稿，不会自动发送。</p>
+                    {history.slice(0, 5).map((entry) => (
+                      <button key={entry.id} type="button" onClick={() => openHistoryEntry(entry)}>
+                        <span className={`method-tag method-${entry.request.method.toLowerCase()}`}>
+                          {entry.request.method}
+                        </span>
+                        <span title={entry.request_path}>{entry.request_path}</span>
+                        <span>{formatTimestamp(entry.sent_at_ms)}</span>
+                      </button>
+                    ))}
+                  </section>
+                )}
+                <p className="shortcut-hint">Ctrl / ⌘ + Enter 发送　·　Ctrl / ⌘ + S 保存　·　Ctrl / ⌘ + F 查找响应</p>
               </div>
             )}
 
@@ -977,7 +1137,7 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
                 onChangeAuth={(auth) => updateContainer({ auth })}
                 onChangeScripts={(scripts) => updateContainer({ scripts })}
                 onSave={() => void saveContainer()}
-                onDelete={() => void deleteContainer()}
+                onDelete={() => confirmRemoval(selection.value.name, () => void deleteContainer(), true)}
               />
             )}
 
@@ -993,9 +1153,12 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
                   effectiveAuthValue={requestEditorContext.effective}
                   inheritLabel={requestEditorContext.inheritLabel}
                   loading={response.loading}
+                  saving={saving}
+                  shortcutsEnabled={!showingRunOnly && !confirmation && !showCurlImport && !showCurlExport && !showImportExport}
                   curlWarnings={selection.curlWarnings}
                   curlBlocked={selection.curlBlocked}
                   onChange={patchRequest}
+                  onPickFile={(index) => void pickMultipartFile(index)}
                   onSend={() => void send()}
                   onCancel={() => void cancel()}
                   onSave={() => void saveRequest()}
@@ -1020,34 +1183,39 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
         </div>
       )}
 
-      <ImportExportDialog
-        open={showImportExport}
-        onClose={() => setShowImportExport(false)}
-        backend={backend}
-        collections={collections}
-        environments={environments}
-        selectedCollectionId={
-          selection.kind === "container" || selection.kind === "request"
-            ? selection.collectionId
-            : null
-        }
-        selectedEnvironmentId={activeEnvironmentId}
-        onWorkspaceChanged={reloadWorkspace}
-      />
+      {confirmation && <ConfirmDialog value={confirmation} onClose={() => setConfirmation(null)} />}
 
-      <CurlImportDialog
-        open={showCurlImport}
-        onClose={() => setShowCurlImport(false)}
-        backend={backend}
-        onImported={handleCurlImported}
-      />
+      {showImportExport && (
+        <ImportExportDialog
+          onClose={() => setShowImportExport(false)}
+          backend={backend}
+          collections={collections}
+          environments={environments}
+          selectedCollectionId={
+            selection.kind === "container" || selection.kind === "request"
+              ? selection.collectionId
+              : null
+          }
+          selectedEnvironmentId={activeEnvironmentId}
+          onWorkspaceChanged={async () => { await reloadWorkspace(); }}
+        />
+      )}
 
-      <CurlExportDialog
-        open={showCurlExport}
-        onClose={() => setShowCurlExport(false)}
-        backend={backend}
-        request={selection.kind === "request" ? selection.draft : null}
-      />
+      {showCurlImport && (
+        <CurlImportDialog
+          onClose={() => setShowCurlImport(false)}
+          backend={backend}
+          onImported={handleCurlImported}
+        />
+      )}
+
+      {showCurlExport && (
+        <CurlExportDialog
+          onClose={() => setShowCurlExport(false)}
+          backend={backend}
+          request={selection.kind === "request" ? selection.draft : null}
+        />
+      )}
     </main>
   );
 }

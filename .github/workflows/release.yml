@@ -1,0 +1,79 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Check release version
+        shell: python
+        run: |
+          import json, os, re, tomllib
+          from pathlib import Path
+          version = tomllib.loads(Path("Cargo.toml").read_text(encoding='utf-8'))["workspace"]["package"]["version"]
+          if not re.fullmatch(r"\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?", version):
+              raise SystemExit(f"Unsupported version: {version}")
+          for path in ("package.json", "package-lock.json", "src-tauri/tauri.conf.json"):
+              manifest = json.loads(Path(path).read_text(encoding="utf-8"))
+              if manifest["version"] != version:
+                  raise SystemExit(f"{path} must match Cargo.toml ({version})")
+              if path == "package-lock.json" and manifest["packages"][""]["version"] != version:
+                  raise SystemExit("Run npm install --package-lock-only to refresh the root package")
+          if os.environ["GITHUB_EVENT_NAME"] == "push" and os.environ["GITHUB_REF_NAME"] != f"v{version}":
+              raise SystemExit(f"Expected tag v{version}")
+
+  build:
+    needs: version
+    uses: ./.github/workflows/ci.yml
+    with:
+      package: true
+
+  publish:
+    if: github.event_name == 'push'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: kitepost-*
+          merge-multiple: true
+          path: release
+      - name: Publish installers, CLI archives and checksums
+        working-directory: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          assets=(Kitepost-*.exe Kitepost-*.dmg Kitepost-*.deb kitepost-cli-*.zip kitepost-cli-*.tar.gz)
+          if (( ${#assets[@]} != 6 )); then
+            echo "Expected three desktop installers and three CLI archives" >&2
+            exit 1
+          fi
+          for asset in "${assets[@]}"; do
+            test -s "$asset"
+          done
+          sha256sum "${assets[@]}" > SHA256SUMS
+          flags=()
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+            flags+=(--prerelease --latest=false)
+          fi
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --generate-notes --title "Kitepost $GITHUB_REF_NAME" \
+            "${flags[@]}" "${assets[@]}" SHA256SUMS

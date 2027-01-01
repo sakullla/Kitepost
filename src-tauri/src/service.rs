@@ -60,6 +60,9 @@ use uuid::Uuid;
 /// Maximum number of redacted service log entries kept in memory.
 const MAX_LOG_ENTRIES: usize = 500;
 
+/// Bound retained batch reports without touching persisted request history.
+const MAX_COMPLETED_RUNS: usize = 32;
+
 /// Tauri event names emitted by the service.
 pub const EVENT_SINGLE_REQUEST_STARTED: &str = "single_request_started";
 pub const EVENT_SINGLE_REQUEST_RESULT: &str = "single_request_result";
@@ -415,6 +418,9 @@ pub struct CreateRequestArgs {
     pub method: Option<HttpMethod>,
     #[serde(default)]
     pub url: Option<String>,
+    /// Persist a complete imported or unsaved request in a single workspace write.
+    #[serde(default)]
+    pub draft: Option<Request>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -577,11 +583,24 @@ struct ServiceState {
     active_send: Option<ActiveSend>,
     current_result: Option<SendResponse>,
     runs: HashMap<Uuid, RunRecord>,
+    completed_runs: VecDeque<Uuid>,
     active_run: Option<Uuid>,
     logs: VecDeque<LogEntry>,
 }
 
 impl ServiceState {
+    fn finish_run(&mut self, run_id: Uuid) {
+        if self.active_run == Some(run_id) {
+            self.active_run = None;
+        }
+        self.completed_runs.push_back(run_id);
+        if self.completed_runs.len() > MAX_COMPLETED_RUNS {
+            if let Some(oldest) = self.completed_runs.pop_front() {
+                self.runs.remove(&oldest);
+            }
+        }
+    }
+
     fn push_log(&mut self, level: &str, message: impl Into<String>) {
         if self.logs.len() >= MAX_LOG_ENTRIES {
             self.logs.pop_front();
@@ -620,6 +639,7 @@ impl AppService {
                     active_send: None,
                     current_result: None,
                     runs: HashMap::new(),
+                    completed_runs: VecDeque::new(),
                     active_run: None,
                     logs: VecDeque::new(),
                 }),
@@ -799,11 +819,18 @@ impl AppService {
             .ok_or_else(|| {
                 KitepostError::not_found(format!("集合不存在: {}", args.collection_id))
             })?;
-        let request = Request::new(
-            args.name,
-            args.method.unwrap_or(HttpMethod::Get),
-            args.url.unwrap_or_default(),
-        );
+        let request = match args.draft {
+            Some(draft) => Request {
+                id: Uuid::new_v4(),
+                name: args.name,
+                ..draft
+            },
+            None => Request::new(
+                args.name,
+                args.method.unwrap_or(HttpMethod::Get),
+                args.url.unwrap_or_default(),
+            ),
+        };
         insert_into_container(
             &mut collection.items,
             args.parent_folder_id,
@@ -1401,7 +1428,11 @@ impl AppService {
         if let Some(progress) = &record.final_progress {
             return Ok(progress.clone());
         }
-        Ok(record.handle.progress())
+        // The worker can finish just before complete_run stores its report.
+        // Clients must be able to read the result as soon as finished is true.
+        let mut progress = record.handle.progress();
+        progress.finished = false;
+        Ok(progress)
     }
 
     pub fn run_result(&self, run_id: Uuid) -> Result<RunResultDto> {
@@ -1452,9 +1483,7 @@ impl AppService {
                 record.result = Some(result);
                 record.final_progress = Some(final_progress.clone());
             }
-            if state.active_run == Some(report.run_id) {
-                state.active_run = None;
-            }
+            state.finish_run(report.run_id);
             if let Err(error) = history_result {
                 let safe = error.redacted(&report.redactor);
                 state.push_log("warn", format!("批量运行写入历史失败: {}", safe.message));
@@ -1495,9 +1524,7 @@ impl AppService {
                 record.error_message = Some(message.clone());
                 record.final_progress = Some(progress.clone());
             }
-            if state.active_run == Some(run_id) {
-                state.active_run = None;
-            }
+            state.finish_run(run_id);
             state.push_log("error", message);
         }
         let payload = serde_json::to_value(RunEvent::RunFinished {
@@ -2328,6 +2355,38 @@ mod tests {
     // ------------------------------------------------------------------
 
     #[test]
+    fn saving_a_draft_creates_a_complete_independent_request() {
+        let (dir, _, service) = new_service();
+        let collection = service
+            .create_collection(CreateCollectionArgs {
+                name: "Drafts".into(),
+                description: None,
+            })
+            .unwrap();
+        let mut draft = Request::new("Draft", HttpMethod::Post, "{{baseUrl}}/orders");
+        draft.timeout_ms = Some(1200);
+        draft.headers.push(Param::new("X-Test", "1"));
+        let saved = service
+            .create_request(CreateRequestArgs {
+                collection_id: collection.id,
+                parent_folder_id: None,
+                name: "Copy".into(),
+                method: None,
+                url: None,
+                draft: Some(draft.clone()),
+            })
+            .unwrap();
+        assert_ne!(saved.id, draft.id);
+        draft.id = saved.id;
+        draft.name = "Copy".into();
+        let reopened = AppService::open_silent(dir.path()).unwrap();
+        assert_eq!(
+            reopened.get_collection(collection.id).unwrap().items,
+            vec![Item::Request(draft)]
+        );
+    }
+
+    #[test]
     fn crud_persists_across_reopen_and_matches_cli_workspace() {
         let (dir, sink, service) = new_service();
 
@@ -2351,6 +2410,7 @@ mod tests {
                 name: "Req".into(),
                 method: Some(HttpMethod::Post),
                 url: Some("http://127.0.0.1/echo".into()),
+                draft: None,
             })
             .expect("create request");
         assert_eq!(request.method, HttpMethod::Post);
@@ -3078,6 +3138,29 @@ mod tests {
     // ------------------------------------------------------------------
     // Batch runs / events / stop
     // ------------------------------------------------------------------
+
+    #[test]
+    fn completed_runs_evict_oldest_reports_without_losing_recent_progress() {
+        let (_dir, _, service) = new_service();
+        let mut ids = Vec::new();
+        for _ in 0..=MAX_COMPLETED_RUNS {
+            let id = Uuid::new_v4();
+            ids.push(id);
+            service.lock().runs.insert(id, RunRecord {
+                handle: RunHandle::new(),
+                finished: false,
+                result: None,
+                final_progress: None,
+                error_message: None,
+            });
+            service.fail_run(id, "test".into());
+        }
+        assert_eq!(service.lock().runs.len(), MAX_COMPLETED_RUNS);
+        assert_eq!(service.run_progress(ids[0]).unwrap_err().kind, ErrorKind::NotFound);
+        for id in &ids[1..] {
+            assert!(service.run_progress(*id).unwrap().finished);
+        }
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn batch_run_emits_events_and_result_is_ready_on_finish_event() {

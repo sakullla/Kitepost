@@ -1,5 +1,5 @@
 import type { Backend } from "../backend";
-import { clone, newId } from "../lib";
+import { clone, createEmptyRequest, newId } from "../lib";
 import type {
   BackendEventMap,
   Collection,
@@ -272,15 +272,12 @@ export class MemoryBackend implements Backend {
       throw { kind: "not_found", message: "集合不存在" };
     }
     const request: Request = {
+      ...(args.draft ? clone(args.draft) : {
+        ...createEmptyRequest(args.name, args.url ?? ""),
+        method: args.method ?? "GET",
+      }),
       id: newId(),
       name: args.name,
-      method: args.method ?? "GET",
-      url: args.url ?? "",
-      query: [],
-      headers: [],
-      body: { type: "none" },
-      auth: { type: "inherit" },
-      scripts: { events: [] },
     };
     if (args.parent_folder_id) {
       const parent = findFolderFs(collection.items, args.parent_folder_id);

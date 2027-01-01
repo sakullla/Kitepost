@@ -31,8 +31,53 @@ examples/acceptance/           端到端验收样例（Postman Collection v2.1 /
 scripts/acceptance.mjs         自动化验收脚本
 scripts/third-party.mjs        THIRD_PARTY.md 生成脚本
 .github/workflows/ci.yml       三平台 CI
+.github/workflows/release.yml  GitHub Release 发布与手动试打包
+scripts/package-release.ps1    整理桌面安装包与 CLI 压缩包
 README.md / THIRD_PARTY.md / LICENSE
 ```
+
+## 下载与发布
+
+从 [GitHub Releases](https://github.com/sakullla/Kitepost/releases) 选择对应平台的文件。桌面端文件名以 `Kitepost-` 开头，CLI 压缩包以 `kitepost-cli-` 开头。文件名中的 Rust 目标三元组标明系统和 CPU 架构。
+
+| 平台 | 桌面端 | CLI |
+| --- | --- | --- |
+| Windows | NSIS 安装程序 `.exe` | `.zip` |
+| macOS | `.dmg` | `.tar.gz` |
+| Linux（Debian / Ubuntu） | `.deb` | `.tar.gz` |
+
+每个平台使用 GitHub 托管运行器的原生架构。当前未配置 Windows 证书签名或 macOS Developer ID 签名及公证。下载后可用 `Get-FileHash 文件名 -Algorithm SHA256`、`shasum -a 256 文件名` 或 `sha256sum 文件名` 对照发布页的 `SHA256SUMS`。
+
+### 维护者发布流程
+
+1. 同步根目录 `Cargo.toml` 的工作区版本、`src-tauri/tauri.conf.json`、`package.json` 和 `package-lock.json` 的版本。更新并提交 Cargo 锁文件，包括 `examples/acceptance/tool/Cargo.lock`。运行 `node scripts/third-party.mjs` 更新依赖清单。
+2. 可先在 **Actions → Release → Run workflow** 手动试打包。流水线复用三平台 CI，执行测试、回环验收和安装包构建，产物保存在该次运行的 Artifacts 中。手动运行不会创建 Release。
+3. 确认版本提交后推送对应的版本标签，例如版本为 `0.1.0` 时执行以下命令。
+
+```bash
+git tag -a v0.1.0 -m "Kitepost v0.1.0"
+git push origin v0.1.0
+```
+
+标签与项目版本不一致会中止发布。三个平台全部成功后，发布任务使用内置 `GITHUB_TOKEN` 的 `contents: write` 权限创建 Release，附上自动生成的说明、六个产物和校验清单。带预发布后缀的版本（如 `v0.2.0-rc.1`）会标记为预发布。流水线不会覆盖已发布的同名版本。
+
+## 桌面调试
+
+首次启动时点击「新建临时请求」，填写 URL 后按 Enter 即可发送，无需先建集合。要保留这条请求，在左侧新建集合，选择目标集合并点击「另存为新请求」。点击左上角 Kitepost 可以返回首页，打开最近 5 条历史中的任意一条会创建独立草稿，不会自动重发。
+
+| 操作 | Windows / Linux | macOS |
+| --- | --- | --- |
+| 新建临时请求 | Ctrl + N | ⌘ + N |
+| 发送当前请求 | Ctrl + Enter | ⌘ + Enter |
+| 保存当前编辑，临时请求需有目标集合 | Ctrl + S | ⌘ + S |
+| 查找响应正文 | Ctrl + F | ⌘ + F |
+| 定位下一个 / 上一个匹配 | Enter / Shift + Enter | Enter / Shift + Enter |
+
+- **查找请求**　集合侧栏支持按名称、HTTP 方法和 URL 搜索。历史还可按状态码筛选。按 Esc 清空搜索。行末「⋯」展开新建、重命名、移动和删除等操作。
+- **设置请求**　「设置」中的超时以毫秒为单位，留空沿用工作区设置，填 0 关闭超时。JSON 格式化只调整空白，避免改写大整数和重复键。multipart 表单支持选择本地文件，其他机器运行时需确保文件路径可用。
+- **查看响应**　正文支持不区分大小写的字面查找，复制的是当前视图中的完整文本，可能含敏感值。展开「响应头」可查看各字段。
+- **编辑环境**　切换环境或侧栏标签时，草稿暂存在内存中，敏感值重新遮罩。发送请求前请先保存环境修改，并在顶部选择要使用的环境。关闭应用前请保存需要保留的草稿。
+- **批量运行**　顶部按钮可收起或打开运行面板。窗口宽度不超过 1120 像素时，点击「返回编辑」回到请求，后台运行会继续。桌面服务在内存中保留最近 32 份已完成的运行报告，重启后清空。磁盘上的请求历史独立保存。
 
 ## 环境依赖
 
@@ -282,7 +327,7 @@ node scripts/acceptance.mjs
 
 - 工作区按单用户串行访问设计，桌面端与 CLI 同时写同一目录不提供文件锁/合并（见技术方案第 10 节）；并发写入需人工避免或后续增加锁与冲突策略。
 - 脚本默认超时 5 秒、内存上限 64 MiB（`ScriptConfig` 默认值），通过独立 QuickJS context 执行；不支持外部脚本 `src`、`require`、文件/进程/系统环境变量/网络访问。
-- 本机未安装 GUI 自动化驱动，桌面端真实窗口、原生文件对话框、WebView 渲染与三平台视觉验收由人工或后续桌面联调补验；CLI、核心管线与前端组件测试已在 Windows 本机通过。
+- Windows 本机使用独立测试工作区验证了 Tauri WebView2 下的导入、发送、超时、取消、批量运行与历史恢复。原生文件对话框、安装器交互和 macOS / Linux 桌面行为仍需对应平台实测。
 
 ## 许可证
 

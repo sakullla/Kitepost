@@ -130,6 +130,14 @@ describe("导入导出与 cURL", () => {
       expect(exportSpy).toHaveBeenCalledTimes(2);
     });
     expect(exportSpy.mock.calls[1][1]).toBe(true);
+    await screen.findByTestId("export-preview");
+    fireEvent.click(screen.getByLabelText("导出包含敏感明文"));
+    expect(screen.queryByTestId("export-preview")).toBeNull();
+    fireEvent.click(screen.getByLabelText("导出包含敏感明文"));
+    fireEvent.click(screen.getByRole("button", { name: "关闭" }));
+    fireEvent.click(screen.getByRole("button", { name: "导入/导出" }));
+    expect(screen.getByLabelText("导出包含敏感明文")).not.toBeChecked();
+    expect(screen.queryByTestId("export-preview")).toBeNull();
   });
 
   it("cURL 导入警告持续展示并在确认前阻止发送", async () => {
@@ -221,5 +229,10 @@ describe("导入导出与 cURL", () => {
       expect(output.value).toContain("redact=false");
     });
     expect(exportSpy.mock.calls[1][1]).toBe(false);
+    fireEvent.click(screen.getAllByRole("button", { name: "关闭" })[0]);
+    fireEvent.click(screen.getByRole("button", { name: "导出 cURL" }));
+    expect(screen.getByLabelText("cURL 包含敏感明文")).not.toBeChecked();
+    expect(screen.getByLabelText("cURL 命令输出")).not.toHaveValue(output.value);
+    await waitFor(() => expect(exportSpy.mock.calls.at(-1)?.[1]).toBe(true));
   });
 });

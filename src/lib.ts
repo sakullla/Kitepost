@@ -297,6 +297,30 @@ export function formatTimestamp(ms: number): string {
   }
 }
 
+// Format whitespace only. Parsing and then serializing would round large IDs,
+// discard duplicate keys and change the spelling of escaped characters.
+export function formatJsonText(text: string): string {
+  JSON.parse(text);
+  let depth = 0;
+  const newline = () => "\n" + "  ".repeat(Math.min(depth, 64));
+  const tokens = /"(?:[^"\\]|\\.)*"|\{\s*\}|\[\s*\]|\s+|[{}\[\],:]/g;
+  return text.replace(tokens, (token) => {
+    switch (token) {
+      case "{":
+      case "[":
+        depth++;
+        return token + newline();
+      case "}":
+      case "]":
+        depth--;
+        return newline() + token;
+      case ",": return "," + newline();
+      case ":": return ": ";
+      default: return token.startsWith('"') ? token : token.trim().replace(/\s/g, "");
+    }
+  });
+}
+
 export function formatJson(value: unknown): string {
   try {
     return JSON.stringify(value, null, 2);

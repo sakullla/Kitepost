@@ -1,8 +1,9 @@
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import {
   errorKindLabel,
   formatJson,
+  formatJsonText,
   locationLabel,
   parseMissingVariables,
   requestStatusLabel,
@@ -70,44 +71,166 @@ export function ScriptErrorList({ result }: { result: RequestResultDto }) {
   );
 }
 
+function HighlightedText({ text, start, length }: {
+  text: string;
+  start: number | undefined;
+  length: number;
+}) {
+  const panel = useRef<HTMLPreElement>(null);
+  const native = typeof Highlight !== "undefined" && !!globalThis.CSS?.highlights;
+
+  useLayoutEffect(() => {
+    const body = panel.current;
+    if (!body || start === undefined) return;
+    if (!native) {
+      body.querySelector("mark")?.scrollIntoView?.({ block: "nearest" });
+      return;
+    }
+    // Keep the text node intact. Replacing it on every keystroke forces a
+    // full layout of large JSON responses, even when only one match moves.
+    const range = new Range();
+    range.setStart(body.firstChild!, start);
+    range.setEnd(body.firstChild!, start + length);
+    CSS.highlights.set("response-match", new Highlight(range));
+    const hit = range.getBoundingClientRect();
+    const bounds = body.getBoundingClientRect();
+    if (hit.top < bounds.top || hit.bottom > bounds.bottom) {
+      body.scrollTop += hit.top - bounds.top - body.clientHeight / 3;
+    }
+    return () => { CSS.highlights.delete("response-match"); };
+  }, [native, start, length, text]);
+
+  return (
+    <pre ref={panel} className="response-body" data-testid="response-body" tabIndex={0}>
+      {native || start === undefined ? text : (
+        <>
+          {text.slice(0, start)}
+          <mark>{text.slice(start, start + length)}</mark>
+          {text.slice(start + length)}
+        </>
+      )}
+    </pre>
+  );
+}
+
 function ResponseBody({ response }: { response: ResponsePayload }) {
   const hasJson = response.body_json !== undefined && response.body_json !== null;
   const [view, setView] = useState<"formatted" | "raw">(hasJson ? "formatted" : "raw");
+  const [query, setQuery] = useState("");
+  const [index, setIndex] = useState(0);
+  const [copyMessage, setCopyMessage] = useState("");
+  const search = useRef<HTMLInputElement>(null);
+  const formatted = useMemo(() => {
+    if (!hasJson) return response.body_text;
+    try {
+      return formatJsonText(response.body_text);
+    } catch {
+      return response.body_text;
+    }
+  }, [hasJson, response]);
+  const text = view === "formatted" ? formatted : response.body_text;
+
+  // Highlight only the current match, even for a character repeated thousands of times.
+  const positions = useMemo(() => {
+    const offsets: number[] = [];
+    if (!query) return offsets;
+    const literal = query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const pattern = new RegExp(literal, "gi");
+    let hit;
+    while ((hit = pattern.exec(text))) offsets.push(hit.index);
+    return offsets;
+  }, [query, text]);
+  const start = positions[index];
 
   useEffect(() => {
-    setView(hasJson ? "formatted" : "raw");
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [response]);
+    const find = (event: KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "f" &&
+          !event.altKey && !event.shiftKey && !event.isComposing &&
+          !document.querySelector('dialog[open], [aria-modal="true"]')) {
+        event.preventDefault();
+        search.current?.select();
+        search.current?.focus();
+      }
+    };
+    window.addEventListener("keydown", find);
+    return () => window.removeEventListener("keydown", find);
+  }, []);
 
-  const formatted = hasJson ? formatJson(response.body_json) : response.body_text;
+  useEffect(() => {
+    if (!copyMessage) return;
+    const timer = window.setTimeout(() => setCopyMessage(""), 2400);
+    return () => window.clearTimeout(timer);
+  }, [copyMessage]);
+
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopyMessage("已复制");
+    } catch {
+      setCopyMessage("无法访问剪贴板，请手动复制");
+    }
+  };
+
+  const step = (delta: number) => {
+    if (positions.length) setIndex((index + delta + positions.length) % positions.length);
+  };
+
   return (
     <section className="response-section" aria-label="响应正文">
       <div className="section-head">
         <h3>响应正文</h3>
-        {hasJson && (
-          <div className="toggle-group" role="group" aria-label="响应正文显示方式">
-            <button
-              type="button"
-              className={`toggle-button ${view === "formatted" ? "active" : ""}`}
-              aria-pressed={view === "formatted"}
-              onClick={() => setView("formatted")}
-            >
-              格式化
-            </button>
-            <button
-              type="button"
-              className={`toggle-button ${view === "raw" ? "active" : ""}`}
-              aria-pressed={view === "raw"}
-              onClick={() => setView("raw")}
-            >
-              原文
-            </button>
-          </div>
+        <div className="button-row">
+          {copyMessage && <span className="hint" role="status">{copyMessage}</span>}
+          <button type="button" className="link-button" onClick={() => void copy()}>复制正文</button>
+          {hasJson && (
+            <div className="toggle-group" role="group" aria-label="响应正文显示方式">
+              <button
+                type="button"
+                className={`toggle-button ${view === "formatted" ? "active" : ""}`}
+                aria-pressed={view === "formatted"}
+                onClick={() => { setView("formatted"); setIndex(0); setCopyMessage(""); }}
+              >
+                格式化
+              </button>
+              <button
+                type="button"
+                className={`toggle-button ${view === "raw" ? "active" : ""}`}
+                aria-pressed={view === "raw"}
+                onClick={() => { setView("raw"); setIndex(0); setCopyMessage(""); }}
+              >
+                原文
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
+      <div className="response-search">
+        <input
+          ref={search}
+          type="search"
+          aria-label="查找响应正文"
+          placeholder="查找正文  Ctrl / ⌘ F"
+          value={query}
+          onChange={(event) => { setQuery(event.target.value); setIndex(0); }}
+          onKeyDown={(event) => {
+            if (event.nativeEvent.isComposing) return;
+            if (event.key === "Enter") {
+              event.preventDefault();
+              step(event.shiftKey ? -1 : 1);
+            }
+            if (event.key === "Escape") { setQuery(""); setIndex(0); }
+          }}
+        />
+        {query && (
+          <>
+            <span aria-live="polite">{positions.length ? `${index + 1} / ${positions.length}` : "无匹配"}</span>
+            <button type="button" disabled={!positions.length} aria-label="上一个匹配" onClick={() => step(-1)}>↑</button>
+            <button type="button" disabled={!positions.length} aria-label="下一个匹配" onClick={() => step(1)}>↓</button>
+          </>
         )}
       </div>
-      <pre className="response-body" data-testid="response-body">
-        {view === "formatted" ? formatted : response.body_text}
-      </pre>
+      {!response.body_is_utf8 && <span className="hint">包含非 UTF-8 数据，文本预览可能不完整。</span>}
+      <HighlightedText text={text} start={start} length={query.length} />
     </section>
   );
 }
@@ -225,8 +348,9 @@ export function ResponsePanel({ state, onCancel }: ResponsePanelProps) {
           {result.response && (
             <>
               <p className="hint response-url">请求地址：{result.response.url}</p>
-              <section className="response-section" aria-label="响应头">
-                <h3>响应头</h3>
+              <ResponseBody response={result.response} />
+              <details className="response-headers">
+                <summary>响应头（{result.response.headers.length}）</summary>
                 {result.response.headers.length === 0 ? (
                   <p className="muted">无响应头</p>
                 ) : (
@@ -241,8 +365,7 @@ export function ResponsePanel({ state, onCancel }: ResponsePanelProps) {
                     </tbody>
                   </table>
                 )}
-              </section>
-              <ResponseBody response={result.response} />
+              </details>
             </>
           )}
 

@@ -42,6 +42,36 @@ function progress(overrides: Partial<RunProgress> = {}): RunProgress {
 }
 
 describe("批量运行面板", () => {
+  it("漏收完成事件时查询最终结果，迟到通知不会重复加载报告", async () => {
+    const collection = makeCollection("Demo", [makeRequestItem(makeRequest())]);
+    const backend = new MemoryBackend({ collections: [collection] });
+    const finished = progress({ total: 1, processed: 1, finished: true, current_path: null });
+    const poll = vi.spyOn(backend, "getRunProgress").mockResolvedValue(finished);
+    const report = vi.spyOn(backend, "getRunResult").mockResolvedValue({
+      run_id: "run-1", collection_id: collection.id, collection_name: collection.name,
+      started_at_ms: 1, duration_ms: 10, stopped: false,
+      summary: { ...finished, requests_sent: 1 }, requests: [makeResult()],
+      exit_code: 0, exit_reason: "全部通过", finished: true,
+    });
+    await renderApp(backend);
+    vi.useFakeTimers();
+    try {
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "开始运行" }));
+      });
+      await act(async () => { await vi.advanceTimersByTimeAsync(2100); });
+      expect(screen.getByTestId("run-summary")).toHaveTextContent("通过 1");
+      await act(async () => {
+        backend.emit("run_finished", { type: "run_finished", run_id: "run-1", progress: finished });
+        await vi.advanceTimersByTimeAsync(5000);
+      });
+      expect(poll).toHaveBeenCalledTimes(1);
+      expect(report).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("显示进度并支持停止；汇总可定位逐请求、断言差异、脚本错误与未执行请求", async () => {
     const login = makeRequest({ name: "登录", method: "POST", url: "{{baseUrl}}/login" });
     const me = makeRequest({ name: "查询用户", method: "GET", url: "{{baseUrl}}/me" });

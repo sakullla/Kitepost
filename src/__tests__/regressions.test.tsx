@@ -83,17 +83,21 @@ describe("T7-A2 回归修复", () => {
 
     // Mutate the collection structure from the sidebar while the settings
     // editor stays open.
+    fireEvent.click(screen.getByRole("button", { name: "更多操作 Demo" }));
     fireEvent.click(screen.getByRole("button", { name: "在 Demo 新建文件夹" }));
     fireEvent.change(screen.getByLabelText("名称输入"), { target: { value: "并发文件夹" } });
     fireEvent.click(screen.getByRole("button", { name: "确定" }));
     expect(await screen.findByText(/📁 并发文件夹/)).toBeInTheDocument();
 
+    fireEvent.click(screen.getByRole("button", { name: "更多操作 原始请求" }));
     fireEvent.click(screen.getByRole("button", { name: "复制 原始请求" }));
     expect(
       await screen.findByRole("button", { name: /^GET\s+原始请求 副本$/ }),
     ).toBeInTheDocument();
 
+    fireEvent.click(screen.getByRole("button", { name: "更多操作 原始请求" }));
     fireEvent.click(screen.getByRole("button", { name: "删除 原始请求" }));
+    fireEvent.click(screen.getByRole("button", { name: "确认删除" }));
     await waitFor(() => {
       expect(
         screen.queryByRole("button", { name: /^GET\s+原始请求$/ }),
@@ -132,12 +136,14 @@ describe("T7-A2 回归修复", () => {
     });
 
     // Duplicate a child while the folder settings editor is open.
+    fireEvent.click(screen.getByRole("button", { name: "更多操作 子请求" }));
     fireEvent.click(screen.getByRole("button", { name: "复制 子请求" }));
     expect(
       await screen.findByRole("button", { name: /^GET\s+子请求 副本$/ }),
     ).toBeInTheDocument();
 
     // Rename the folder from the sidebar after the child was duplicated.
+    fireEvent.click(screen.getByRole("button", { name: "更多操作 原文件夹" }));
     fireEvent.click(screen.getByRole("button", { name: "重命名 原文件夹" }));
     fireEvent.change(screen.getByLabelText("名称输入"), { target: { value: "改名文件夹" } });
     fireEvent.click(screen.getByRole("button", { name: "确定" }));
@@ -388,6 +394,7 @@ describe("T7-A2 回归修复", () => {
     fireEvent.click(screen.getByRole("tab", { name: "环境" }));
     expect(await screen.findByLabelText("环境名称")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "删除环境" }));
+    fireEvent.click(screen.getByRole("button", { name: "确认删除" }));
 
     await waitFor(() => {
       expect(backend.environments).toHaveLength(0);

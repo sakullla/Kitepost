@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { memo, useMemo, useRef, useState, type ReactNode } from "react";
 
 import { formatTimestamp } from "../lib";
 import type { Collection, Environment, Folder, HistoryEntry, Item, Request } from "../types";
@@ -48,8 +48,8 @@ interface SidebarProps {
   onDeleteItem: (collectionId: string, item: Item) => Promise<void>;
   onOpenHistory: (entry: HistoryEntry) => void;
   onClearHistory: () => Promise<void>;
-  onCreateEnvironment: (name: string) => Promise<void>;
-  onSaveEnvironment: (environment: Environment) => Promise<void>;
+  onCreateEnvironment: (name: string) => Promise<boolean>;
+  onSaveEnvironment: (environment: Environment) => Promise<boolean>;
   onDeleteEnvironment: (id: string) => Promise<void>;
 }
 
@@ -87,12 +87,68 @@ interface TreeRowProps {
   depth: number;
   selectedKey: string | null;
   collapsed: Set<string>;
+  matches: Set<string> | null;
   toggleCollapse: (id: string) => void;
   onOpenRequest: (collection: Collection, request: Request) => void;
   onSelectFolder: (collection: Collection, folder: Folder) => void;
   onAction: (action: PendingAction, initial?: string) => void;
   onDuplicateItem: (collectionId: string, itemId: string) => Promise<void>;
   onDeleteItem: (collectionId: string, item: Item) => Promise<void>;
+}
+
+function RowActions({ name, children }: { name: string; children: ReactNode }) {
+  const [open, setOpen] = useState(false);
+  const trigger = useRef<HTMLButtonElement>(null);
+  return (
+    <span
+      className="row-actions"
+      onBlur={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget)) setOpen(false);
+      }}
+      onKeyDown={(event) => {
+        if (event.key === "Escape") {
+          setOpen(false);
+          trigger.current?.focus();
+        }
+      }}
+    >
+      <button
+        ref={trigger}
+        type="button"
+        className="more-button"
+        aria-label={`更多操作 ${name}`}
+        aria-expanded={open}
+        onClick={() => setOpen(!open)}
+      >
+        ⋯
+      </button>
+      {open && (
+        <span className="row-options" onClick={() => setOpen(false)}>
+          {children}
+        </span>
+      )}
+    </span>
+  );
+}
+
+// Keep the original objects for editing and moving. Filtering a collection's
+// items in place could silently drop hidden siblings on the next save.
+function matchingIds(collections: Collection[], term: string) {
+  if (!term) return null;
+  const matches = new Set<string>();
+  function visit(node: Collection | Item, parentMatched = false) {
+    const label = "method" in node ? `${node.method} ${node.name} ${node.url}` : node.name;
+    const matched = parentMatched || label.toLowerCase().includes(term);
+    if (matched) matches.add(node.id);
+    if ("items" in node) {
+      for (const child of node.items) {
+        visit(child, matched);
+        if (matches.has(child.id)) matches.add(node.id);
+      }
+    }
+  }
+  for (const collection of collections) visit(collection);
+  return matches;
 }
 
 function ItemActionButtons({
@@ -168,6 +224,7 @@ function TreeRow({
   depth,
   selectedKey,
   collapsed,
+  matches,
   toggleCollapse,
   onOpenRequest,
   onSelectFolder,
@@ -175,9 +232,10 @@ function TreeRow({
   onDuplicateItem,
   onDeleteItem,
 }: TreeRowProps) {
-  const indent = { paddingLeft: `${10 + depth * 16}px` };
+  if (matches && !matches.has(item.id)) return null;
+  const indent = { paddingLeft: `${Math.min(depth, 5) * 12}px` };
   if (item.type === "folder") {
-    const isCollapsed = collapsed.has(item.id);
+    const isCollapsed = !matches && collapsed.has(item.id);
     const key = `folder:${item.id}`;
     return (
       <li className="tree-node">
@@ -185,6 +243,8 @@ function TreeRow({
           <button
             type="button"
             className="tree-toggle"
+            disabled={!!matches}
+            aria-expanded={!isCollapsed}
             aria-label={`${isCollapsed ? "展开" : "折叠"} ${item.name}`}
             onClick={() => toggleCollapse(item.id)}
           >
@@ -193,11 +253,12 @@ function TreeRow({
           <button
             type="button"
             className="tree-label folder-label"
+            title={item.name}
             onClick={() => onSelectFolder(collection, item)}
           >
             📁 {item.name}
           </button>
-          <span className="tree-actions">
+          <RowActions name={item.name}>
             <button
               type="button"
               aria-label={`在文件夹 ${item.name} 新建请求`}
@@ -210,7 +271,7 @@ function TreeRow({
                 })
               }
             >
-              ＋
+              新建请求
             </button>
             <button
               type="button"
@@ -224,18 +285,16 @@ function TreeRow({
                 })
               }
             >
-              ＋📁
+              新建文件夹
             </button>
-          </span>
-        </div>
-        <div className="item-actions-row" style={{ paddingLeft: `${10 + (depth + 1) * 16}px` }}>
-          <ItemActionButtons
-            collection={collection}
-            item={item}
-            onAction={onAction}
-            onDuplicateItem={onDuplicateItem}
-            onDeleteItem={onDeleteItem}
-          />
+            <ItemActionButtons
+              collection={collection}
+              item={item}
+              onAction={onAction}
+              onDuplicateItem={onDuplicateItem}
+              onDeleteItem={onDeleteItem}
+            />
+          </RowActions>
         </div>
         {!isCollapsed && (
           <ul className="tree-list">
@@ -247,6 +306,7 @@ function TreeRow({
                 depth={depth + 1}
                 selectedKey={selectedKey}
                 collapsed={collapsed}
+                matches={matches}
                 toggleCollapse={toggleCollapse}
                 onOpenRequest={onOpenRequest}
                 onSelectFolder={onSelectFolder}
@@ -265,29 +325,33 @@ function TreeRow({
   return (
     <li className="tree-node">
       <div className={`tree-row ${selectedKey === key ? "selected" : ""}`} style={indent}>
-        <span className="tree-spacer" />
         <button
           type="button"
           className="tree-label request-label"
+          title={item.name}
           aria-label={`${item.method} ${item.name}`}
           onClick={() => onOpenRequest(collection, item)}
         >
           <span className={`method-tag method-${item.method.toLowerCase()}`}>{item.method}</span>
           {item.name}
         </button>
-        <ItemActionButtons
-          collection={collection}
-          item={item}
-          onAction={onAction}
-          onDuplicateItem={onDuplicateItem}
-          onDeleteItem={onDeleteItem}
-        />
+        <RowActions name={item.name}>
+          <ItemActionButtons
+            collection={collection}
+            item={item}
+            onAction={onAction}
+            onDuplicateItem={onDuplicateItem}
+            onDeleteItem={onDeleteItem}
+          />
+        </RowActions>
       </div>
     </li>
   );
 }
 
-export function Sidebar(props: SidebarProps) {
+const HISTORY_PAGE_SIZE = 100;
+
+export const Sidebar = memo(function Sidebar(props: SidebarProps) {
   const {
     activeTab,
     onTabChange,
@@ -315,6 +379,21 @@ export function Sidebar(props: SidebarProps) {
     onDeleteEnvironment,
   } = props;
 
+  const [search, setSearch] = useState("");
+  const [historyLimit, setHistoryLimit] = useState(HISTORY_PAGE_SIZE);
+  const updateSearch = (value: string) => {
+    setSearch(value);
+    setHistoryLimit(HISTORY_PAGE_SIZE);
+  };
+  const term = search.trim().toLowerCase();
+  const matches = useMemo(() => matchingIds(collections, term), [collections, term]);
+  const visibleHistory = useMemo(
+    () => !term || activeTab !== "history" ? history : history.filter((entry) =>
+      `${entry.request.method} ${entry.request_path} ${entry.request.url} ${entry.status_code ?? ""}`
+        .toLowerCase().includes(term),
+    ),
+    [activeTab, history, term],
+  );
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   const [pending, setPending] = useState<PendingAction | null>(null);
   const [nameInput, setNameInput] = useState("");
@@ -441,12 +520,26 @@ export function Sidebar(props: SidebarProps) {
             role="tab"
             aria-selected={activeTab === tab}
             className={`sidebar-tab ${activeTab === tab ? "active" : ""}`}
-            onClick={() => onTabChange(tab)}
+            onClick={() => { updateSearch(""); onTabChange(tab); }}
           >
             {label}
           </button>
         ))}
       </div>
+
+      {activeTab !== "environments" && (
+        <input
+          type="search"
+          className="sidebar-search"
+          aria-label={activeTab === "history" ? "搜索历史" : "搜索集合"}
+          placeholder={activeTab === "history" ? "搜索名称、URL、状态码" : "搜索名称、方法、URL"}
+          value={search}
+          onChange={(event) => updateSearch(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === "Escape") updateSearch("");
+          }}
+        />
+      )}
 
       {activeTab === "collections" && (
         <div className="sidebar-content" role="tabpanel" aria-label="集合">
@@ -492,7 +585,7 @@ export function Sidebar(props: SidebarProps) {
                 />
               )}
               <div className="button-row">
-                <button type="submit" className="primary-button small" disabled={busy}>
+                <button type="submit" className="primary-button small" disabled={busy || (pending.kind !== "moveItem" && !nameInput.trim())}>
                   确定
                 </button>
                 <button
@@ -508,9 +601,11 @@ export function Sidebar(props: SidebarProps) {
 
           {collections.length === 0 && <p className="muted">暂无集合，点击“新建集合”开始。</p>}
 
+          {collections.length > 0 && matches?.size === 0 && <p className="muted">没有匹配的集合或请求</p>}
           <ul className="collection-tree">
             {collections.map((collection) => {
-              const isCollapsed = collapsed.has(collection.id);
+              if (matches && !matches.has(collection.id)) return null;
+              const isCollapsed = !matches && collapsed.has(collection.id);
               return (
                 <li key={collection.id} className="collection-node">
                   <div
@@ -521,6 +616,8 @@ export function Sidebar(props: SidebarProps) {
                     <button
                       type="button"
                       className="tree-toggle"
+                      disabled={!!matches}
+                      aria-expanded={!isCollapsed}
                       aria-label={`${isCollapsed ? "展开" : "折叠"}集合 ${collection.name}`}
                       onClick={() => toggleCollapse(collection.id)}
                     >
@@ -529,11 +626,12 @@ export function Sidebar(props: SidebarProps) {
                     <button
                       type="button"
                       className="tree-label collection-label"
+                      title={collection.name}
                       onClick={() => onSelectCollection(collection)}
                     >
                       📦 {collection.name}
                     </button>
-                    <span className="tree-actions">
+                    <RowActions name={collection.name}>
                       <button
                         type="button"
                         aria-label={`在 ${collection.name} 新建请求`}
@@ -546,7 +644,7 @@ export function Sidebar(props: SidebarProps) {
                           })
                         }
                       >
-                        ＋
+                        新建请求
                       </button>
                       <button
                         type="button"
@@ -560,7 +658,7 @@ export function Sidebar(props: SidebarProps) {
                           })
                         }
                       >
-                        ＋📁
+                        新建文件夹
                       </button>
                       <button
                         type="button"
@@ -587,7 +685,7 @@ export function Sidebar(props: SidebarProps) {
                       >
                         删除
                       </button>
-                    </span>
+                    </RowActions>
                   </div>
 
                   {!isCollapsed && (
@@ -600,6 +698,7 @@ export function Sidebar(props: SidebarProps) {
                           depth={1}
                           selectedKey={selectedKey}
                           collapsed={collapsed}
+                          matches={matches}
                           toggleCollapse={toggleCollapse}
                           onOpenRequest={onOpenRequest}
                           onSelectFolder={onSelectFolder}
@@ -623,46 +722,51 @@ export function Sidebar(props: SidebarProps) {
             <button
               type="button"
               className="secondary-button small danger-outline"
+              disabled={!history.length}
               onClick={() => void onClearHistory()}
             >
               清空历史
             </button>
           </div>
           {history.length === 0 && <p className="muted">暂无历史记录</p>}
+          {history.length > 0 && !visibleHistory.length && <p className="muted">没有匹配的历史记录</p>}
           <ul className="history-list">
-            {[...history]
-              .sort((a, b) => b.sent_at_ms - a.sent_at_ms)
-              .map((entry) => (
-                <li key={entry.id}>
-                  <button
-                    type="button"
-                    className="history-item"
-                    onClick={() => onOpenHistory(entry)}
-                  >
-                    <span className={`method-tag method-${entry.request.method.toLowerCase()}`}>
-                      {entry.request.method}
-                    </span>
-                    <span className="history-path">{entry.request_path}</span>
-                    <span className="history-meta">
-                      {entry.status_code ? `状态 ${entry.status_code} · ` : ""}
-                      {formatTimestamp(entry.sent_at_ms)}
-                    </span>
-                  </button>
-                </li>
-              ))}
+            {visibleHistory.slice(0, historyLimit).map((entry) => (
+              <li key={entry.id}>
+                <button
+                  type="button"
+                  className="history-item"
+                  onClick={() => onOpenHistory(entry)}
+                >
+                  <span className={`method-tag method-${entry.request.method.toLowerCase()}`}>
+                    {entry.request.method}
+                  </span>
+                  <span className="history-path">{entry.request_path}</span>
+                  <span className="history-meta">
+                    {entry.status_code ? `状态 ${entry.status_code} · ` : ""}
+                    {formatTimestamp(entry.sent_at_ms)}
+                  </span>
+                </button>
+              </li>
+            ))}
           </ul>
+          {visibleHistory.length > historyLimit && (
+            <button type="button" className="secondary-button small"
+              onClick={() => setHistoryLimit((limit) => limit + HISTORY_PAGE_SIZE)}>
+              显示更多（剩余 {visibleHistory.length - historyLimit} 条）
+            </button>
+          )}
         </div>
       )}
 
-      {activeTab === "environments" && (
-        <EnvironmentPanel
-          environments={environments}
-          activeEnvironmentId={activeEnvironmentId}
-          onCreate={onCreateEnvironment}
-          onSave={onSaveEnvironment}
-          onDelete={onDeleteEnvironment}
-        />
-      )}
+      <EnvironmentPanel
+        visible={activeTab === "environments"}
+        environments={environments}
+        activeEnvironmentId={activeEnvironmentId}
+        onCreate={onCreateEnvironment}
+        onSave={onSaveEnvironment}
+        onDelete={onDeleteEnvironment}
+      />
     </aside>
   );
-}
+});
