@@ -5,14 +5,19 @@ import type {
   Environment,
   Folder,
   HistoryEntry,
+  HttpHopRecord,
   LogEntry,
   Param,
   Request,
   RequestResultDto,
+  RequestTimeline,
   ResponsePayload,
   SentRequestSummary,
   StoredCookie,
+  SyncConflict,
   Variable,
+  WebDavConfigDto,
+  WebDavStatusDto,
 } from "../types";
 
 export function makeRequest(overrides: Partial<Request> = {}): Request {
@@ -21,6 +26,7 @@ export function makeRequest(overrides: Partial<Request> = {}): Request {
     name: "示例请求",
     method: "GET",
     url: "{{baseUrl}}/me",
+    path_params: [],
     query: [],
     headers: [],
     body: { type: "none" },
@@ -82,11 +88,16 @@ export function makeHistoryEntry(
 }
 
 export function makeResponse(overrides: Partial<ResponsePayload> = {}): ResponsePayload {
+  const headers: [string, string][] = overrides.headers ?? [["content-type", "application/json"]];
+  const headersLen =
+    overrides.headers_len ??
+    headers.reduce((total, [name, value]) => total + name.length + 2 + value.length + 2, 0);
   return {
     response_id: newId(),
     status: 200,
     status_text: "OK",
-    headers: [["content-type", "application/json"]],
+    headers,
+    headers_len: headersLen,
     content_type: "application/json",
     body_text: '{"ok":true}',
     body_len: 11,
@@ -157,9 +168,12 @@ export function makeAppPrefs(overrides: Partial<AppPreferences> = {}): AppPrefer
   return {
     active_workspace_dir: null,
     recent_workspaces: [],
+    workspace_sessions: {},
     ...overrides,
     ui: {
       theme: "system",
+      theme_preset: "porcelain",
+      density: "comfortable",
       split_direction: "horizontal",
       sidebar_width: 280,
       split_ratio: 0.5,
@@ -168,6 +182,86 @@ export function makeAppPrefs(overrides: Partial<AppPreferences> = {}): AppPrefer
       editor_font_size: 13,
       ...(overrides.ui ?? {}),
     },
+  };
+}
+
+export function makeHop(overrides: Partial<HttpHopRecord> = {}): HttpHopRecord {
+  return {
+    index: 1,
+    method: "GET",
+    url: "http://localhost/echo",
+    tls_verification_skipped: false,
+    proxy_mode: "system",
+    request_headers: [],
+    attached_cookie_names: [],
+    status: 200,
+    status_text: "OK",
+    redirect_location: null,
+    response_headers: [["content-type", "application/json"]],
+    set_cookie_names: [],
+    duration_ms: 8,
+    error: null,
+    ...overrides,
+  };
+}
+
+export function makeTimeline(overrides: Partial<RequestTimeline> = {}): RequestTimeline {
+  return {
+    pre_script: null,
+    hops: [makeHop()],
+    post_script: null,
+    total_duration_ms: 8,
+    error_stage: null,
+    ...overrides,
+  };
+}
+
+export function makeWebDavConfigDto(
+  overrides: Partial<WebDavConfigDto> = {},
+): WebDavConfigDto {
+  return {
+    enabled: false,
+    remote_url: "",
+    remote_path: "",
+    username: "",
+    e2ee_enabled: false,
+    allow_plaintext_secrets: false,
+    auto_sync_on_start: false,
+    auto_sync_on_save: false,
+    has_password: false,
+    has_e2ee_passphrase: false,
+    credentials_session_only: false,
+    ...overrides,
+  };
+}
+
+export function makeWebDavStatusDto(
+  overrides: Partial<WebDavStatusDto> = {},
+): WebDavStatusDto {
+  return {
+    state: "unconfigured",
+    enabled: false,
+    configured: false,
+    e2ee_enabled: false,
+    last_synced_at_ms: null,
+    last_error: null,
+    pending_conflicts: [],
+    ...overrides,
+  };
+}
+
+export function makeSyncConflict(overrides: Partial<SyncConflict> = {}): SyncConflict {
+  return {
+    key: `collection:${newId()}`,
+    entity_kind: "collection",
+    id: newId(),
+    name: "冲突集合",
+    conflict_kind: "modify_modify",
+    local_updated_at_ms: Date.now() - 1000,
+    remote_updated_at_ms: Date.now(),
+    local_summary: "3 个请求",
+    remote_summary: "4 个请求",
+    ...overrides,
   };
 }
 

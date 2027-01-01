@@ -5,20 +5,26 @@ import type {
   AppPreferences,
   BackendEventMap,
   Collection,
+  ConflictResolution,
   CreateRequestArgs,
   CurlImportDto,
   DataDirInfo,
+  DetectedImportInfo,
   Environment,
   ExportPayload,
   FileDialogArgs,
   Folder,
   GenerateSnippetArgs,
+  HarImportOptions,
+  HarImportResultDto,
   HistoryEntry,
   ImportResultDto,
+  InsomniaImportResultDto,
   Item,
   ItemMutation,
   KitepostError,
   LogEntry,
+  MarkdownExportOptions,
   MoveItemArgs,
   OpenApiGrouping,
   ReportFormat,
@@ -26,12 +32,20 @@ import type {
   RequestResultDto,
   RunProgress,
   RunResultDto,
+  SaveWebDavConfigArgs,
   SendRequestArgs,
   SendResponse,
   Settings,
   StartRunArgs,
   StartRunResponse,
   StoredCookie,
+  SyncConflict,
+  SyncMode,
+  SyncOutcome,
+  TestWebDavConnectionArgs,
+  WebDavConfigDto,
+  WebDavStatusDto,
+  WebDavTestResult,
   WorkspaceSnapshot,
 } from "../types";
 
@@ -123,8 +137,11 @@ export class MemoryBackend implements Backend {
   appPrefs: AppPreferences = {
     active_workspace_dir: null,
     recent_workspaces: [],
+    workspace_sessions: {},
     ui: {
       theme: "system",
+      theme_preset: "porcelain",
+      density: "comfortable",
       split_direction: "horizontal",
       sidebar_width: 280,
       split_ratio: 0.5,
@@ -155,8 +172,31 @@ export class MemoryBackend implements Backend {
   > = new Map();
   exportCollectionResult: ExportPayload | null = null;
   exportEnvironmentResult: ExportPayload | null = null;
+  exportMarkdownResult: ExportPayload | null = null;
   importCurlResult: CurlImportDto | null = null;
   importOpenApiResult: ImportResultDto | null = null;
+  importInsomniaResult: InsomniaImportResultDto | null = null;
+  importHarResult: HarImportResultDto | null = null;
+  inspectFileResults: Map<string, DetectedImportInfo> = new Map();
+  webdavConfig: WebDavConfigDto = {
+    enabled: false,
+    remote_url: "",
+    remote_path: "",
+    username: "",
+    e2ee_enabled: false,
+    allow_plaintext_secrets: false,
+    auto_sync_on_start: false,
+    auto_sync_on_save: false,
+    has_password: false,
+    has_e2ee_passphrase: false,
+    credentials_session_only: false,
+  };
+  webdavLastSyncedAtMs: number | null = null;
+  webdavLastError: string | null = null;
+  webdavPendingConflicts: SyncConflict[] = [];
+  webdavTestResult: WebDavTestResult | null = null;
+  webdavSyncOutcome: SyncOutcome | null = null;
+  webdavResolveOutcome: SyncOutcome | null = null;
   curlOutput = "curl http://example.test";
   runs: Map<string, RunResultDto> = new Map();
   activeRunInfo: ActiveRunInfo | null = null;
@@ -605,6 +645,14 @@ export class MemoryBackend implements Backend {
     const responseId = newId();
     const bodyText = '{"ok":true}';
     this.responseBodies.set(responseId, bodyText);
+    const responseHeaders: [string, string][] = [["content-type", "application/json"]];
+    const headersLen = responseHeaders.reduce(
+      (total, [name, value]) => total + name.length + 2 + value.length + 2,
+      0,
+    );
+    const sentHeaders: [string, string][] = args.request.headers
+      .filter((header) => header.enabled && header.key.trim())
+      .map((header) => [header.key, header.secret ? "***REDACTED***" : header.value]);
     const result: RequestResultDto = {
       request_id: args.request_id,
       name: args.request.name,
@@ -619,17 +667,40 @@ export class MemoryBackend implements Backend {
       sent_request: {
         method: args.request.method,
         url: args.request.url,
-        headers: args.request.headers
-          .filter((header) => header.enabled && header.key.trim())
-          .map((header) => [header.key, header.secret ? "***REDACTED***" : header.value]),
+        headers: sentHeaders,
         tls_verification_skipped: args.request.http_options?.verify_tls === false,
         follow_redirects: args.request.http_options?.follow_redirects ?? true,
+      },
+      timeline: {
+        pre_script: null,
+        hops: [
+          {
+            index: 1,
+            method: args.request.method,
+            url: args.request.url,
+            tls_verification_skipped: args.request.http_options?.verify_tls === false,
+            proxy_mode: args.request.http_options?.proxy?.mode ?? "system",
+            request_headers: sentHeaders,
+            attached_cookie_names: [],
+            status: 200,
+            status_text: "OK",
+            redirect_location: null,
+            response_headers: responseHeaders,
+            set_cookie_names: [],
+            duration_ms: 5,
+            error: null,
+          },
+        ],
+        post_script: null,
+        total_duration_ms: 5,
+        error_stage: null,
       },
       response: {
         response_id: responseId,
         status: 200,
         status_text: "OK",
-        headers: [["content-type", "application/json"]],
+        headers: responseHeaders,
+        headers_len: headersLen,
         content_type: "application/json",
         body_text: bodyText,
         body_len: bodyText.length,
@@ -827,6 +898,368 @@ export class MemoryBackend implements Backend {
     return this.importOpenApiText(path, grouping);
   }
 
+  async detectImportText(fileName: string, text: string): Promise<DetectedImportInfo> {
+    this.record("detectImportText", fileName, text);
+    const trimmed = text.trim();
+    if (!trimmed) {
+      return { format: "unknown", label: "未知格式", detail: "导入内容为空" };
+    }
+    try {
+      const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        if (parsed._type === "export" && Array.isArray(parsed.resources)) {
+          return {
+            format: "insomnia",
+            label: "Insomnia v4",
+            name: fileName.replace(/\.[^.]+$/, "") || "Insomnia",
+            item_count: parsed.resources.length,
+          };
+        }
+        if (
+          parsed.log &&
+          typeof parsed.log === "object" &&
+          Array.isArray((parsed.log as Record<string, unknown>).entries)
+        ) {
+          const entries = (parsed.log as Record<string, unknown>).entries as unknown[];
+          return {
+            format: "har",
+            label: "HAR 1.2",
+            name: fileName.replace(/\.[^.]+$/, "") || "HAR",
+            item_count: entries.length,
+          };
+        }
+        if (typeof parsed.openapi === "string" || typeof parsed.swagger === "string") {
+          const info = parsed.info as Record<string, unknown> | undefined;
+          return {
+            format: "openapi",
+            label:
+              typeof parsed.openapi === "string"
+                ? `OpenAPI ${parsed.openapi}`
+                : `Swagger ${String(parsed.swagger)}`,
+            name: typeof info?.title === "string" ? info.title : fileName,
+          };
+        }
+        if (parsed.info && Array.isArray(parsed.item) && !Array.isArray(parsed.values)) {
+          const info = parsed.info as Record<string, unknown>;
+          return {
+            format: "postman_collection",
+            label: "Postman Collection v2.1",
+            name: typeof info.name === "string" ? info.name : fileName,
+            item_count: parsed.item.length,
+          };
+        }
+        if (Array.isArray(parsed.values) && !parsed.info && !parsed.item) {
+          return {
+            format: "postman_environment",
+            label: "Postman Environment",
+            name: typeof parsed.name === "string" ? parsed.name : fileName,
+            item_count: parsed.values.length,
+          };
+        }
+      }
+    } catch {
+      if (/^openapi:\s*/m.test(trimmed) || /^swagger:\s*/m.test(trimmed)) {
+        return {
+          format: "openapi",
+          label: "OpenAPI / Swagger",
+          name: fileName.replace(/\.[^.]+$/, "") || "OpenAPI",
+        };
+      }
+      if (/^_type:\s*export/m.test(trimmed) && /^resources:/m.test(trimmed)) {
+        return {
+          format: "insomnia",
+          label: "Insomnia v4",
+          name: fileName.replace(/\.[^.]+$/, "") || "Insomnia",
+        };
+      }
+    }
+    return {
+      format: "unknown",
+      label: "未知格式",
+      detail: "未能匹配 Postman / OpenAPI / Insomnia / HAR 格式特征",
+    };
+  }
+
+  async inspectImportFile(path: string): Promise<DetectedImportInfo> {
+    this.record("inspectImportFile", path);
+    const preset = this.inspectFileResults.get(path);
+    if (preset) {
+      return clone(preset);
+    }
+    const lower = path.toLowerCase();
+    const stem = path.split(/[\\/]/).pop()?.replace(/\.[^.]+$/, "") ?? "导入文件";
+    if (lower.endsWith(".har")) {
+      return { format: "har", label: "HAR 1.2", name: stem, item_count: 1 };
+    }
+    if (lower.endsWith(".yaml") || lower.endsWith(".yml")) {
+      return { format: "openapi", label: "OpenAPI / Swagger", name: stem, item_count: 1 };
+    }
+    if (lower.includes("insomnia")) {
+      return { format: "insomnia", label: "Insomnia v4", name: stem, item_count: 1 };
+    }
+    if (lower.includes("environment")) {
+      return {
+        format: "postman_environment",
+        label: "Postman Environment",
+        name: stem,
+        item_count: 1,
+      };
+    }
+    if (lower.endsWith(".json")) {
+      return {
+        format: "postman_collection",
+        label: "Postman Collection v2.1",
+        name: stem,
+        item_count: 1,
+      };
+    }
+    return {
+      format: "unknown",
+      label: "未知格式",
+      detail: "未能匹配 Postman / OpenAPI / Insomnia / HAR 格式特征",
+    };
+  }
+
+  async importInsomniaText(text: string): Promise<InsomniaImportResultDto> {
+    this.record("importInsomniaText", text);
+    if (this.importInsomniaResult) {
+      const res = clone(this.importInsomniaResult);
+      for (const col of res.collections) {
+        this.collections.push(clone(col));
+      }
+      for (const env of res.environments) {
+        this.environments.push(clone(env));
+      }
+      return res;
+    }
+    const collection: Collection = {
+      id: newId(),
+      name: "导入的 Insomnia 集合",
+      variables: [],
+      auth: { type: "inherit" },
+      scripts: { events: [] },
+      items: [],
+    };
+    this.collections.push(collection);
+    return { collections: [clone(collection)], environments: [], warnings: [], saved: true };
+  }
+
+  async importInsomniaFile(path: string): Promise<InsomniaImportResultDto> {
+    this.record("importInsomniaFile", path);
+    return this.importInsomniaText(path);
+  }
+
+  async importHarText(
+    text: string,
+    options: Partial<HarImportOptions> = {},
+  ): Promise<HarImportResultDto> {
+    this.record("importHarText", text, options);
+    if (this.importHarResult) {
+      const res = clone(this.importHarResult);
+      this.collections.push(clone(res.collection));
+      return res;
+    }
+    const collection: Collection = {
+      id: newId(),
+      name: options.collection_name?.trim() || "导入的 HAR 集合",
+      variables: [],
+      auth: { type: "inherit" },
+      scripts: { events: [] },
+      items: [],
+    };
+    this.collections.push(collection);
+    return {
+      collection: clone(collection),
+      warnings: [],
+      total_entries: 1,
+      imported_entries: 1,
+      skipped_static_assets: 0,
+      skipped_duplicates: 0,
+      saved: true,
+    };
+  }
+
+  async importHarFile(
+    path: string,
+    options: Partial<HarImportOptions> = {},
+  ): Promise<HarImportResultDto> {
+    this.record("importHarFile", path, options);
+    return this.importHarText(path, options);
+  }
+
+  async exportMarkdown(
+    collectionId: string,
+    options: Partial<MarkdownExportOptions> = {},
+    folderId: string | null = null,
+  ): Promise<ExportPayload> {
+    this.record("exportMarkdown", collectionId, options, folderId);
+    if (this.exportMarkdownResult) {
+      return clone(this.exportMarkdownResult);
+    }
+    const collection = this.collections.find((item) => item.id === collectionId);
+    if (!collection) {
+      throw { kind: "not_found", message: `集合不存在: ${collectionId}` } satisfies KitepostError;
+    }
+    const includeSecrets = options.include_secrets ?? false;
+    const stem = collection.name.replace(/[^\w\u4e00-\u9fa5-]+/g, "_") || "collection";
+    return {
+      file_name: `${stem}.md`,
+      content: `# ${collection.name}\n\n${collection.description ?? ""}\n`,
+      include_secrets: includeSecrets,
+    };
+  }
+
+  private buildWebDavStatus(): WebDavStatusDto {
+    const configured = this.webdavConfig.remote_url.trim().length > 0;
+    let state: WebDavStatusDto["state"] = "unconfigured";
+    if (!this.webdavConfig.enabled || !configured) {
+      state = "unconfigured";
+    } else if (this.webdavPendingConflicts.length > 0) {
+      state = "conflict";
+    } else if (this.webdavLastError) {
+      state = "error";
+    } else if (this.webdavLastSyncedAtMs !== null) {
+      state = "synced";
+    } else {
+      state = "idle";
+    }
+    return {
+      state,
+      enabled: this.webdavConfig.enabled,
+      configured,
+      e2ee_enabled: this.webdavConfig.e2ee_enabled,
+      last_synced_at_ms: this.webdavLastSyncedAtMs,
+      last_error: this.webdavLastError,
+      pending_conflicts: clone(this.webdavPendingConflicts),
+    };
+  }
+
+  async getWebDavConfig(): Promise<WebDavConfigDto> {
+    this.record("getWebDavConfig");
+    return clone(this.webdavConfig);
+  }
+
+  async saveWebDavConfig(args: SaveWebDavConfigArgs): Promise<WebDavConfigDto> {
+    this.record("saveWebDavConfig", args);
+    const hasPassword =
+      args.password !== undefined && args.password !== null
+        ? args.password.length > 0
+        : this.webdavConfig.has_password;
+    const hasPassphrase =
+      args.e2ee_passphrase !== undefined && args.e2ee_passphrase !== null
+        ? args.e2ee_passphrase.length > 0
+        : this.webdavConfig.has_e2ee_passphrase;
+    this.webdavConfig = {
+      ...clone(args.config),
+      has_password: hasPassword,
+      has_e2ee_passphrase: hasPassphrase,
+      credentials_session_only: Boolean(args.session_only && (hasPassword || hasPassphrase)),
+    };
+    this.webdavLastError = null;
+    this.webdavPendingConflicts = [];
+    this.emit("webdav_status_changed", this.buildWebDavStatus());
+    return clone(this.webdavConfig);
+  }
+
+  async clearWebDavCredentials(): Promise<WebDavConfigDto> {
+    this.record("clearWebDavCredentials");
+    this.webdavConfig = {
+      ...this.webdavConfig,
+      has_password: false,
+      has_e2ee_passphrase: false,
+      credentials_session_only: false,
+    };
+    this.emit("webdav_status_changed", this.buildWebDavStatus());
+    return clone(this.webdavConfig);
+  }
+
+  async getWebDavStatus(): Promise<WebDavStatusDto> {
+    this.record("getWebDavStatus");
+    return this.buildWebDavStatus();
+  }
+
+  async testWebDavConnection(
+    args: TestWebDavConnectionArgs = {},
+  ): Promise<WebDavTestResult> {
+    this.record("testWebDavConnection", args);
+    if (this.webdavTestResult) {
+      return clone(this.webdavTestResult);
+    }
+    const url = (args.config?.remote_url ?? this.webdavConfig.remote_url).trim();
+    if (!url) {
+      throw { kind: "input", message: "WebDAV 服务器地址不能为空" } satisfies KitepostError;
+    }
+    return {
+      ok: true,
+      remote_url: url,
+      has_manifest: false,
+      remote_encrypted: null,
+      message: "连接成功，远端目录读写正常",
+    };
+  }
+
+  async syncWebDav(mode: SyncMode = "bidirectional"): Promise<SyncOutcome> {
+    this.record("syncWebDav", mode);
+    if (!this.webdavConfig.enabled) {
+      throw {
+        kind: "input",
+        message: "当前工作区未启用 WebDAV 同步，请先在同步设置中开启",
+      } satisfies KitepostError;
+    }
+    if (!this.webdavConfig.remote_url.trim()) {
+      throw { kind: "input", message: "WebDAV 服务器地址不能为空" } satisfies KitepostError;
+    }
+    const outcome: SyncOutcome = this.webdavSyncOutcome
+      ? clone(this.webdavSyncOutcome)
+      : {
+          status: "synced",
+          mode,
+          synced_at_ms: Date.now(),
+          uploaded_collections: this.collections.length,
+          uploaded_environments: this.environments.length,
+          downloaded_collections: 0,
+          downloaded_environments: 0,
+          deleted_local: 0,
+          deleted_remote: 0,
+          conflicts: [],
+        };
+    if (outcome.status === "conflict") {
+      this.webdavPendingConflicts = clone(outcome.conflicts);
+      this.webdavLastError = null;
+    } else {
+      this.webdavPendingConflicts = [];
+      this.webdavLastError = null;
+      this.webdavLastSyncedAtMs = outcome.synced_at_ms;
+    }
+    this.emit("webdav_status_changed", this.buildWebDavStatus());
+    return outcome;
+  }
+
+  async resolveWebDavConflicts(resolutions: ConflictResolution[]): Promise<SyncOutcome> {
+    this.record("resolveWebDavConflicts", resolutions);
+    const outcome: SyncOutcome = this.webdavResolveOutcome
+      ? clone(this.webdavResolveOutcome)
+      : {
+          status: "synced",
+          mode: "bidirectional",
+          synced_at_ms: Date.now(),
+          uploaded_collections: 0,
+          uploaded_environments: 0,
+          downloaded_collections: 0,
+          downloaded_environments: 0,
+          deleted_local: 0,
+          deleted_remote: 0,
+          conflicts: [],
+        };
+    this.webdavPendingConflicts = outcome.status === "conflict" ? clone(outcome.conflicts) : [];
+    if (outcome.status === "synced") {
+      this.webdavLastSyncedAtMs = outcome.synced_at_ms;
+      this.webdavLastError = null;
+    }
+    this.emit("webdav_status_changed", this.buildWebDavStatus());
+    return outcome;
+  }
+
   async exportCollection(
     collectionId: string,
     includeSecrets: boolean,
@@ -874,6 +1307,7 @@ export class MemoryBackend implements Backend {
         name: "cURL 请求",
         method: "GET",
         url: "http://example.test",
+        path_params: [],
         query: [],
         headers: [],
         body: { type: "none" },

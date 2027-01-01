@@ -10,29 +10,42 @@ import type {
   AppPreferences,
   BackendEventMap,
   Collection,
+  ConflictResolution,
   CreateRequestArgs,
   CurlImportDto,
   DataDirInfo,
+  DetectedImportInfo,
   Environment,
   ExportPayload,
   FileDialogArgs,
   Folder,
   GenerateSnippetArgs,
+  HarImportOptions,
+  HarImportResultDto,
   ImportResultDto,
+  InsomniaImportResultDto,
   ItemMutation,
   LogEntry,
+  MarkdownExportOptions,
   MoveItemArgs,
   OpenApiGrouping,
   ReportFormat,
   Request,
   RunProgress,
   RunResultDto,
+  SaveWebDavConfigArgs,
   SendRequestArgs,
   SendResponse,
   Settings,
   StartRunArgs,
   StartRunResponse,
   StoredCookie,
+  SyncMode,
+  SyncOutcome,
+  TestWebDavConnectionArgs,
+  WebDavConfigDto,
+  WebDavStatusDto,
+  WebDavTestResult,
   WorkspaceSnapshot,
 } from "./types";
 
@@ -101,9 +114,28 @@ export interface Backend {
   importEnvironmentFile(path: string): Promise<ImportResultDto>;
   importOpenApiText(text: string, grouping?: OpenApiGrouping): Promise<ImportResultDto>;
   importOpenApiFile(path: string, grouping?: OpenApiGrouping): Promise<ImportResultDto>;
+  detectImportText(fileName: string, text: string): Promise<DetectedImportInfo>;
+  inspectImportFile(path: string): Promise<DetectedImportInfo>;
+  importInsomniaText(text: string): Promise<InsomniaImportResultDto>;
+  importInsomniaFile(path: string): Promise<InsomniaImportResultDto>;
+  importHarText(text: string, options?: Partial<HarImportOptions>): Promise<HarImportResultDto>;
+  importHarFile(path: string, options?: Partial<HarImportOptions>): Promise<HarImportResultDto>;
   exportCollection(collectionId: string, includeSecrets: boolean): Promise<ExportPayload>;
   exportEnvironment(environmentId: string, includeSecrets: boolean): Promise<ExportPayload>;
+  exportMarkdown(
+    collectionId: string,
+    options?: Partial<MarkdownExportOptions>,
+    folderId?: string | null,
+  ): Promise<ExportPayload>;
   writeTextFile(path: string, content: string): Promise<string>;
+
+  getWebDavConfig(): Promise<WebDavConfigDto>;
+  saveWebDavConfig(args: SaveWebDavConfigArgs): Promise<WebDavConfigDto>;
+  clearWebDavCredentials(): Promise<WebDavConfigDto>;
+  getWebDavStatus(): Promise<WebDavStatusDto>;
+  testWebDavConnection(args?: TestWebDavConnectionArgs): Promise<WebDavTestResult>;
+  syncWebDav(mode?: SyncMode): Promise<SyncOutcome>;
+  resolveWebDavConflicts(resolutions: ConflictResolution[]): Promise<SyncOutcome>;
 
   importCurl(command: string): Promise<CurlImportDto>;
   exportCurl(
@@ -208,6 +240,15 @@ export function createTauriBackend(): Backend {
       invoke("import_openapi_text", { args: { text, grouping } }),
     importOpenApiFile: (path, grouping = "tags") =>
       invoke("import_openapi_file", { args: { path, grouping } }),
+    detectImportText: (fileName, text) =>
+      invoke("detect_import_text", { args: { file_name: fileName, text } }),
+    inspectImportFile: (path) => invoke("inspect_import_file", { args: { path } }),
+    importInsomniaText: (text) => invoke("import_insomnia_text", { args: { text } }),
+    importInsomniaFile: (path) => invoke("import_insomnia_file", { args: { path } }),
+    importHarText: (text, options = {}) =>
+      invoke("import_har_text", { args: { text, options } }),
+    importHarFile: (path, options = {}) =>
+      invoke("import_har_file", { args: { path, options } }),
     exportCollection: (collectionId, includeSecrets) =>
       invoke("export_collection", {
         args: { collection_id: collectionId, include_secrets: includeSecrets },
@@ -216,7 +257,20 @@ export function createTauriBackend(): Backend {
       invoke("export_environment", {
         args: { environment_id: environmentId, include_secrets: includeSecrets },
       }),
+    exportMarkdown: (collectionId, options = {}, folderId = null) =>
+      invoke("export_markdown", {
+        args: { collection_id: collectionId, folder_id: folderId, options },
+      }),
     writeTextFile: (path, content) => invoke("write_text_file", { args: { path, content } }),
+
+    getWebDavConfig: () => invoke("get_webdav_config"),
+    saveWebDavConfig: (args) => invoke("save_webdav_config", { args }),
+    clearWebDavCredentials: () => invoke("clear_webdav_credentials"),
+    getWebDavStatus: () => invoke("get_webdav_status"),
+    testWebDavConnection: (args = {}) => invoke("test_webdav_connection", { args }),
+    syncWebDav: (mode = "bidirectional") => invoke("sync_webdav", { args: { mode } }),
+    resolveWebDavConflicts: (resolutions) =>
+      invoke("resolve_webdav_conflicts", { args: { resolutions } }),
 
     importCurl: (command) => invoke("import_curl", { args: { command } }),
     exportCurl: (request, redactSecrets, collectionId = null, environmentId = null) =>

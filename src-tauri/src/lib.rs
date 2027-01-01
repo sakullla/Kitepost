@@ -9,12 +9,15 @@
 pub mod commands;
 pub mod service;
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
-use serde_json::Value;
-use tauri::{Emitter, Manager};
+use serde_json::{json, Value};
+use tauri::{DragDropEvent, Emitter, Manager, WindowEvent};
 
-use crate::service::{AppService, EventSink};
+use crate::service::{
+    AppService, EventSink, EVENT_FILE_DRAG_ENTER, EVENT_FILE_DRAG_LEAVE, EVENT_FILE_DROP,
+};
 
 /// Event sink that forwards service events to all webviews.
 struct TauriEventSink {
@@ -24,6 +27,31 @@ struct TauriEventSink {
 impl EventSink for TauriEventSink {
     fn emit(&self, event: &str, payload: Value) {
         let _ = self.app.emit(event, payload);
+    }
+}
+
+fn drag_paths_to_strings(paths: &[PathBuf]) -> Vec<String> {
+    paths
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect()
+}
+
+/// Map a Tauri window drag-drop event to the frontend event name and JSON
+/// payload (`file_drag_enter`, `file_drag_leave`, `file_drop`).
+pub(crate) fn drag_drop_event_to_payload(event: &DragDropEvent) -> Option<(&'static str, Value)> {
+    match event {
+        DragDropEvent::Enter { paths, .. } => Some((
+            EVENT_FILE_DRAG_ENTER,
+            json!({ "paths": drag_paths_to_strings(paths) }),
+        )),
+        DragDropEvent::Leave => Some((EVENT_FILE_DRAG_LEAVE, json!({}))),
+        DragDropEvent::Drop { paths, .. } => Some((
+            EVENT_FILE_DROP,
+            json!({ "paths": drag_paths_to_strings(paths) }),
+        )),
+        DragDropEvent::Over { .. } => None,
+        _ => None,
     }
 }
 
@@ -54,6 +82,13 @@ pub fn run() {
             let service = AppService::open_with_config(&data_dir, &config_dir, sink)?;
             app.manage(service);
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::DragDrop(drag_event) = event {
+                if let Some((event_name, payload)) = drag_drop_event_to_payload(drag_event) {
+                    let _ = window.app_handle().emit(event_name, payload);
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_data_dir,
@@ -117,10 +152,65 @@ pub fn run() {
             commands::import_curl,
             commands::export_curl,
             commands::generate_snippet,
+            commands::detect_import_text,
+            commands::inspect_import_file,
+            commands::import_insomnia_text,
+            commands::import_insomnia_file,
+            commands::import_har_text,
+            commands::import_har_file,
+            commands::export_markdown,
+            commands::get_webdav_config,
+            commands::save_webdav_config,
+            commands::clear_webdav_credentials,
+            commands::get_webdav_status,
+            commands::test_webdav_connection,
+            commands::sync_webdav,
+            commands::resolve_webdav_conflicts,
             commands::pick_open_file,
             commands::pick_save_file,
             commands::pick_folder,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Kitepost desktop application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tauri::PhysicalPosition;
+
+    #[test]
+    fn maps_window_drag_drop_events_to_frontend_payloads() {
+        let enter = DragDropEvent::Enter {
+            paths: vec![PathBuf::from("/tmp/api.yaml")],
+            position: PhysicalPosition::new(10.0, 20.0),
+        };
+        let (event, payload) = drag_drop_event_to_payload(&enter).expect("enter event");
+        assert_eq!(event, EVENT_FILE_DRAG_ENTER);
+        assert_eq!(payload["paths"], json!(["/tmp/api.yaml"]));
+
+        let over = DragDropEvent::Over {
+            position: PhysicalPosition::new(12.0, 22.0),
+        };
+        assert!(drag_drop_event_to_payload(&over).is_none());
+
+        let leave = DragDropEvent::Leave;
+        let (event, payload) = drag_drop_event_to_payload(&leave).expect("leave event");
+        assert_eq!(event, EVENT_FILE_DRAG_LEAVE);
+        assert_eq!(payload, json!({}));
+
+        let drop = DragDropEvent::Drop {
+            paths: vec![
+                PathBuf::from("/tmp/insomnia.json"),
+                PathBuf::from("/tmp/capture.har"),
+            ],
+            position: PhysicalPosition::new(15.0, 25.0),
+        };
+        let (event, payload) = drag_drop_event_to_payload(&drop).expect("drop event");
+        assert_eq!(event, EVENT_FILE_DROP);
+        assert_eq!(
+            payload["paths"],
+            json!(["/tmp/insomnia.json", "/tmp/capture.har"])
+        );
+    }
 }

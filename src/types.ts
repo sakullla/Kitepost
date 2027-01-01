@@ -109,6 +109,7 @@ export interface Request {
   description?: string | null;
   method: HttpMethod;
   url: string;
+  path_params?: Param[];
   query: Param[];
   headers: Param[];
   body: RequestBody;
@@ -200,10 +201,21 @@ export interface LogEntry {
 
 export type ThemeMode = "system" | "light" | "dark";
 
+export type ThemePreset =
+  | "porcelain"
+  | "obsidian"
+  | "nord"
+  | "tokyo_night"
+  | "catppuccin";
+
+export type UiDensity = "comfortable" | "compact";
+
 export type SplitDirection = "horizontal" | "vertical";
 
 export interface UiPreferences {
   theme: ThemeMode;
+  theme_preset?: ThemePreset;
+  density?: UiDensity;
   split_direction: SplitDirection;
   sidebar_width: number;
   split_ratio: number;
@@ -212,10 +224,25 @@ export interface UiPreferences {
   editor_font_size: number;
 }
 
+export type PersistedTabKind = "request" | "collection" | "folder" | "environment";
+
+export interface PersistedTabRef {
+  kind: PersistedTabKind;
+  entity_id: string;
+  collection_id?: string | null;
+  pinned: boolean;
+}
+
+export interface WorkspaceSession {
+  open_tabs: PersistedTabRef[];
+  active_tab_key?: string | null;
+}
+
 export interface AppPreferences {
   active_workspace_dir?: string | null;
   recent_workspaces: string[];
   ui: UiPreferences;
+  workspace_sessions?: Record<string, WorkspaceSession>;
 }
 
 export interface ParsedSetCookie {
@@ -290,7 +317,7 @@ export interface KitepostError {
 
 export interface MissingVariable {
   name: string;
-  location: "url" | "query" | "header" | "body" | "auth" | string;
+  location: "url" | "path_param" | "query" | "header" | "body" | "auth" | string;
   field: string;
 }
 
@@ -299,6 +326,7 @@ export interface ResponsePayload {
   status: number;
   status_text: string;
   headers: [string, string][];
+  headers_len?: number;
   content_type?: string | null;
   body_text: string;
   body_len: number;
@@ -309,6 +337,40 @@ export interface ResponsePayload {
   image_data_url?: string | null;
   url: string;
   duration_ms: number;
+}
+
+export interface ScriptTimelineStage {
+  executed_scripts: number;
+  duration_ms: number;
+  error_count: number;
+  changed_variable_keys: string[];
+  assertions_passed: number;
+  assertions_failed: number;
+}
+
+export interface HttpHopRecord {
+  index: number;
+  method: HttpMethod;
+  url: string;
+  tls_verification_skipped: boolean;
+  proxy_mode: ProxyMode;
+  request_headers: [string, string][];
+  attached_cookie_names: string[];
+  status?: number | null;
+  status_text?: string | null;
+  redirect_location?: string | null;
+  response_headers: [string, string][];
+  set_cookie_names: string[];
+  duration_ms: number;
+  error?: string | null;
+}
+
+export interface RequestTimeline {
+  pre_script?: ScriptTimelineStage | null;
+  hops: HttpHopRecord[];
+  post_script?: ScriptTimelineStage | null;
+  total_duration_ms: number;
+  error_stage?: string | null;
 }
 
 export interface AssertionResult {
@@ -353,6 +415,7 @@ export interface RequestResultDto {
   script_errors: ScriptFailure[];
   error?: KitepostError | null;
   sent_request?: SentRequestSummary | null;
+  timeline?: RequestTimeline | null;
   response?: ResponsePayload | null;
   response_summary?: ResponseSummaryDto | null;
 }
@@ -482,6 +545,149 @@ export interface ImportResultDto {
   saved: boolean;
 }
 
+export type DetectedImportFormat =
+  | "postman_collection"
+  | "postman_environment"
+  | "openapi"
+  | "insomnia"
+  | "har"
+  | "unknown";
+
+export interface DetectedImportInfo {
+  format: DetectedImportFormat;
+  label: string;
+  name?: string | null;
+  item_count?: number | null;
+  detail?: string | null;
+}
+
+export interface InsomniaImportResultDto {
+  collections: Collection[];
+  environments: Environment[];
+  warnings: ImportWarning[];
+  saved: boolean;
+}
+
+export interface HarImportOptions {
+  collection_name?: string | null;
+  filter_static_assets?: boolean;
+  strip_browser_headers?: boolean;
+  deduplicate?: boolean;
+}
+
+export interface HarImportResultDto {
+  collection: Collection;
+  warnings: ImportWarning[];
+  total_entries: number;
+  imported_entries: number;
+  skipped_static_assets: number;
+  skipped_duplicates: number;
+  saved: boolean;
+}
+
+export interface MarkdownExportOptions {
+  include_curl?: boolean;
+  include_toc?: boolean;
+  include_disabled?: boolean;
+  include_secrets?: boolean;
+}
+
+export interface WebDavConfig {
+  enabled: boolean;
+  remote_url: string;
+  remote_path: string;
+  username: string;
+  e2ee_enabled: boolean;
+  allow_plaintext_secrets: boolean;
+  auto_sync_on_start: boolean;
+  auto_sync_on_save: boolean;
+}
+
+export interface WebDavConfigDto extends WebDavConfig {
+  has_password: boolean;
+  has_e2ee_passphrase: boolean;
+  credentials_session_only: boolean;
+}
+
+export interface SaveWebDavConfigArgs {
+  config: WebDavConfig;
+  password?: string | null;
+  e2ee_passphrase?: string | null;
+  session_only?: boolean;
+}
+
+export interface TestWebDavConnectionArgs {
+  config?: WebDavConfig | null;
+  password?: string | null;
+  e2ee_passphrase?: string | null;
+}
+
+export interface WebDavTestResult {
+  ok: boolean;
+  remote_url: string;
+  has_manifest: boolean;
+  remote_encrypted?: boolean | null;
+  message: string;
+}
+
+export type SyncEntityKind = "collection" | "environment";
+
+export type SyncMode = "bidirectional" | "pull_only" | "push_only";
+
+export type SyncConflictKind = "modify_modify" | "modify_delete" | "delete_modify";
+
+export type ConflictResolutionChoice = "keep_local" | "use_remote" | "keep_both";
+
+export interface SyncConflict {
+  key: string;
+  entity_kind: SyncEntityKind;
+  id: Uuid;
+  name: string;
+  conflict_kind: SyncConflictKind;
+  local_updated_at_ms?: number | null;
+  remote_updated_at_ms?: number | null;
+  local_summary: string;
+  remote_summary: string;
+}
+
+export interface ConflictResolution {
+  key: string;
+  choice: ConflictResolutionChoice;
+}
+
+export type SyncStatus = "synced" | "conflict";
+
+export interface SyncOutcome {
+  status: SyncStatus;
+  mode: SyncMode;
+  synced_at_ms: number;
+  uploaded_collections: number;
+  uploaded_environments: number;
+  downloaded_collections: number;
+  downloaded_environments: number;
+  deleted_local: number;
+  deleted_remote: number;
+  conflicts: SyncConflict[];
+}
+
+export type WebDavSyncState =
+  | "unconfigured"
+  | "idle"
+  | "syncing"
+  | "synced"
+  | "conflict"
+  | "error";
+
+export interface WebDavStatusDto {
+  state: WebDavSyncState;
+  enabled: boolean;
+  configured: boolean;
+  e2ee_enabled: boolean;
+  last_synced_at_ms?: number | null;
+  last_error?: string | null;
+  pending_conflicts: SyncConflict[];
+}
+
 export interface ExportPayload {
   file_name: string;
   content: string;
@@ -581,6 +787,16 @@ export type RunEventPayload =
   | RunProgressEvent
   | RunFinishedEvent;
 
+export interface FileDragEnterEvent {
+  paths: string[];
+}
+
+export type FileDragLeaveEvent = Record<string, never>;
+
+export interface FileDropEvent {
+  paths: string[];
+}
+
 export interface BackendEventMap {
   single_request_started: SingleRequestStartedEvent;
   single_request_result: SendResponse;
@@ -590,6 +806,10 @@ export interface BackendEventMap {
   request_finished: RequestFinishedEvent;
   run_progress: RunProgressEvent;
   run_finished: RunFinishedEvent;
+  file_drag_enter: FileDragEnterEvent;
+  file_drag_leave: FileDragLeaveEvent;
+  file_drop: FileDropEvent;
+  webdav_status_changed: WebDavStatusDto;
 }
 
 export interface FileFilter {

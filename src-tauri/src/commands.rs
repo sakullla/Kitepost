@@ -34,6 +34,7 @@ use kitepost_core::cookies::StoredCookie;
 use kitepost_core::error::{KitepostError, Result};
 use kitepost_core::model::{Collection, Environment, Folder, HistoryEntry, Request, Settings};
 use kitepost_core::runner::RunProgress;
+use kitepost_core::webdav::{SyncOutcome, WebDavTestResult};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, State};
 use tauri_plugin_dialog::{DialogExt, FilePath};
@@ -42,14 +43,17 @@ use crate::service::{
     ActiveRunInfo, AppPreferences, AppService, CancelRequestArgs, ClearCookiesArgs,
     CreateCollectionArgs, CreateEnvironmentArgs, CreateFolderArgs, CreateRequestArgs,
     CurlImportDto, DataDirInfo, DeleteCookieArgs, DeleteFolderArgs, DeleteRequestArgs,
-    DuplicateItemArgs, ExportCollectionArgs, ExportCurlArgs, ExportEnvironmentArgs, ExportPayload,
-    ExportRunReportArgs, GenerateSnippetArgs, GetByIdArgs, ImportCurlArgs, ImportOpenApiFileArgs,
-    ImportOpenApiTextArgs, ImportResultDto, ItemMutation, LogEntry, MoveItemArgs, PathArgs,
-    RenameCollectionArgs, ResponseIdArgs, RunIdArgs, RunResultDto, SaveAppPrefsArgs,
+    DetectImportTextArgs, DetectedImportInfoDto, DuplicateItemArgs, ExportCollectionArgs,
+    ExportCurlArgs, ExportEnvironmentArgs, ExportMarkdownArgs, ExportPayload, ExportRunReportArgs,
+    GenerateSnippetArgs, GetByIdArgs, HarImportResultDto, ImportCurlArgs, ImportHarFileArgs,
+    ImportHarTextArgs, ImportOpenApiFileArgs, ImportOpenApiTextArgs, ImportResultDto,
+    InsomniaImportResultDto, ItemMutation, LogEntry, MoveItemArgs, PathArgs, RenameCollectionArgs,
+    ResolveWebDavConflictsArgs, ResponseIdArgs, RunIdArgs, RunResultDto, SaveAppPrefsArgs,
     SaveCollectionArgs, SaveEnvironmentArgs, SaveFolderArgs, SaveRequestArgs, SaveResponseBodyArgs,
-    SaveSettingsArgs, SendRequestArgs, SendResponse, SetActiveEnvironmentArgs, StartRunArgs,
-    StartRunResponse, SwitchWorkspaceArgs, TextArgs, UpsertCookieArgs, WorkspaceSnapshot,
-    WriteTextFileArgs,
+    SaveSettingsArgs, SaveWebDavConfigArgs, SendRequestArgs, SendResponse,
+    SetActiveEnvironmentArgs, StartRunArgs, StartRunResponse, SwitchWorkspaceArgs, SyncWebDavArgs,
+    TestWebDavConnectionArgs, TextArgs, UpsertCookieArgs, WebDavConfigDto, WebDavStatusDto,
+    WorkspaceSnapshot, WriteTextFileArgs,
 };
 
 // ---------------------------------------------------------------------------
@@ -449,6 +453,113 @@ pub fn export_curl(service: State<'_, AppService>, args: ExportCurlArgs) -> Stri
 #[tauri::command]
 pub fn generate_snippet(service: State<'_, AppService>, args: GenerateSnippetArgs) -> String {
     service.generate_snippet(args)
+}
+
+#[tauri::command]
+pub fn detect_import_text(
+    service: State<'_, AppService>,
+    args: DetectImportTextArgs,
+) -> DetectedImportInfoDto {
+    service.detect_import_text(&args.file_name, &args.text)
+}
+
+#[tauri::command]
+pub fn inspect_import_file(
+    service: State<'_, AppService>,
+    args: PathArgs,
+) -> Result<DetectedImportInfoDto> {
+    service.inspect_import_file(&args.path)
+}
+
+#[tauri::command]
+pub fn import_insomnia_text(
+    service: State<'_, AppService>,
+    args: TextArgs,
+) -> Result<InsomniaImportResultDto> {
+    service.import_insomnia_text(&args.text)
+}
+
+#[tauri::command]
+pub fn import_insomnia_file(
+    service: State<'_, AppService>,
+    args: PathArgs,
+) -> Result<InsomniaImportResultDto> {
+    service.import_insomnia_file(&args.path)
+}
+
+#[tauri::command]
+pub fn import_har_text(
+    service: State<'_, AppService>,
+    args: ImportHarTextArgs,
+) -> Result<HarImportResultDto> {
+    service.import_har_text(args)
+}
+
+#[tauri::command]
+pub fn import_har_file(
+    service: State<'_, AppService>,
+    args: ImportHarFileArgs,
+) -> Result<HarImportResultDto> {
+    service.import_har_file(args)
+}
+
+#[tauri::command]
+pub fn export_markdown(
+    service: State<'_, AppService>,
+    args: ExportMarkdownArgs,
+) -> Result<ExportPayload> {
+    service.export_markdown(args)
+}
+
+// ---------------------------------------------------------------------------
+// WebDAV sync
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub fn get_webdav_config(service: State<'_, AppService>) -> WebDavConfigDto {
+    service.get_webdav_config()
+}
+
+#[tauri::command]
+pub fn save_webdav_config(
+    service: State<'_, AppService>,
+    args: SaveWebDavConfigArgs,
+) -> Result<WebDavConfigDto> {
+    service.save_webdav_config(args)
+}
+
+#[tauri::command]
+pub fn clear_webdav_credentials(service: State<'_, AppService>) -> Result<WebDavConfigDto> {
+    service.clear_webdav_credentials()
+}
+
+#[tauri::command]
+pub fn get_webdav_status(service: State<'_, AppService>) -> WebDavStatusDto {
+    service.get_webdav_status()
+}
+
+#[tauri::command]
+pub async fn test_webdav_connection(
+    service: State<'_, AppService>,
+    args: TestWebDavConnectionArgs,
+) -> Result<WebDavTestResult> {
+    service.test_webdav_connection(args).await
+}
+
+#[tauri::command]
+pub async fn sync_webdav(
+    service: State<'_, AppService>,
+    args: SyncWebDavArgs,
+) -> Result<SyncOutcome> {
+    service.sync_webdav(args).await
+}
+
+#[tauri::command]
+pub async fn resolve_webdav_conflicts(
+    service: State<'_, AppService>,
+    args: ResolveWebDavConflictsArgs,
+) -> Result<SyncOutcome> {
+    service.resolve_webdav_conflicts(args).await
 }
 
 // ---------------------------------------------------------------------------

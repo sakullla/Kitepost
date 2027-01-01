@@ -44,6 +44,7 @@ export function createEmptyRequest(name = "新请求", url = ""): Request {
     name,
     method: "GET",
     url,
+    path_params: [],
     query: [],
     headers: [],
     body: { type: "none" },
@@ -88,6 +89,8 @@ export function locationLabel(location: string): string {
   switch (location) {
     case "url":
       return "URL";
+    case "path_param":
+      return "路径参数";
     case "query":
       return "查询参数";
     case "header":
@@ -437,6 +440,7 @@ export function itemToRequest(item: Request & { type?: string }): Request {
     description: item.description,
     method: item.method,
     url: item.url,
+    path_params: item.path_params ?? [],
     query: item.query ?? [],
     headers: item.headers ?? [],
     body: item.body ?? { type: "none" },

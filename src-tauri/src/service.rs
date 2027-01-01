@@ -23,7 +23,7 @@
 //!   warnings, the cURL `blocked` flag, conflict and corrupt-file errors.
 //! * Logs, events, errors and history never contain registered secret values.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -35,7 +35,20 @@ use kitepost_core::auth::{register_auth_secrets, resolve_auth};
 use kitepost_core::cookies::{parse_set_cookie_headers, CookieJar, ParsedSetCookie, StoredCookie};
 use kitepost_core::curl::{import_curl as core_import_curl, CurlWarning};
 use kitepost_core::error::{ErrorKind, KitepostError, Result};
+use kitepost_core::export_markdown::{
+    export_collection_markdown, export_folder_markdown, MarkdownExportOptions,
+};
 use kitepost_core::http::{CancelToken, HttpResponse};
+use kitepost_core::import_detect::{
+    inspect_import_file as core_inspect_import_file,
+    inspect_import_text as core_inspect_import_text, DetectedImportInfo,
+};
+use kitepost_core::import_har::{
+    import_har_file_into_workspace, import_har_into_workspace, HarImportOptions,
+};
+use kitepost_core::import_insomnia::{
+    import_insomnia_file_into_workspace, import_insomnia_into_workspace,
+};
 use kitepost_core::import_openapi::{
     import_openapi_into_workspace, OpenApiGrouping, OpenApiImportOptions,
 };
@@ -44,8 +57,9 @@ use kitepost_core::import_postman::{
     import_environment_json, import_postman_json, ExportOptions, ImportWarning, PostmanImport,
 };
 use kitepost_core::model::{
-    Collection, Environment, Folder, HistoryEntry, HttpMethod, Item, Param, Request, RequestBody,
-    SentRequestSummary, Settings, UnknownFieldWarning,
+    Collection, Environment, Folder, HistoryEntry, HttpHopRecord, HttpMethod, Item, Param, Request,
+    RequestBody, RequestTimeline, ScriptTimelineStage, SentRequestSummary, Settings,
+    UnknownFieldWarning,
 };
 use kitepost_core::redact::{Redactor, REDACTED_PLACEHOLDER};
 use kitepost_core::report::{classify_exit, render as render_report, ReportFormat};
@@ -58,6 +72,13 @@ use kitepost_core::snippets::{
     generate_snippet as core_generate_snippet, SnippetOptions, SnippetTarget,
 };
 use kitepost_core::store::Workspace;
+use kitepost_core::webdav::{
+    load_baseline_state, resolve_webdav_conflicts as core_resolve_webdav_conflicts,
+    save_baseline_state, sync_webdav as core_sync_webdav,
+    test_webdav_connection as core_test_webdav_connection, workspace_state_key, ConflictResolution,
+    SyncBaselineState, SyncConflict, SyncMode, SyncOutcome, SyncStatus, WebDavConfig,
+    WebDavCredentials, WebDavTestResult, WebDavTransportOptions,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -95,6 +116,18 @@ const MAX_RECENT_WORKSPACES: usize = 10;
 /// Application-level preferences filename inside `app_config_dir`.
 const PREFERENCES_FILE: &str = "preferences.json";
 
+/// Non-secret per-workspace WebDAV sync configuration inside `app_config_dir`.
+const SYNC_CONFIG_FILE: &str = "sync-config.json";
+
+/// Isolated per-workspace credential file inside `app_config_dir` (Unix 0600).
+const CREDENTIALS_FILE: &str = "credentials.json";
+
+/// Per-workspace three-way sync baseline directory inside `app_config_dir`.
+const SYNC_STATE_DIR: &str = "sync-state";
+
+/// Maximum persisted tabs per workspace session.
+const MAX_PERSISTED_TABS_PER_WORKSPACE: usize = 64;
+
 /// Tauri event names emitted by the service.
 pub const EVENT_SINGLE_REQUEST_STARTED: &str = "single_request_started";
 pub const EVENT_SINGLE_REQUEST_RESULT: &str = "single_request_result";
@@ -104,6 +137,10 @@ pub const EVENT_ASSERTION_RESULT: &str = "assertion_result";
 pub const EVENT_REQUEST_FINISHED: &str = "request_finished";
 pub const EVENT_RUN_PROGRESS: &str = "run_progress";
 pub const EVENT_RUN_FINISHED: &str = "run_finished";
+pub const EVENT_FILE_DRAG_ENTER: &str = "file_drag_enter";
+pub const EVENT_FILE_DRAG_LEAVE: &str = "file_drag_leave";
+pub const EVENT_FILE_DROP: &str = "file_drop";
+pub const EVENT_WEBDAV_STATUS_CHANGED: &str = "webdav_status_changed";
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -161,12 +198,24 @@ pub struct DataDirInfo {
     pub is_default: bool,
 }
 
+fn default_sync_mode() -> SyncMode {
+    SyncMode::Bidirectional
+}
+
+fn default_empty_string() -> String {
+    String::new()
+}
+
 /// Application-level UI preferences stored outside project workspaces in
 /// `<app_config_dir>/preferences.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiPreferences {
     pub theme: String,
+    #[serde(default = "default_empty_string")]
+    pub theme_preset: String,
+    #[serde(default = "default_empty_string")]
+    pub density: String,
     pub split_direction: String,
     pub sidebar_width: u32,
     pub split_ratio: f64,
@@ -179,6 +228,8 @@ impl Default for UiPreferences {
     fn default() -> Self {
         Self {
             theme: "system".to_string(),
+            theme_preset: "porcelain".to_string(),
+            density: "comfortable".to_string(),
             split_direction: "horizontal".to_string(),
             sidebar_width: 280,
             split_ratio: 0.5,
@@ -196,6 +247,29 @@ impl UiPreferences {
             "dark" => "dark".to_string(),
             _ => "system".to_string(),
         };
+        let default_preset = if self.theme == "dark" {
+            "obsidian"
+        } else {
+            "porcelain"
+        };
+        self.theme_preset = match self
+            .theme_preset
+            .trim()
+            .to_ascii_lowercase()
+            .replace('-', "_")
+            .as_str()
+        {
+            "porcelain" => "porcelain".to_string(),
+            "obsidian" => "obsidian".to_string(),
+            "nord" => "nord".to_string(),
+            "tokyo_night" => "tokyo_night".to_string(),
+            "catppuccin" => "catppuccin".to_string(),
+            _ => default_preset.to_string(),
+        };
+        self.density = match self.density.trim().to_ascii_lowercase().as_str() {
+            "compact" => "compact".to_string(),
+            _ => "comfortable".to_string(),
+        };
         self.split_direction = match self.split_direction.trim().to_ascii_lowercase().as_str() {
             "vertical" => "vertical".to_string(),
             _ => "horizontal".to_string(),
@@ -211,6 +285,69 @@ impl UiPreferences {
     }
 }
 
+/// Kind of persisted workbench tab stored per workspace in `preferences.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PersistedTabKind {
+    Request,
+    Collection,
+    Folder,
+    Environment,
+}
+
+/// Reference to one persisted tab inside a workspace session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedTabRef {
+    pub kind: PersistedTabKind,
+    pub entity_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collection_id: Option<String>,
+    #[serde(default)]
+    pub pinned: bool,
+}
+
+/// Open tabs and active tab remembered for one workspace.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkspaceSession {
+    #[serde(default)]
+    pub open_tabs: Vec<PersistedTabRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_tab_key: Option<String>,
+}
+
+impl WorkspaceSession {
+    fn normalized(self) -> Self {
+        let mut seen = HashSet::new();
+        let mut open_tabs = Vec::new();
+        for mut tab in self.open_tabs {
+            tab.entity_id = tab.entity_id.trim().to_string();
+            if tab.entity_id.is_empty() {
+                continue;
+            }
+            tab.collection_id = tab
+                .collection_id
+                .map(|id| id.trim().to_string())
+                .filter(|id| !id.is_empty());
+            if !seen.insert((tab.kind, tab.entity_id.clone())) {
+                continue;
+            }
+            open_tabs.push(tab);
+            if open_tabs.len() >= MAX_PERSISTED_TABS_PER_WORKSPACE {
+                break;
+            }
+        }
+        let active_tab_key = self
+            .active_tab_key
+            .map(|key| key.trim().to_string())
+            .filter(|key| !key.is_empty());
+        Self {
+            open_tabs,
+            active_tab_key,
+        }
+    }
+}
+
 /// Application-level preferences persisted in `<app_config_dir>/preferences.json`.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -221,6 +358,8 @@ pub struct AppPreferences {
     pub recent_workspaces: Vec<String>,
     #[serde(default)]
     pub ui: UiPreferences,
+    #[serde(default)]
+    pub workspace_sessions: BTreeMap<String, WorkspaceSession>,
 }
 
 impl AppPreferences {
@@ -242,6 +381,15 @@ impl AppPreferences {
         }
         self.recent_workspaces = deduped;
         self.ui = self.ui.normalized();
+        let mut sessions = BTreeMap::new();
+        for (workspace_key, session) in self.workspace_sessions {
+            let trimmed = workspace_key.trim().to_string();
+            if trimmed.is_empty() {
+                continue;
+            }
+            sessions.insert(trimmed, session.normalized());
+        }
+        self.workspace_sessions = sessions;
         self
     }
 
@@ -316,6 +464,8 @@ pub struct ResponsePayload {
     pub status: u16,
     pub status_text: String,
     pub headers: Vec<(String, String)>,
+    #[serde(default)]
+    pub headers_len: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_type: Option<String>,
     pub body_text: String,
@@ -338,6 +488,13 @@ pub struct ResponsePayload {
     pub duration_ms: u64,
 }
 
+fn compute_headers_len(headers: &[(String, String)]) -> usize {
+    headers
+        .iter()
+        .map(|(name, value)| name.len() + 2 + value.len() + 2)
+        .sum()
+}
+
 impl ResponsePayload {
     pub fn from_response(response: &HttpResponse) -> Self {
         Self::from_response_with_id(response, Uuid::new_v4())
@@ -345,6 +502,7 @@ impl ResponsePayload {
 
     pub fn from_response_with_id(response: &HttpResponse, response_id: Uuid) -> Self {
         let content_type = extract_content_type(&response.headers);
+        let headers_len = compute_headers_len(&response.headers);
         let body_is_utf8 = std::str::from_utf8(&response.body).is_ok();
         let (body_text, body_truncated) = utf8_truncated_preview(&response.body, MAX_PREVIEW_BYTES);
         let body_json = if !body_truncated {
@@ -359,6 +517,7 @@ impl ResponsePayload {
             status: response.status,
             status_text: response.status_text.clone(),
             headers: response.headers.clone(),
+            headers_len,
             content_type,
             body_text,
             body_len: response.body.len(),
@@ -394,6 +553,9 @@ pub struct RequestResultDto {
     /// Redacted summary of the actual request sent over the wire.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sent_request: Option<SentRequestSummary>,
+    /// Full redacted in-memory execution timeline (scripts + every HTTP hop).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeline: Option<RequestTimeline>,
     /// Raw response for the desktop response panel. Never persisted or put in
     /// reports; only present for single-request sends.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -401,6 +563,85 @@ pub struct RequestResultDto {
     /// Redacted lightweight response summary for batch run entries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_summary: Option<ResponseSummaryDto>,
+}
+
+fn redact_script_timeline_stage(
+    stage: &ScriptTimelineStage,
+    redactor: &Redactor,
+) -> ScriptTimelineStage {
+    ScriptTimelineStage {
+        executed_scripts: stage.executed_scripts,
+        duration_ms: stage.duration_ms,
+        error_count: stage.error_count,
+        changed_variable_keys: stage
+            .changed_variable_keys
+            .iter()
+            .map(|key| redactor.redact(key))
+            .collect(),
+        assertions_passed: stage.assertions_passed,
+        assertions_failed: stage.assertions_failed,
+    }
+}
+
+fn redact_http_hop_record(hop: &HttpHopRecord, redactor: &Redactor) -> HttpHopRecord {
+    HttpHopRecord {
+        index: hop.index,
+        method: hop.method,
+        url: redactor.redact(&hop.url),
+        tls_verification_skipped: hop.tls_verification_skipped,
+        proxy_mode: hop.proxy_mode,
+        request_headers: hop
+            .request_headers
+            .iter()
+            .map(|(k, v)| (k.clone(), redactor.redact(v)))
+            .collect(),
+        attached_cookie_names: hop
+            .attached_cookie_names
+            .iter()
+            .map(|name| redactor.redact(name))
+            .collect(),
+        status: hop.status,
+        status_text: hop.status_text.clone(),
+        redirect_location: hop
+            .redirect_location
+            .as_ref()
+            .map(|loc| redactor.redact(loc)),
+        response_headers: hop
+            .response_headers
+            .iter()
+            .map(|(k, v)| (k.clone(), redactor.redact(v)))
+            .collect(),
+        set_cookie_names: hop
+            .set_cookie_names
+            .iter()
+            .map(|name| redactor.redact(name))
+            .collect(),
+        duration_ms: hop.duration_ms,
+        error: hop.error.as_ref().map(|err| redactor.redact(err)),
+    }
+}
+
+fn redact_request_timeline(timeline: &RequestTimeline, redactor: &Redactor) -> RequestTimeline {
+    RequestTimeline {
+        pre_script: timeline
+            .pre_script
+            .as_ref()
+            .map(|stage| redact_script_timeline_stage(stage, redactor)),
+        hops: timeline
+            .hops
+            .iter()
+            .map(|hop| redact_http_hop_record(hop, redactor))
+            .collect(),
+        post_script: timeline
+            .post_script
+            .as_ref()
+            .map(|stage| redact_script_timeline_stage(stage, redactor)),
+        total_duration_ms: timeline.total_duration_ms,
+        error_stage: timeline
+            .error_stage
+            .as_ref()
+            .map(|stage| redactor.redact(stage)),
+    }
 }
 
 fn redact_script_failure(failure: &ScriptFailure, redactor: &Redactor) -> ScriptFailure {
@@ -477,6 +718,10 @@ impl RequestResultDto {
                 .sent_request
                 .as_ref()
                 .map(|summary| redact_sent_request_summary(summary, redactor)),
+            timeline: result
+                .timeline
+                .as_ref()
+                .map(|timeline| redact_request_timeline(timeline, redactor)),
             response: if include_response {
                 result.response.as_ref().map(ResponsePayload::from_response)
             } else {
@@ -608,6 +853,99 @@ pub struct CurlImportDto {
 pub struct ItemMutation {
     pub collection: Collection,
     pub item: Item,
+}
+
+/// Preview metadata returned by `detect_import_text` / `inspect_import_file`.
+/// Uses [`kitepost_core::import_detect::DetectedImportFormat::as_str`] so
+/// `OpenApi` serializes consistently as `"openapi"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetectedImportInfoDto {
+    pub format: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+impl From<DetectedImportInfo> for DetectedImportInfoDto {
+    fn from(info: DetectedImportInfo) -> Self {
+        Self {
+            format: info.format.as_str().to_string(),
+            label: info.label,
+            name: info.name,
+            item_count: info.item_count,
+            detail: info.detail,
+        }
+    }
+}
+
+/// Result of importing an Insomnia v4 document (JSON or YAML).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InsomniaImportResultDto {
+    pub collections: Vec<Collection>,
+    pub environments: Vec<Environment>,
+    pub warnings: Vec<ImportWarning>,
+    pub saved: bool,
+}
+
+/// Result of importing a HAR 1.2 document.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HarImportResultDto {
+    pub collection: Collection,
+    pub warnings: Vec<ImportWarning>,
+    pub total_entries: usize,
+    pub imported_entries: usize,
+    pub skipped_static_assets: usize,
+    pub skipped_duplicates: usize,
+    pub saved: bool,
+}
+
+/// Non-secret view of a workspace's WebDAV configuration returned to the
+/// frontend. Plaintext passwords and E2EE passphrases are never returned.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct WebDavConfigDto {
+    pub enabled: bool,
+    pub remote_url: String,
+    pub remote_path: String,
+    pub username: String,
+    pub e2ee_enabled: bool,
+    pub allow_plaintext_secrets: bool,
+    pub auto_sync_on_start: bool,
+    pub auto_sync_on_save: bool,
+    pub has_password: bool,
+    pub has_e2ee_passphrase: bool,
+    pub credentials_session_only: bool,
+}
+
+/// High-level WebDAV sync status displayed in the desktop status bar and sync
+/// panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WebDavSyncState {
+    Unconfigured,
+    Idle,
+    Syncing,
+    Synced,
+    Conflict,
+    Error,
+}
+
+/// Runtime WebDAV sync status snapshot for the active workspace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebDavStatusDto {
+    pub state: WebDavSyncState,
+    pub enabled: bool,
+    pub configured: bool,
+    pub e2ee_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_synced_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub pending_conflicts: Vec<SyncConflict>,
 }
 
 // ---------------------------------------------------------------------------
@@ -889,6 +1227,72 @@ pub struct ExportCurlArgs {
     pub environment_id: Option<Uuid>,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct DetectImportTextArgs {
+    #[serde(default)]
+    pub file_name: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ImportHarTextArgs {
+    pub text: String,
+    #[serde(default)]
+    pub options: HarImportOptions,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ImportHarFileArgs {
+    pub path: String,
+    #[serde(default)]
+    pub options: HarImportOptions,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ExportMarkdownArgs {
+    pub collection_id: Uuid,
+    #[serde(default)]
+    pub folder_id: Option<Uuid>,
+    #[serde(default)]
+    pub options: MarkdownExportOptions,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SaveWebDavConfigArgs {
+    pub config: WebDavConfig,
+    /// `None` preserves any existing password; `Some("")` clears it;
+    /// `Some(value)` updates it.
+    #[serde(default)]
+    pub password: Option<String>,
+    /// `None` preserves any existing E2EE passphrase; `Some("")` clears it;
+    /// `Some(value)` updates it.
+    #[serde(default)]
+    pub e2ee_passphrase: Option<String>,
+    /// When `true`, credentials stay in memory for the current session only
+    /// and are never written to `<app_config_dir>/credentials.json`.
+    #[serde(default)]
+    pub session_only: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct TestWebDavConnectionArgs {
+    pub config: Option<WebDavConfig>,
+    pub password: Option<String>,
+    pub e2ee_passphrase: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SyncWebDavArgs {
+    #[serde(default = "default_sync_mode")]
+    pub mode: SyncMode,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ResolveWebDavConflictsArgs {
+    pub resolutions: Vec<ConflictResolution>,
+}
+
 // ---------------------------------------------------------------------------
 // Internal state
 // ---------------------------------------------------------------------------
@@ -979,11 +1383,38 @@ struct RunRecord {
     error_message: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct SyncConfigStore {
+    workspaces: BTreeMap<String, WebDavConfig>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct StoredWebDavCredential {
+    password: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    e2ee_passphrase: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct CredentialStore {
+    webdav: BTreeMap<String, StoredWebDavCredential>,
+}
+
 struct ServiceState {
     root: PathBuf,
     workspace: Workspace,
     workspace_generation: u64,
     preferences: AppPreferences,
+    sync_configs: BTreeMap<String, WebDavConfig>,
+    persisted_credentials: BTreeMap<String, WebDavCredentials>,
+    session_credentials: BTreeMap<String, WebDavCredentials>,
+    sync_baselines: HashMap<String, SyncBaselineState>,
+    sync_in_progress: bool,
+    sync_last_error: HashMap<String, String>,
+    sync_pending_conflicts: HashMap<String, Vec<SyncConflict>>,
     latest_send_seqs: HashMap<String, u64>,
     active_sends: HashMap<String, ActiveSend>,
     current_results: HashMap<String, SendResponse>,
@@ -1047,6 +1478,13 @@ impl AppService {
                     workspace,
                     workspace_generation: 0,
                     preferences: AppPreferences::default(),
+                    sync_configs: BTreeMap::new(),
+                    persisted_credentials: BTreeMap::new(),
+                    session_credentials: BTreeMap::new(),
+                    sync_baselines: HashMap::new(),
+                    sync_in_progress: false,
+                    sync_last_error: HashMap::new(),
+                    sync_pending_conflicts: HashMap::new(),
                     latest_send_seqs: HashMap::new(),
                     active_sends: HashMap::new(),
                     current_results: HashMap::new(),
@@ -1063,9 +1501,11 @@ impl AppService {
     }
 
     /// Open the desktop service with a separate `config_dir` for application
-    /// preferences (`preferences.json`). If `active_workspace_dir` is saved in
-    /// preferences and valid, that workspace is opened; otherwise it falls back
-    /// to `default_root` so startup never breaks on a moved/deleted folder.
+    /// preferences (`preferences.json`), WebDAV sync config (`sync-config.json`),
+    /// isolated credentials (`credentials.json`) and sync baselines (`sync-state/`).
+    /// If `active_workspace_dir` is saved in preferences and valid, that workspace
+    /// is opened; otherwise it falls back to `default_root` so startup never breaks
+    /// on a moved/deleted folder.
     pub fn open_with_config(
         default_root: impl AsRef<Path>,
         config_dir: impl AsRef<Path>,
@@ -1082,6 +1522,31 @@ impl AppService {
                     format!("读取应用偏好失败，已回退默认配置: {}", error.message),
                 ));
                 AppPreferences::default()
+            }
+        };
+
+        let sync_configs = match load_sync_configs(&config_dir_path) {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                startup_logs.push((
+                    "warn",
+                    format!(
+                        "读取 WebDAV 同步配置失败，已回退默认配置: {}",
+                        error.message
+                    ),
+                ));
+                BTreeMap::new()
+            }
+        };
+
+        let persisted_credentials = match load_credentials(&config_dir_path) {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                startup_logs.push((
+                    "warn",
+                    format!("读取本机凭据存储失败，已回退为空凭据: {}", error.message),
+                ));
+                BTreeMap::new()
             }
         };
 
@@ -1121,6 +1586,24 @@ impl AppService {
         };
 
         let active_root = workspace.root().to_path_buf();
+        let active_key = workspace_config_key(&active_root);
+        let mut sync_baselines = HashMap::new();
+        let baseline_path = sync_baseline_path(&config_dir_path, &active_root);
+        match load_baseline_state(&baseline_path) {
+            Ok(baseline) => {
+                sync_baselines.insert(active_key, baseline);
+            }
+            Err(error) => {
+                startup_logs.push((
+                    "warn",
+                    format!(
+                        "读取 WebDAV 同步基线失败，已重置为空基线: {}",
+                        error.message
+                    ),
+                ));
+            }
+        }
+
         let mut logs = VecDeque::new();
         for (level, message) in startup_logs {
             logs.push_back(LogEntry {
@@ -1138,6 +1621,13 @@ impl AppService {
                     workspace,
                     workspace_generation: 0,
                     preferences: prefs,
+                    sync_configs,
+                    persisted_credentials,
+                    session_credentials: BTreeMap::new(),
+                    sync_baselines,
+                    sync_in_progress: false,
+                    sync_last_error: HashMap::new(),
+                    sync_pending_conflicts: HashMap::new(),
                     latest_send_seqs: HashMap::new(),
                     active_sends: HashMap::new(),
                     current_results: HashMap::new(),
@@ -1273,11 +1763,24 @@ impl AppService {
         }
         state.response_cache.clear();
         state.workspace = new_workspace;
-        state.root = new_root;
+        state.root = new_root.clone();
         state.workspace_generation = state.workspace_generation.saturating_add(1);
         state.preferences = next_prefs;
+        let new_ws_key = workspace_config_key(&new_root);
+        if !state.sync_baselines.contains_key(&new_ws_key) {
+            if let Some(config_dir) = &self.inner.config_dir {
+                let baseline_path = sync_baseline_path(config_dir, &new_root);
+                if let Ok(baseline) = load_baseline_state(&baseline_path) {
+                    state.sync_baselines.insert(new_ws_key, baseline);
+                }
+            }
+        }
         state.push_log("info", format!("切换工作区: {new_root_str}"));
-        Ok(snapshot_from_state(&state))
+        let snapshot = snapshot_from_state(&state);
+        let status = build_webdav_status(&state);
+        drop(state);
+        self.emit_webdav_status(&status);
+        Ok(snapshot)
     }
 
     /// Switch back to the default OS application-data workspace directory.
@@ -1780,12 +2283,13 @@ impl AppService {
             if let Some(timeout_ms) = args.timeout_ms {
                 config.timeout_ms = Some(timeout_ms);
             }
-            let pre_redactor = build_request_redactor(
+            let mut pre_redactor = build_request_redactor(
                 &state.workspace,
                 &collection,
                 environment.as_ref(),
                 &request,
             );
+            register_webdav_secrets(&state, &mut pre_redactor);
             let path = request_display_path(&collection, &request);
             let safe_path = pre_redactor.redact(&path);
             let original_path = collection
@@ -2646,6 +3150,7 @@ impl AppService {
         // request's own secret-flagged params and auth literals while
         // preserving `{{variable}}` template references like `Bearer {{token}}`.
         let mut redactor = state.workspace.redactor();
+        register_webdav_secrets(&state, &mut redactor);
         redactor.register_collection(&collection);
         if let Some(env) = environment.as_ref() {
             redactor.register_environment(env);
@@ -2680,6 +3185,563 @@ impl AppService {
             environment_id: args.environment_id,
             redact_secrets: args.redact_secrets,
         })
+    }
+
+    /// Offline format detection for pasted import content.
+    pub fn detect_import_text(&self, file_name: &str, text: &str) -> DetectedImportInfoDto {
+        core_inspect_import_text(file_name, text).into()
+    }
+
+    /// Read-only offline format detection for a local file (used by native
+    /// window drag-drop before confirmation).
+    pub fn inspect_import_file(&self, path: impl AsRef<Path>) -> Result<DetectedImportInfoDto> {
+        core_inspect_import_file(path).map(Into::into)
+    }
+
+    /// Parse and atomically persist an Insomnia v4 JSON/YAML document into the
+    /// workspace. Fails before writing any files on validation or name conflict.
+    pub fn import_insomnia_text(&self, text: &str) -> Result<InsomniaImportResultDto> {
+        let mut state = self.lock();
+        let imported = import_insomnia_into_workspace(&mut state.workspace, text)?;
+        state.push_log(
+            "info",
+            format!(
+                "导入 Insomnia 文档：{} 个集合，{} 个环境（{} 条警告）",
+                imported.collections.len(),
+                imported.environments.len(),
+                imported.warnings.len()
+            ),
+        );
+        Ok(InsomniaImportResultDto {
+            collections: imported.collections,
+            environments: imported.environments,
+            warnings: imported.warnings,
+            saved: true,
+        })
+    }
+
+    /// Read a local Insomnia v4 JSON/YAML file and persist it atomically.
+    pub fn import_insomnia_file(&self, path: impl AsRef<Path>) -> Result<InsomniaImportResultDto> {
+        let mut state = self.lock();
+        let imported = import_insomnia_file_into_workspace(&mut state.workspace, path)?;
+        state.push_log(
+            "info",
+            format!(
+                "导入 Insomnia 文件：{} 个集合，{} 个环境（{} 条警告）",
+                imported.collections.len(),
+                imported.environments.len(),
+                imported.warnings.len()
+            ),
+        );
+        Ok(InsomniaImportResultDto {
+            collections: imported.collections,
+            environments: imported.environments,
+            warnings: imported.warnings,
+            saved: true,
+        })
+    }
+
+    /// Parse and persist a HAR 1.2 JSON document into the workspace.
+    pub fn import_har_text(&self, args: ImportHarTextArgs) -> Result<HarImportResultDto> {
+        let mut state = self.lock();
+        let imported = import_har_into_workspace(&mut state.workspace, &args.text, args.options)?;
+        state.push_log(
+            "info",
+            format!(
+                "导入 HAR 集合 {}：{} / {} 条目（{} 条警告）",
+                imported.collection.id,
+                imported.imported_entries,
+                imported.total_entries,
+                imported.warnings.len()
+            ),
+        );
+        Ok(HarImportResultDto {
+            collection: imported.collection,
+            warnings: imported.warnings,
+            total_entries: imported.total_entries,
+            imported_entries: imported.imported_entries,
+            skipped_static_assets: imported.skipped_static_assets,
+            skipped_duplicates: imported.skipped_duplicates,
+            saved: true,
+        })
+    }
+
+    /// Read a local HAR 1.2 `.har` file and persist it into the workspace.
+    pub fn import_har_file(&self, args: ImportHarFileArgs) -> Result<HarImportResultDto> {
+        let mut state = self.lock();
+        let imported =
+            import_har_file_into_workspace(&mut state.workspace, &args.path, args.options)?;
+        state.push_log(
+            "info",
+            format!(
+                "导入 HAR 文件集合 {}：{} / {} 条目（{} 条警告）",
+                imported.collection.id,
+                imported.imported_entries,
+                imported.total_entries,
+                imported.warnings.len()
+            ),
+        );
+        Ok(HarImportResultDto {
+            collection: imported.collection,
+            warnings: imported.warnings,
+            total_entries: imported.total_entries,
+            imported_entries: imported.imported_entries,
+            skipped_static_assets: imported.skipped_static_assets,
+            skipped_duplicates: imported.skipped_duplicates,
+            saved: true,
+        })
+    }
+
+    /// Export a collection or folder as structured Markdown API documentation.
+    /// Secrets are redacted by default while `{{variable}}` references remain.
+    pub fn export_markdown(&self, args: ExportMarkdownArgs) -> Result<ExportPayload> {
+        let state = self.lock();
+        let collection = state
+            .workspace
+            .collection(args.collection_id)
+            .cloned()
+            .ok_or_else(|| {
+                KitepostError::not_found(format!("集合不存在: {}", args.collection_id))
+            })?;
+        let mut redactor = service_redactor(&state);
+        redactor.register_collection(&collection);
+        redactor.register_url_encoded_variants_for_existing();
+
+        let (file_stem, content) = match args.folder_id {
+            Some(folder_id) => {
+                let folder = collection.find_folder(folder_id).ok_or_else(|| {
+                    KitepostError::not_found(format!(
+                        "集合 {} 中不存在文件夹: {folder_id}",
+                        collection.name
+                    ))
+                })?;
+                let md =
+                    export_folder_markdown(&collection, folder_id, Some(&redactor), args.options)?;
+                (format!("{}-{}", collection.name, folder.name), md)
+            }
+            None => {
+                let md = export_collection_markdown(&collection, Some(&redactor), args.options);
+                (collection.name.clone(), md)
+            }
+        };
+
+        Ok(ExportPayload {
+            file_name: format!("{}.md", safe_file_stem(&file_stem)),
+            content,
+            include_secrets: args.options.include_secrets,
+        })
+    }
+
+    // -----------------------------------------------------------------
+    // WebDAV sync config, isolated credentials & sync operations
+    // -----------------------------------------------------------------
+
+    fn emit_webdav_status(&self, status: &WebDavStatusDto) {
+        if let Ok(payload) = serde_json::to_value(status) {
+            self.emit(EVENT_WEBDAV_STATUS_CHANGED, payload);
+        }
+    }
+
+    /// Return the non-secret WebDAV configuration view for the active workspace.
+    pub fn get_webdav_config(&self) -> WebDavConfigDto {
+        let state = self.lock();
+        build_webdav_config_dto(&state)
+    }
+
+    /// Save the active workspace's WebDAV configuration into `<app_config_dir>/sync-config.json`
+    /// and update isolated credentials (`<app_config_dir>/credentials.json` with Unix 0600,
+    /// or session-only in memory when `args.session_only == true`).
+    pub fn save_webdav_config(&self, args: SaveWebDavConfigArgs) -> Result<WebDavConfigDto> {
+        let mut state = self.lock();
+        let ws_key = workspace_config_key(&state.root);
+
+        let mut config = args.config;
+        config.remote_url = config.remote_url.trim().to_string();
+        config.remote_path = config.remote_path.trim().to_string();
+        config.username = config.username.trim().to_string();
+
+        // Merge incoming credentials with any currently held credentials for this workspace.
+        let mut creds = active_webdav_credentials(&state, &ws_key);
+        if let Some(password) = args.password {
+            creds.password = password;
+        }
+        if let Some(passphrase) = args.e2ee_passphrase {
+            creds.e2ee_passphrase = if passphrase.is_empty() {
+                None
+            } else {
+                Some(passphrase)
+            };
+        }
+
+        let has_any_cred = !creds.password.is_empty() || creds.e2ee_passphrase.is_some();
+
+        let mut next_configs = state.sync_configs.clone();
+        next_configs.insert(ws_key.clone(), config);
+
+        let mut next_persisted = state.persisted_credentials.clone();
+        let mut next_session = state.session_credentials.clone();
+
+        if args.session_only {
+            next_persisted.remove(&ws_key);
+            if has_any_cred {
+                next_session.insert(ws_key.clone(), creds);
+            } else {
+                next_session.remove(&ws_key);
+            }
+        } else {
+            next_session.remove(&ws_key);
+            if has_any_cred {
+                next_persisted.insert(ws_key.clone(), creds);
+            } else {
+                next_persisted.remove(&ws_key);
+            }
+        }
+
+        if let Some(config_dir) = &self.inner.config_dir {
+            save_sync_configs(config_dir, &next_configs)?;
+            save_credentials(config_dir, &next_persisted)?;
+        }
+
+        state.sync_configs = next_configs;
+        state.persisted_credentials = next_persisted;
+        state.session_credentials = next_session;
+        state.sync_last_error.remove(&ws_key);
+        state.sync_pending_conflicts.remove(&ws_key);
+        state.push_log("info", "保存 WebDAV 同步配置");
+
+        let dto = build_webdav_config_dto(&state);
+        let status = build_webdav_status(&state);
+        drop(state);
+        self.emit_webdav_status(&status);
+        Ok(dto)
+    }
+
+    /// Remove stored WebDAV password and E2EE passphrase for the active
+    /// workspace from both memory and `<app_config_dir>/credentials.json`.
+    pub fn clear_webdav_credentials(&self) -> Result<WebDavConfigDto> {
+        let mut state = self.lock();
+        let ws_key = workspace_config_key(&state.root);
+
+        let mut next_persisted = state.persisted_credentials.clone();
+        next_persisted.remove(&ws_key);
+        if let Some(config_dir) = &self.inner.config_dir {
+            save_credentials(config_dir, &next_persisted)?;
+        }
+        state.persisted_credentials = next_persisted;
+        state.session_credentials.remove(&ws_key);
+        state.push_log("info", "清除当前工作区 WebDAV 凭据");
+
+        let dto = build_webdav_config_dto(&state);
+        let status = build_webdav_status(&state);
+        drop(state);
+        self.emit_webdav_status(&status);
+        Ok(dto)
+    }
+
+    /// Return the current WebDAV sync status for the active workspace.
+    pub fn get_webdav_status(&self) -> WebDavStatusDto {
+        let state = self.lock();
+        build_webdav_status(&state)
+    }
+
+    /// Verify WebDAV connectivity and read/write permissions using optional
+    /// unsaved form overrides or the currently saved workspace config.
+    pub async fn test_webdav_connection(
+        &self,
+        args: TestWebDavConnectionArgs,
+    ) -> Result<WebDavTestResult> {
+        let (config, credentials, transport, redactor) = {
+            let state = self.lock();
+            let ws_key = workspace_config_key(&state.root);
+            let mut config = args
+                .config
+                .unwrap_or_else(|| state.sync_configs.get(&ws_key).cloned().unwrap_or_default());
+            config.remote_url = config.remote_url.trim().to_string();
+            config.remote_path = config.remote_path.trim().to_string();
+            config.username = config.username.trim().to_string();
+
+            let mut credentials = active_webdav_credentials(&state, &ws_key);
+            if let Some(password) = args.password {
+                credentials.password = password;
+            }
+            if let Some(passphrase) = args.e2ee_passphrase {
+                credentials.e2ee_passphrase = if passphrase.is_empty() {
+                    None
+                } else {
+                    Some(passphrase)
+                };
+            }
+
+            let transport = WebDavTransportOptions::from_settings(state.workspace.settings());
+            let mut redactor = service_redactor(&state);
+            register_adhoc_webdav_secrets(&config, &credentials, &mut redactor);
+            (config, credentials, transport, redactor)
+        };
+
+        let result = core_test_webdav_connection(&config, &credentials, &transport)
+            .await
+            .map_err(|err| err.redacted(&redactor));
+
+        match &result {
+            Ok(info) => {
+                let mut state = self.lock();
+                state.push_log(
+                    "info",
+                    redactor.redact(&format!("测试 WebDAV 连接成功: {}", info.remote_url)),
+                );
+            }
+            Err(error) => {
+                let mut state = self.lock();
+                state.push_log(
+                    "warn",
+                    redactor.redact(&format!("测试 WebDAV 连接失败: {}", error.message)),
+                );
+            }
+        }
+        result
+    }
+
+    /// Execute a WebDAV sync (`bidirectional`, `pull_only`, or `push_only`)
+    /// for the active workspace's `collections/` and `environments/`.
+    pub async fn sync_webdav(&self, args: SyncWebDavArgs) -> Result<SyncOutcome> {
+        self.run_webdav_sync_inner(args.mode, None).await
+    }
+
+    /// Resolve previously reported WebDAV sync conflicts with explicit user
+    /// choices (`keep_local` / `use_remote` / `keep_both`) and finish syncing.
+    pub async fn resolve_webdav_conflicts(
+        &self,
+        args: ResolveWebDavConflictsArgs,
+    ) -> Result<SyncOutcome> {
+        self.run_webdav_sync_inner(SyncMode::Bidirectional, Some(args.resolutions))
+            .await
+    }
+
+    async fn run_webdav_sync_inner(
+        &self,
+        mode: SyncMode,
+        resolutions: Option<Vec<ConflictResolution>>,
+    ) -> Result<SyncOutcome> {
+        let (root, ws_key, start_generation, config, credentials, baseline, transport, redactor) = {
+            let mut state = self.lock();
+            if state.sync_in_progress {
+                return Err(KitepostError::conflict("WebDAV 同步正在进行中，请稍候"));
+            }
+            let ws_key = workspace_config_key(&state.root);
+            let config = state.sync_configs.get(&ws_key).cloned().unwrap_or_default();
+            if !config.enabled {
+                return Err(KitepostError::input(
+                    "当前工作区未启用 WebDAV 同步，请先在同步设置中开启",
+                ));
+            }
+            if config.remote_url.trim().is_empty() {
+                return Err(KitepostError::input("WebDAV 服务器地址不能为空"));
+            }
+            let credentials = active_webdav_credentials(&state, &ws_key);
+            let baseline = state
+                .sync_baselines
+                .get(&ws_key)
+                .cloned()
+                .or_else(|| {
+                    self.inner.config_dir.as_ref().and_then(|dir| {
+                        load_baseline_state(&sync_baseline_path(dir, &state.root)).ok()
+                    })
+                })
+                .unwrap_or_default();
+            let transport = WebDavTransportOptions::from_settings(state.workspace.settings());
+            let mut redactor = service_redactor(&state);
+            register_adhoc_webdav_secrets(&config, &credentials, &mut redactor);
+
+            state.sync_in_progress = true;
+            state.sync_last_error.remove(&ws_key);
+            let status = build_webdav_status(&state);
+            let root = state.root.clone();
+            let start_generation = state.workspace_generation;
+            drop(state);
+            self.emit_webdav_status(&status);
+            (
+                root,
+                ws_key,
+                start_generation,
+                config,
+                credentials,
+                baseline,
+                transport,
+                redactor,
+            )
+        };
+
+        let mut guard = SyncInProgressGuard {
+            inner: self.inner.clone(),
+            armed: true,
+        };
+
+        let mut working_ws = match Workspace::open(&root) {
+            Ok(ws) => ws,
+            Err(error) => {
+                let safe = error.redacted(&redactor);
+                self.finish_webdav_sync_error(
+                    &ws_key,
+                    start_generation,
+                    &safe,
+                    &redactor,
+                    &mut guard,
+                );
+                return Err(safe);
+            }
+        };
+
+        let outcome_result = match resolutions {
+            Some(ref choices) => {
+                core_resolve_webdav_conflicts(
+                    &mut working_ws,
+                    &config,
+                    &credentials,
+                    &baseline,
+                    &transport,
+                    choices,
+                )
+                .await
+            }
+            None => {
+                core_sync_webdav(
+                    &mut working_ws,
+                    &config,
+                    &credentials,
+                    &baseline,
+                    &transport,
+                    mode,
+                )
+                .await
+            }
+        }
+        .map_err(|err| err.redacted(&redactor));
+
+        match outcome_result {
+            Ok(outcome) => {
+                let status_to_emit = {
+                    let mut state = self.lock();
+                    state.sync_in_progress = false;
+                    guard.armed = false;
+
+                    if state.workspace_generation == start_generation {
+                        match outcome.status {
+                            SyncStatus::Synced => {
+                                if let Some(next_baseline) = &outcome.next_baseline {
+                                    if let Some(config_dir) = &self.inner.config_dir {
+                                        let baseline_path = sync_baseline_path(config_dir, &root);
+                                        if let Err(err) =
+                                            save_baseline_state(&baseline_path, next_baseline)
+                                        {
+                                            let safe = err.redacted(&redactor);
+                                            state.push_log(
+                                                "warn",
+                                                format!(
+                                                    "保存 WebDAV 同步基线失败: {}",
+                                                    safe.message
+                                                ),
+                                            );
+                                        }
+                                    }
+                                    state
+                                        .sync_baselines
+                                        .insert(ws_key.clone(), next_baseline.clone());
+                                }
+                                // Reload collections/environments from disk while preserving
+                                // in-memory session cookies.
+                                if let Ok(mut reloaded) = Workspace::open(&root) {
+                                    let existing_cookies =
+                                        state.workspace.cookies().list().to_vec();
+                                    *reloaded.cookies_mut() =
+                                        CookieJar::from_cookies(existing_cookies);
+                                    state.workspace = reloaded;
+                                }
+                                state.sync_last_error.remove(&ws_key);
+                                state.sync_pending_conflicts.remove(&ws_key);
+                                state.push_log(
+                                    "info",
+                                    format!(
+                                        "WebDAV 同步完成：上传 {} 集合/{} 环境，拉取 {} 集合/{} 环境",
+                                        outcome.uploaded_collections,
+                                        outcome.uploaded_environments,
+                                        outcome.downloaded_collections,
+                                        outcome.downloaded_environments
+                                    ),
+                                );
+                            }
+                            SyncStatus::Conflict => {
+                                state.sync_last_error.remove(&ws_key);
+                                state
+                                    .sync_pending_conflicts
+                                    .insert(ws_key.clone(), outcome.conflicts.clone());
+                                state.push_log(
+                                    "warn",
+                                    format!(
+                                        "WebDAV 同步检测到 {} 项冲突，等待手动裁决",
+                                        outcome.conflicts.len()
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                    build_webdav_status(&state)
+                };
+                self.emit_webdav_status(&status_to_emit);
+                Ok(outcome)
+            }
+            Err(safe_error) => {
+                self.finish_webdav_sync_error(
+                    &ws_key,
+                    start_generation,
+                    &safe_error,
+                    &redactor,
+                    &mut guard,
+                );
+                Err(safe_error)
+            }
+        }
+    }
+
+    fn finish_webdav_sync_error(
+        &self,
+        ws_key: &str,
+        start_generation: u64,
+        safe_error: &KitepostError,
+        redactor: &Redactor,
+        guard: &mut SyncInProgressGuard,
+    ) {
+        let status = {
+            let mut state = self.lock();
+            state.sync_in_progress = false;
+            guard.armed = false;
+            let safe_msg = redactor.redact(&safe_error.message);
+            if state.workspace_generation == start_generation {
+                state
+                    .sync_last_error
+                    .insert(ws_key.to_string(), safe_msg.clone());
+            }
+            state.push_log("warn", format!("WebDAV 同步失败: {safe_msg}"));
+            build_webdav_status(&state)
+        };
+        self.emit_webdav_status(&status);
+    }
+}
+
+struct SyncInProgressGuard {
+    inner: Arc<ServiceInner>,
+    armed: bool,
+}
+
+impl Drop for SyncInProgressGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut state = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.sync_in_progress = false;
+        }
     }
 }
 
@@ -2725,6 +3787,221 @@ fn save_preferences(config_dir: &Path, prefs: &AppPreferences) -> Result<()> {
     let path = config_dir.join(PREFERENCES_FILE);
     let content = serde_json::to_string_pretty(prefs)?;
     atomic_write_text(&path, &content)
+}
+
+fn workspace_config_key(root: &Path) -> String {
+    root.display().to_string()
+}
+
+fn sync_baseline_path(config_dir: &Path, workspace_root: &Path) -> PathBuf {
+    config_dir
+        .join(SYNC_STATE_DIR)
+        .join(format!("{}.json", workspace_state_key(workspace_root)))
+}
+
+fn load_sync_configs(config_dir: &Path) -> Result<BTreeMap<String, WebDavConfig>> {
+    let path = config_dir.join(SYNC_CONFIG_FILE);
+    if !path.exists() {
+        return Ok(BTreeMap::new());
+    }
+    let text = fs::read_to_string(&path).map_err(|err| {
+        let mut e = KitepostError::from(err);
+        e.path = Some(path.display().to_string());
+        e
+    })?;
+    let parsed: SyncConfigStore = serde_json::from_str(&text).map_err(|err| {
+        let mut e = KitepostError::corrupt_data(format!("解析 WebDAV 同步配置失败: {err}"));
+        e.path = Some(path.display().to_string());
+        e
+    })?;
+    Ok(parsed.workspaces)
+}
+
+fn save_sync_configs(config_dir: &Path, configs: &BTreeMap<String, WebDavConfig>) -> Result<()> {
+    let path = config_dir.join(SYNC_CONFIG_FILE);
+    let store = SyncConfigStore {
+        workspaces: configs.clone(),
+    };
+    let content = serde_json::to_string_pretty(&store)?;
+    atomic_write_text(&path, &content)
+}
+
+fn load_credentials(config_dir: &Path) -> Result<BTreeMap<String, WebDavCredentials>> {
+    let path = config_dir.join(CREDENTIALS_FILE);
+    if !path.exists() {
+        return Ok(BTreeMap::new());
+    }
+    let text = fs::read_to_string(&path).map_err(|err| {
+        let mut e = KitepostError::from(err);
+        e.path = Some(path.display().to_string());
+        e
+    })?;
+    let parsed: CredentialStore = serde_json::from_str(&text).map_err(|err| {
+        let mut e = KitepostError::corrupt_data(format!("解析本机凭据文件失败: {err}"));
+        e.path = Some(path.display().to_string());
+        e
+    })?;
+    let mut out = BTreeMap::new();
+    for (ws_key, entry) in parsed.webdav {
+        out.insert(
+            ws_key,
+            WebDavCredentials {
+                password: entry.password,
+                e2ee_passphrase: entry.e2ee_passphrase.filter(|s| !s.is_empty()),
+            },
+        );
+    }
+    Ok(out)
+}
+
+fn save_credentials(
+    config_dir: &Path,
+    credentials: &BTreeMap<String, WebDavCredentials>,
+) -> Result<()> {
+    let path = config_dir.join(CREDENTIALS_FILE);
+    if credentials.is_empty() {
+        if path.exists() {
+            fs::remove_file(&path)?;
+        }
+        return Ok(());
+    }
+    let mut webdav = BTreeMap::new();
+    for (ws_key, cred) in credentials {
+        webdav.insert(
+            ws_key.clone(),
+            StoredWebDavCredential {
+                password: cred.password.clone(),
+                e2ee_passphrase: cred.e2ee_passphrase.clone().filter(|s| !s.is_empty()),
+            },
+        );
+    }
+    let store = CredentialStore { webdav };
+    let content = serde_json::to_string_pretty(&store)?;
+    atomic_write_secret_bytes(&path, content.as_bytes())
+}
+
+fn active_webdav_credentials(state: &ServiceState, ws_key: &str) -> WebDavCredentials {
+    if let Some(session) = state.session_credentials.get(ws_key) {
+        return session.clone();
+    }
+    state
+        .persisted_credentials
+        .get(ws_key)
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn build_webdav_config_dto(state: &ServiceState) -> WebDavConfigDto {
+    let ws_key = workspace_config_key(&state.root);
+    let config = state.sync_configs.get(&ws_key).cloned().unwrap_or_default();
+    let session_only = state.session_credentials.contains_key(&ws_key);
+    let creds = active_webdav_credentials(state, &ws_key);
+    WebDavConfigDto {
+        enabled: config.enabled,
+        remote_url: config.remote_url,
+        remote_path: config.remote_path,
+        username: config.username,
+        e2ee_enabled: config.e2ee_enabled,
+        allow_plaintext_secrets: config.allow_plaintext_secrets,
+        auto_sync_on_start: config.auto_sync_on_start,
+        auto_sync_on_save: config.auto_sync_on_save,
+        has_password: !creds.password.is_empty(),
+        has_e2ee_passphrase: creds
+            .e2ee_passphrase
+            .as_deref()
+            .is_some_and(|s| !s.is_empty()),
+        credentials_session_only: session_only,
+    }
+}
+
+fn build_webdav_status(state: &ServiceState) -> WebDavStatusDto {
+    let ws_key = workspace_config_key(&state.root);
+    let config = state.sync_configs.get(&ws_key).cloned().unwrap_or_default();
+    let configured = !config.remote_url.trim().is_empty();
+    let last_synced_at_ms = state
+        .sync_baselines
+        .get(&ws_key)
+        .and_then(|baseline| baseline.last_synced_at_ms);
+    let last_error = state.sync_last_error.get(&ws_key).cloned();
+    let pending_conflicts = state
+        .sync_pending_conflicts
+        .get(&ws_key)
+        .cloned()
+        .unwrap_or_default();
+
+    let sync_state = if !config.enabled || !configured {
+        WebDavSyncState::Unconfigured
+    } else if state.sync_in_progress {
+        WebDavSyncState::Syncing
+    } else if !pending_conflicts.is_empty() {
+        WebDavSyncState::Conflict
+    } else if last_error.is_some() {
+        WebDavSyncState::Error
+    } else if last_synced_at_ms.is_some() {
+        WebDavSyncState::Synced
+    } else {
+        WebDavSyncState::Idle
+    };
+
+    WebDavStatusDto {
+        state: sync_state,
+        enabled: config.enabled,
+        configured,
+        e2ee_enabled: config.e2ee_enabled,
+        last_synced_at_ms,
+        last_error,
+        pending_conflicts,
+    }
+}
+
+fn extract_url_userinfo_password(raw_url: &str) -> Option<&str> {
+    let after_scheme = raw_url.split_once("://")?.1;
+    let authority = after_scheme.split(['/', '?', '#']).next()?;
+    let userinfo = authority.rsplit_once('@')?.0;
+    let (_, password) = userinfo.split_once(':')?;
+    if password.is_empty() {
+        None
+    } else {
+        Some(password)
+    }
+}
+
+fn register_adhoc_webdav_secrets(
+    config: &WebDavConfig,
+    credentials: &WebDavCredentials,
+    redactor: &mut Redactor,
+) {
+    redactor.register_url_encoded_value(&credentials.password);
+    if let Some(passphrase) = &credentials.e2ee_passphrase {
+        redactor.register_url_encoded_value(passphrase);
+    }
+    if let Some(pwd) = extract_url_userinfo_password(config.remote_url.trim()) {
+        redactor.register_url_encoded_value(pwd);
+    }
+}
+
+fn register_webdav_secrets(state: &ServiceState, redactor: &mut Redactor) {
+    for creds in state
+        .persisted_credentials
+        .values()
+        .chain(state.session_credentials.values())
+    {
+        redactor.register_url_encoded_value(&creds.password);
+        if let Some(passphrase) = &creds.e2ee_passphrase {
+            redactor.register_url_encoded_value(passphrase);
+        }
+    }
+    for config in state.sync_configs.values() {
+        if let Some(pwd) = extract_url_userinfo_password(config.remote_url.trim()) {
+            redactor.register_url_encoded_value(pwd);
+        }
+    }
+}
+
+fn service_redactor(state: &ServiceState) -> Redactor {
+    let mut redactor = state.workspace.redactor();
+    register_webdav_secrets(state, &mut redactor);
+    redactor
 }
 
 fn open_directory_in_os(dir: &Path) -> Result<()> {
@@ -3060,6 +4337,50 @@ fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
         file.sync_all()?;
         drop(file);
         fs::rename(&temp_path, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp_path);
+    }
+    result
+}
+
+/// Atomically write sensitive credential bytes with owner-only permissions
+/// (`0600` on Unix) set at file creation time before any secret bytes touch disk.
+fn atomic_write_secret_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let temp_path = parent.join(format!(
+        ".kitepost-cred-{}-{}.part",
+        std::process::id(),
+        Uuid::new_v4()
+    ));
+    let result = (|| -> Result<()> {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temp_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temp_path, path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        }
         Ok(())
     })();
     if result.is_err() {
@@ -3456,6 +4777,7 @@ mod tests {
             let state = Arc::new(ServerState::default());
             let app = Router::new()
                 .route("/ok", any(echo_handler))
+                .route("/users/{id}", any(echo_handler))
                 .route("/fail", any(status_handler))
                 .route("/slow", any(echo_handler))
                 .route("/delay/{ms}", any(echo_handler))
@@ -5339,5 +6661,623 @@ paths:
         assert!(build_image_data_url(Some("image/png"), &oversized).is_none());
         // Non-image MIME types never produce an image data URL.
         assert!(build_image_data_url(Some("text/html"), b"<svg/>").is_none());
+    }
+
+    #[test]
+    fn app_preferences_theme_preset_density_and_workspace_sessions_persist_and_migrate() {
+        let ws = TempDir::new().unwrap();
+        let cfg = TempDir::new().unwrap();
+
+        // 1. Legacy preferences.json with theme=dark and no theme_preset/density/workspace_sessions.
+        fs::write(
+            cfg.path().join(PREFERENCES_FILE),
+            r#"{"ui":{"theme":"dark","split_direction":"horizontal","sidebar_width":300,"split_ratio":0.5,"sidebar_collapsed":false,"response_wrap":true,"editor_font_size":14}}"#,
+        )
+        .unwrap();
+        let service =
+            AppService::open_with_config(ws.path(), cfg.path(), Arc::new(NoopEventSink)).unwrap();
+        let loaded = service.app_prefs();
+        assert_eq!(loaded.ui.theme, "dark");
+        assert_eq!(loaded.ui.theme_preset, "obsidian");
+        assert_eq!(loaded.ui.density, "comfortable");
+        assert!(loaded.workspace_sessions.is_empty());
+
+        // 2. Legacy light theme maps to porcelain.
+        fs::write(
+            cfg.path().join(PREFERENCES_FILE),
+            r#"{"ui":{"theme":"light"}}"#,
+        )
+        .unwrap();
+        let service_light =
+            AppService::open_with_config(ws.path(), cfg.path(), Arc::new(NoopEventSink)).unwrap();
+        assert_eq!(service_light.app_prefs().ui.theme_preset, "porcelain");
+
+        // 3. Save theme_preset, density and workspace_sessions (with duplicates/empty normalized).
+        let mut prefs = service.app_prefs();
+        prefs.ui.theme_preset = "tokyo-night".to_string();
+        prefs.ui.density = "compact".to_string();
+        let ws_key = ws.path().display().to_string();
+        prefs.workspace_sessions.insert(
+            ws_key.clone(),
+            WorkspaceSession {
+                open_tabs: vec![
+                    PersistedTabRef {
+                        kind: PersistedTabKind::Request,
+                        entity_id: "req-1".to_string(),
+                        collection_id: Some("col-1".to_string()),
+                        pinned: true,
+                    },
+                    PersistedTabRef {
+                        kind: PersistedTabKind::Request,
+                        entity_id: "req-1".to_string(),
+                        collection_id: Some("col-1".to_string()),
+                        pinned: false,
+                    },
+                    PersistedTabRef {
+                        kind: PersistedTabKind::Environment,
+                        entity_id: "env-1".to_string(),
+                        collection_id: None,
+                        pinned: false,
+                    },
+                    PersistedTabRef {
+                        kind: PersistedTabKind::Folder,
+                        entity_id: "   ".to_string(),
+                        collection_id: None,
+                        pinned: false,
+                    },
+                ],
+                active_tab_key: Some("request:req-1".to_string()),
+            },
+        );
+
+        let saved = service.save_app_prefs(prefs).unwrap();
+        assert_eq!(saved.ui.theme_preset, "tokyo_night");
+        assert_eq!(saved.ui.density, "compact");
+        let session = saved.workspace_sessions.get(&ws_key).expect("session");
+        assert_eq!(session.open_tabs.len(), 2);
+        assert!(session.open_tabs[0].pinned);
+        assert_eq!(session.open_tabs[1].kind, PersistedTabKind::Environment);
+        assert_eq!(session.active_tab_key.as_deref(), Some("request:req-1"));
+
+        // 4. Restart restores everything cleanly from preferences.json.
+        let restarted =
+            AppService::open_with_config(ws.path(), cfg.path(), Arc::new(NoopEventSink)).unwrap();
+        let after = restarted.app_prefs();
+        assert_eq!(after.ui.theme_preset, "tokyo_night");
+        assert_eq!(after.ui.density, "compact");
+        assert_eq!(
+            after.workspace_sessions.get(&ws_key),
+            saved.workspace_sessions.get(&ws_key)
+        );
+    }
+
+    #[tokio::test]
+    async fn send_request_exposes_redacted_timeline_and_headers_len() {
+        let server = TestServer::start().await;
+        let ws = TempDir::new().unwrap();
+        let cfg = TempDir::new().unwrap();
+        let service =
+            AppService::open_with_config(ws.path(), cfg.path(), Arc::new(NoopEventSink)).unwrap();
+
+        // Register WebDAV credentials to confirm they are also redacted in request timelines/logs.
+        let dav_password = "DAV-SUPER-SECRET-PW-9911";
+        let e2ee_passphrase = "E2EE-SUPER-SECRET-PP-7722";
+        service
+            .save_webdav_config(SaveWebDavConfigArgs {
+                config: WebDavConfig {
+                    enabled: false,
+                    remote_url: "http://127.0.0.1:9999/dav".into(),
+                    remote_path: "kp".into(),
+                    username: "alice".into(),
+                    e2ee_enabled: true,
+                    allow_plaintext_secrets: false,
+                    auto_sync_on_start: false,
+                    auto_sync_on_save: false,
+                },
+                password: Some(dav_password.into()),
+                e2ee_passphrase: Some(e2ee_passphrase.into()),
+                session_only: false,
+            })
+            .unwrap();
+
+        let mut req = simple_request("Echo", HttpMethod::Get, &server.url("/users/:userId"));
+        req.path_params.push(Param::new("userId", "alice/1"));
+        req.headers
+            .push(Param::new("X-Secret-Header", "REQ-SECRET-VAL-5544").secret());
+        req.headers.push(Param::new("X-Leak-Check", dav_password));
+
+        let resp = service
+            .send_request(SendRequestArgs {
+                tab_id: Some("tab-timeline".into()),
+                request_seq: 1,
+                request_id: req.id,
+                request: req,
+                collection_id: None,
+                environment_id: None,
+                timeout_ms: Some(5000),
+            })
+            .await
+            .unwrap();
+        assert!(resp.accepted);
+        let dto = resp.result.expect("result dto");
+        let payload = dto.response.as_ref().expect("response payload");
+        assert!(payload.headers_len > 0);
+        let expected_headers_len: usize = payload
+            .headers
+            .iter()
+            .map(|(k, v)| k.len() + 2 + v.len() + 2)
+            .sum();
+        assert_eq!(payload.headers_len, expected_headers_len);
+
+        let timeline = dto.timeline.as_ref().expect("timeline");
+        assert_eq!(timeline.hops.len(), 1);
+        assert_eq!(timeline.hops[0].status, Some(200));
+        assert!(timeline.hops[0].url.contains("/users/alice%2F1"));
+        let timeline_json = serde_json::to_string(timeline).unwrap();
+        assert!(!timeline_json.contains("REQ-SECRET-VAL-5544"));
+        assert!(!timeline_json.contains(dav_password));
+        assert!(!timeline_json.contains(e2ee_passphrase));
+    }
+
+    #[test]
+    fn import_detect_insomnia_har_and_markdown_export_work() {
+        let ws = TempDir::new().unwrap();
+        let temp_files = TempDir::new().unwrap();
+        let service = AppService::open_silent(ws.path()).unwrap();
+
+        // 1. Format detection (including OpenAPI serialized as "openapi").
+        let openapi_yaml = "openapi: 3.0.3\ninfo:\n  title: Pet API\n  version: 1.0.0\npaths:\n  /pets:\n    get:\n      summary: List pets\n";
+        let detected = service.detect_import_text("pets.yaml", openapi_yaml);
+        assert_eq!(detected.format, "openapi");
+        assert_eq!(detected.name.as_deref(), Some("Pet API"));
+        assert_eq!(detected.item_count, Some(1));
+
+        let openapi_path = temp_files.path().join("pets.yaml");
+        fs::write(&openapi_path, openapi_yaml).unwrap();
+        let inspected = service.inspect_import_file(&openapi_path).unwrap();
+        assert_eq!(inspected.format, "openapi");
+        assert!(
+            service.list_collections().is_empty(),
+            "inspect is read-only"
+        );
+
+        // 2. Insomnia v4 import (text + file conflict protection).
+        let insomnia_json = r#"{
+            "_type": "export",
+            "__export_format": 4,
+            "resources": [
+                {"_id": "wrk_1", "_type": "workspace", "name": "Insomnia Demo", "description": "demo"},
+                {"_id": "env_base", "_type": "environment", "parentId": "wrk_1", "name": "Base", "data": {"baseUrl": "http://127.0.0.1:8787"}},
+                {"_id": "req_1", "_type": "request", "parentId": "wrk_1", "name": "Get Users", "method": "GET", "url": "{{ baseUrl }}/users"}
+            ]
+        }"#;
+        assert_eq!(
+            service
+                .detect_import_text("insomnia.json", insomnia_json)
+                .format,
+            "insomnia"
+        );
+        let ins = service.import_insomnia_text(insomnia_json).unwrap();
+        assert!(ins.saved);
+        assert_eq!(ins.collections.len(), 1);
+        assert_eq!(ins.environments.len(), 1);
+
+        // Duplicate import fails without modifying workspace.
+        let ins_path = temp_files.path().join("insomnia.json");
+        fs::write(&ins_path, insomnia_json).unwrap();
+        let dup_err = service.import_insomnia_file(&ins_path).unwrap_err();
+        assert_eq!(dup_err.kind, ErrorKind::Conflict);
+
+        // 3. HAR 1.2 import (filters static assets & marks Authorization as secret).
+        let har_json = r#"{
+            "log": {
+                "version": "1.2",
+                "entries": [
+                    {
+                        "request": {
+                            "method": "GET",
+                            "url": "https://api.example.com/v1/orders",
+                            "headers": [
+                                {"name": "Authorization", "value": "Bearer HAR-SECRET-8888"},
+                                {"name": "sec-fetch-mode", "value": "cors"}
+                            ]
+                        }
+                    },
+                    {
+                        "request": {
+                            "method": "GET",
+                            "url": "https://cdn.example.com/logo.png",
+                            "headers": []
+                        }
+                    }
+                ]
+            }
+        }"#;
+        assert_eq!(
+            service.detect_import_text("net.har", har_json).format,
+            "har"
+        );
+        let har = service
+            .import_har_text(ImportHarTextArgs {
+                text: har_json.to_string(),
+                options: HarImportOptions {
+                    collection_name: Some("HAR Demo".into()),
+                    filter_static_assets: true,
+                    strip_browser_headers: true,
+                    deduplicate: false,
+                },
+            })
+            .unwrap();
+        assert!(har.saved);
+        assert_eq!(har.total_entries, 2);
+        assert_eq!(har.imported_entries, 1);
+        assert_eq!(har.skipped_static_assets, 1);
+        let imported_req = har.collection.items[0].as_request().expect("request");
+        assert!(imported_req
+            .headers
+            .iter()
+            .any(|h| h.key.eq_ignore_ascii_case("authorization") && h.secret));
+
+        // 4. Markdown export redacts secrets by default.
+        let md = service
+            .export_markdown(ExportMarkdownArgs {
+                collection_id: har.collection.id,
+                folder_id: None,
+                options: MarkdownExportOptions::default(),
+            })
+            .unwrap();
+        assert!(md.file_name.ends_with(".md"));
+        assert!(!md.include_secrets);
+        assert!(md.content.contains("# HAR Demo"));
+        assert!(!md.content.contains("HAR-SECRET-8888"));
+    }
+
+    #[tokio::test]
+    async fn webdav_isolated_credentials_0600_session_only_e2ee_sync_and_conflicts() {
+        use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
+
+        #[derive(Clone, Default)]
+        struct MockDavState {
+            dirs: Arc<Mutex<HashSet<String>>>,
+            files: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+            expected_auth: String,
+        }
+
+        let dav_state = MockDavState {
+            dirs: Arc::new(Mutex::new(HashSet::from(["/dav".to_string()]))),
+            files: Arc::new(Mutex::new(HashMap::new())),
+            expected_auth: format!("Basic {}", encode_base64(b"davuser:DAV-SECRET-PASS-2027")),
+        };
+
+        async fn dav_handler(
+            AxumState(state): AxumState<MockDavState>,
+            method: Method,
+            uri: Uri,
+            headers: HeaderMap,
+            body: axum::body::Bytes,
+        ) -> Response {
+            let auth = headers
+                .get(AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if auth != state.expected_auth {
+                return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+            }
+            let raw_path = uri.path().trim_end_matches('/').to_string();
+            let norm_path = if raw_path.is_empty() {
+                "/".to_string()
+            } else {
+                raw_path
+            };
+            match method.as_str() {
+                "PROPFIND" => {
+                    let exists = state.dirs.lock().unwrap().contains(&norm_path)
+                        || state.files.lock().unwrap().contains_key(&norm_path);
+                    if exists {
+                        (StatusCode::MULTI_STATUS, "<multistatus/>").into_response()
+                    } else {
+                        (StatusCode::NOT_FOUND, "not found").into_response()
+                    }
+                }
+                "MKCOL" => {
+                    state.dirs.lock().unwrap().insert(norm_path);
+                    (StatusCode::CREATED, "").into_response()
+                }
+                "GET" => match state.files.lock().unwrap().get(&norm_path).cloned() {
+                    Some(bytes) => (
+                        StatusCode::OK,
+                        [(CONTENT_TYPE, "application/octet-stream")],
+                        bytes,
+                    )
+                        .into_response(),
+                    None => (StatusCode::NOT_FOUND, "not found").into_response(),
+                },
+                "PUT" => {
+                    state.files.lock().unwrap().insert(norm_path, body.to_vec());
+                    (StatusCode::CREATED, "").into_response()
+                }
+                "DELETE" => {
+                    state.files.lock().unwrap().remove(&norm_path);
+                    (StatusCode::NO_CONTENT, "").into_response()
+                }
+                _ => (StatusCode::METHOD_NOT_ALLOWED, "").into_response(),
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new()
+            .fallback(any(dav_handler))
+            .with_state(dav_state.clone());
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let ws_a = TempDir::new().unwrap();
+        let cfg_a = TempDir::new().unwrap();
+        let sink_a = Arc::new(RecordingSink::default());
+        let service_a =
+            AppService::open_with_config(ws_a.path(), cfg_a.path(), sink_a.clone()).unwrap();
+
+        // Default status is unconfigured and sync refuses to run while disabled.
+        assert_eq!(
+            service_a.get_webdav_status().state,
+            WebDavSyncState::Unconfigured
+        );
+        let disabled_err = service_a
+            .sync_webdav(SyncWebDavArgs {
+                mode: SyncMode::Bidirectional,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(disabled_err.kind, ErrorKind::Input);
+
+        // Create a collection & environment with a secret in Workspace A.
+        let mut col = Collection::new("SyncSecretCollection");
+        col.variables
+            .push(kitepost_core::model::Variable::new("apiKey", "TOP-SECRET-KEY-9876").secret());
+        col.items.push(Item::Request(simple_request(
+            "List",
+            HttpMethod::Get,
+            "http://localhost/list",
+        )));
+        service_a.save_collection(col.clone()).unwrap();
+        let mut env = Environment::new("Prod");
+        env.variables
+            .push(kitepost_core::model::Variable::new("token", "ENV-SECRET-4321").secret());
+        service_a.save_environment(env.clone()).unwrap();
+
+        let dav_url = format!("http://{addr}/dav");
+        let base_config = WebDavConfig {
+            enabled: true,
+            remote_url: dav_url.clone(),
+            remote_path: "kitepost-sync".into(),
+            username: "davuser".into(),
+            e2ee_enabled: true,
+            allow_plaintext_secrets: false,
+            auto_sync_on_start: false,
+            auto_sync_on_save: false,
+        };
+
+        // 1. Test connection with wrong password -> redacted error, no plaintext password in error/logs.
+        let bad_pw = "WRONG-DAV-PASSWORD-1122";
+        let bad_err = service_a
+            .test_webdav_connection(TestWebDavConnectionArgs {
+                config: Some(base_config.clone()),
+                password: Some(bad_pw.into()),
+                e2ee_passphrase: None,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(bad_err.kind, ErrorKind::Auth);
+        assert!(!bad_err.message.contains(bad_pw));
+        let logs_text = serde_json::to_string(&service_a.logs()).unwrap();
+        assert!(!logs_text.contains(bad_pw));
+
+        // 2. Save persistent config + credentials -> isolated in config_dir with Unix 0600.
+        let saved_cfg = service_a
+            .save_webdav_config(SaveWebDavConfigArgs {
+                config: base_config.clone(),
+                password: Some("DAV-SECRET-PASS-2027".into()),
+                e2ee_passphrase: Some("E2EE-PASSPHRASE-2027".into()),
+                session_only: false,
+            })
+            .unwrap();
+        assert!(saved_cfg.has_password);
+        assert!(saved_cfg.has_e2ee_passphrase);
+        assert!(!saved_cfg.credentials_session_only);
+        let cfg_dto_json = serde_json::to_string(&saved_cfg).unwrap();
+        assert!(!cfg_dto_json.contains("DAV-SECRET-PASS-2027"));
+        assert!(!cfg_dto_json.contains("E2EE-PASSPHRASE-2027"));
+
+        // Ensure workspace directory contains NO sync-config/credentials/sync-state files.
+        assert!(!ws_a.path().join(SYNC_CONFIG_FILE).exists());
+        assert!(!ws_a.path().join(CREDENTIALS_FILE).exists());
+        assert!(!ws_a.path().join(SYNC_STATE_DIR).exists());
+
+        // Ensure sync-config.json contains NO credentials.
+        let sync_cfg_text = fs::read_to_string(cfg_a.path().join(SYNC_CONFIG_FILE)).unwrap();
+        assert!(!sync_cfg_text.contains("DAV-SECRET-PASS-2027"));
+        assert!(!sync_cfg_text.contains("E2EE-PASSPHRASE-2027"));
+
+        // Ensure credentials.json has 0600 permissions on Unix.
+        let cred_path = cfg_a.path().join(CREDENTIALS_FILE);
+        assert!(cred_path.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&cred_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "credentials.json must be owner-only 0600");
+        }
+
+        // 3. Session-only mode removes credentials.json from disk and does not survive restart.
+        let sess_cfg = service_a
+            .save_webdav_config(SaveWebDavConfigArgs {
+                config: base_config.clone(),
+                password: None,
+                e2ee_passphrase: None,
+                session_only: true,
+            })
+            .unwrap();
+        assert!(sess_cfg.has_password);
+        assert!(sess_cfg.credentials_session_only);
+        assert!(
+            !cred_path.exists(),
+            "session_only must purge disk credentials"
+        );
+
+        let restarted_a =
+            AppService::open_with_config(ws_a.path(), cfg_a.path(), Arc::new(NoopEventSink))
+                .unwrap();
+        assert!(!restarted_a.get_webdav_config().has_password);
+        assert!(!restarted_a.get_webdav_config().has_e2ee_passphrase);
+
+        // Restore persistent credentials on service_a and verify test_webdav_connection + push sync.
+        service_a
+            .save_webdav_config(SaveWebDavConfigArgs {
+                config: base_config.clone(),
+                password: Some("DAV-SECRET-PASS-2027".into()),
+                e2ee_passphrase: Some("E2EE-PASSPHRASE-2027".into()),
+                session_only: false,
+            })
+            .unwrap();
+        let test_res = service_a
+            .test_webdav_connection(TestWebDavConnectionArgs::default())
+            .await
+            .unwrap();
+        assert!(test_res.ok);
+
+        let sync_a = service_a
+            .sync_webdav(SyncWebDavArgs {
+                mode: SyncMode::Bidirectional,
+            })
+            .await
+            .unwrap();
+        assert_eq!(sync_a.status, SyncStatus::Synced);
+        assert_eq!(sync_a.uploaded_collections, 1);
+        assert_eq!(sync_a.uploaded_environments, 1);
+        assert_eq!(service_a.get_webdav_status().state, WebDavSyncState::Synced);
+        assert!(sync_baseline_path(cfg_a.path(), ws_a.path()).exists());
+
+        // Remote WebDAV storage must only contain E2EE ciphertext (no plaintext names/secrets).
+        {
+            let files = dav_state.files.lock().unwrap();
+            assert!(!files.is_empty());
+            for (path, bytes) in files.iter() {
+                let text = String::from_utf8_lossy(bytes);
+                assert!(
+                    !text.contains("SyncSecretCollection"),
+                    "leaked name in {path}"
+                );
+                assert!(
+                    !text.contains("TOP-SECRET-KEY-9876"),
+                    "leaked key in {path}"
+                );
+                assert!(!text.contains("ENV-SECRET-4321"), "leaked env in {path}");
+            }
+        }
+
+        // 4. Workspace B pulls encrypted data while preserving in-memory session cookies.
+        let ws_b = TempDir::new().unwrap();
+        let cfg_b = TempDir::new().unwrap();
+        let service_b =
+            AppService::open_with_config(ws_b.path(), cfg_b.path(), Arc::new(NoopEventSink))
+                .unwrap();
+        service_b
+            .upsert_cookie(StoredCookie {
+                name: "local_sid".into(),
+                value: "keep-me".into(),
+                domain: "127.0.0.1".into(),
+                host_only: true,
+                path: "/".into(),
+                expires_at_ms: None,
+                http_only: true,
+                secure: false,
+                same_site: Some("Lax".into()),
+            })
+            .unwrap();
+        service_b
+            .save_webdav_config(SaveWebDavConfigArgs {
+                config: base_config.clone(),
+                password: Some("DAV-SECRET-PASS-2027".into()),
+                e2ee_passphrase: Some("E2EE-PASSPHRASE-2027".into()),
+                session_only: false,
+            })
+            .unwrap();
+        let pull_b = service_b
+            .sync_webdav(SyncWebDavArgs {
+                mode: SyncMode::PullOnly,
+            })
+            .await
+            .unwrap();
+        assert_eq!(pull_b.status, SyncStatus::Synced);
+        assert_eq!(pull_b.downloaded_collections, 1);
+        assert_eq!(pull_b.downloaded_environments, 1);
+        assert_eq!(service_b.list_collections().len(), 1);
+        assert_eq!(service_b.list_collections()[0].name, "SyncSecretCollection");
+        assert_eq!(
+            service_b.list_cookies().len(),
+            1,
+            "session cookies preserved"
+        );
+
+        // 5. Concurrent edits on A and B -> conflict detected on B -> resolve with keep_both.
+        let mut col_a = service_a.get_collection(col.id).unwrap();
+        col_a.description = Some("edited on A".into());
+        service_a.save_collection(col_a).unwrap();
+        let sync_a2 = service_a
+            .sync_webdav(SyncWebDavArgs {
+                mode: SyncMode::Bidirectional,
+            })
+            .await
+            .unwrap();
+        assert_eq!(sync_a2.status, SyncStatus::Synced);
+
+        let mut col_b = service_b.get_collection(col.id).unwrap();
+        col_b.description = Some("edited on B".into());
+        service_b.save_collection(col_b).unwrap();
+
+        let conflict_outcome = service_b
+            .sync_webdav(SyncWebDavArgs {
+                mode: SyncMode::Bidirectional,
+            })
+            .await
+            .unwrap();
+        assert_eq!(conflict_outcome.status, SyncStatus::Conflict);
+        assert_eq!(conflict_outcome.conflicts.len(), 1);
+        assert_eq!(
+            service_b.get_webdav_status().state,
+            WebDavSyncState::Conflict
+        );
+        assert_eq!(
+            service_b
+                .get_collection(col.id)
+                .unwrap()
+                .description
+                .as_deref(),
+            Some("edited on B"),
+            "conflict must not clobber local edit"
+        );
+
+        let resolved = service_b
+            .resolve_webdav_conflicts(ResolveWebDavConflictsArgs {
+                resolutions: vec![ConflictResolution {
+                    key: conflict_outcome.conflicts[0].key.clone(),
+                    choice: kitepost_core::webdav::ConflictResolutionChoice::KeepBoth,
+                }],
+            })
+            .await
+            .unwrap();
+        assert_eq!(resolved.status, SyncStatus::Synced);
+        assert_eq!(service_b.get_webdav_status().state, WebDavSyncState::Synced);
+        assert_eq!(service_b.list_collections().len(), 2);
+
+        // 6. clear_webdav_credentials purges both memory and disk.
+        let cleared = service_a.clear_webdav_credentials().unwrap();
+        assert!(!cleared.has_password);
+        assert!(!cleared.has_e2ee_passphrase);
+        assert!(!cred_path.exists());
+
+        server_task.abort();
     }
 }
