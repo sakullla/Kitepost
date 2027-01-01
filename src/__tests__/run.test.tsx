@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
 import App from "../App";
@@ -194,7 +194,9 @@ describe("批量运行面板", () => {
     await renderApp(backend);
 
     // Choose folder and start.
-    fireEvent.change(screen.getByLabelText("运行文件夹"), { target: { value: "认证" } });
+    fireEvent.click(screen.getByRole("combobox", { name: "运行文件夹" }));
+    const folderListbox = screen.getByRole("listbox", { name: "运行文件夹" });
+    fireEvent.click(within(folderListbox).getByRole("option", { name: "认证" }));
     fireEvent.click(screen.getByRole("button", { name: "开始运行" }));
 
     await waitFor(() => {

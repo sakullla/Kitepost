@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { Check, Code2, Copy, X } from "lucide-react";
 
 import type { Backend } from "../backend";
 import { errorKindLabel, normalizeError } from "../lib";
@@ -108,8 +109,12 @@ export function CodeSnippetDialog({
   return (
     <Modal label="代码片段" className="wide code-snippet-modal" onClose={onClose}>
       <div className="modal-header">
-        <h2>代码片段（{activeTargetInfo.label}）</h2>
+        <div className="modal-title-with-icon">
+          <Code2 size={16} strokeWidth={1.85} aria-hidden="true" />
+          <h2>代码片段（{activeTargetInfo.label}）</h2>
+        </div>
         <button type="button" className="secondary-button small" onClick={onClose}>
+          <X size={13} strokeWidth={1.9} aria-hidden="true" />
           关闭
         </button>
       </div>
@@ -186,6 +191,11 @@ export function CodeSnippetDialog({
                 disabled={!code || loading}
                 onClick={() => void copy()}
               >
+                {copyStatus === "已复制" ? (
+                  <Check size={12} strokeWidth={2.2} aria-hidden="true" />
+                ) : (
+                  <Copy size={12} strokeWidth={1.85} aria-hidden="true" />
+                )}
                 复制代码片段
               </button>
               <button type="button" className="secondary-button small" onClick={onClose}>

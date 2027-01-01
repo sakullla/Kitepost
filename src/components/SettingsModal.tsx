@@ -1,9 +1,29 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  Cloud,
+  Copy,
+  Eye,
+  EyeOff,
+  FileText,
+  Folder,
+  FolderOpen,
+  Globe,
+  Keyboard,
+  Palette,
+  RefreshCw,
+  Settings as SettingsIcon,
+  X,
+} from "lucide-react";
 
 import type { Backend } from "../backend";
 import { SHORTCUT_DEFINITIONS, formatShortcut } from "../hooks/useShortcuts";
 import { errorKindLabel, formatTimestamp, normalizeError } from "../lib";
-import { THEME_MODES } from "../theme";
+import {
+  THEME_MODES,
+  THEME_PRESETS,
+  UI_DENSITIES,
+  resolveEffectivePreset,
+} from "../theme";
 import type {
   AppPreferences,
   DataDirInfo,
@@ -14,11 +34,22 @@ import type {
   Settings,
   SplitDirection,
   ThemeMode,
+  ThemePreset,
+  UiDensity,
   UiPreferences,
+  WebDavStatusDto,
 } from "../types";
 import { Modal } from "./Modal";
+import { WebDavSyncPanel } from "./WebDavSyncPanel";
+import { SelectMenu, type SelectOption } from "./ui/SelectMenu";
 
-export type SettingsTab = "network" | "appearance" | "workspace" | "logs" | "shortcuts";
+export type SettingsTab =
+  | "network"
+  | "appearance"
+  | "workspace"
+  | "sync"
+  | "logs"
+  | "shortcuts";
 
 export interface WorkspaceSwitchOutcome {
   switched: boolean;
@@ -31,15 +62,20 @@ interface SettingsModalProps {
   appPrefs: AppPreferences;
   dataDir: string;
   initialTab?: SettingsTab;
+  webdavStatus?: WebDavStatusDto | null;
   onSaveSettings: (settings: Settings) => Promise<boolean>;
   onUpdateUiPrefs: (patch: Partial<UiPreferences>, persist?: boolean) => void;
   onSetTheme: (mode: ThemeMode) => void;
+  onSetThemePreset?: (preset: ThemePreset) => void;
+  onSetDensity?: (density: UiDensity) => void;
   onSetSplitDirection: (direction: SplitDirection) => void;
   onToggleSidebar: () => void;
   onResetLayout: () => void;
   onSwitchWorkspace: (path: string) => Promise<WorkspaceSwitchOutcome>;
   onResetDefaultWorkspace: () => Promise<WorkspaceSwitchOutcome>;
   onOpenCookieManager: () => void;
+  onWebDavStatusChanged?: (status: WebDavStatusDto) => void;
+  onWorkspaceChanged?: () => Promise<void>;
   onClose: () => void;
 }
 
@@ -51,25 +87,55 @@ const DEFAULT_PROXY: ProxyConfig = {
   no_proxy: "",
 };
 
+const PROXY_MODE_OPTIONS: SelectOption<ProxyMode>[] = [
+  { value: "system", label: "跟随系统代理（默认）" },
+  { value: "direct", label: "直连（禁用代理）" },
+  { value: "custom", label: "自定义代理（HTTP / HTTPS / SOCKS5）" },
+];
+
+const FONT_SIZE_OPTIONS: SelectOption[] = [12, 13, 14, 15, 16].map((size) => ({
+  value: String(size),
+  label: `${size}px`,
+}));
+
+const LOG_LEVEL_OPTIONS: SelectOption[] = [
+  { value: "all", label: "全部级别" },
+  { value: "info", label: "INFO" },
+  { value: "warn", label: "WARN" },
+  { value: "error", label: "ERROR" },
+];
+
 export function SettingsModal({
   backend,
   settings,
   appPrefs,
   dataDir,
   initialTab = "network",
+  webdavStatus = null,
   onSaveSettings,
   onUpdateUiPrefs,
   onSetTheme,
+  onSetThemePreset,
+  onSetDensity,
   onSetSplitDirection,
   onToggleSidebar,
   onResetLayout,
   onSwitchWorkspace,
   onResetDefaultWorkspace,
   onOpenCookieManager,
+  onWebDavStatusChanged,
+  onWorkspaceChanged,
   onClose,
 }: SettingsModalProps) {
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
   const ui = appPrefs.ui;
+  const effectivePreset = resolveEffectivePreset(ui.theme, ui.theme_preset);
+  const currentDensity: UiDensity = ui.density ?? "comfortable";
+
+  // Keep activeTab aligned when initialTab changes on reopen.
+  useEffect(() => {
+    setActiveTab(initialTab);
+  }, [initialTab]);
 
   // Network & Cookie workspace settings draft
   const [timeoutText, setTimeoutText] = useState(
@@ -129,7 +195,6 @@ export function SettingsModal({
     setRecentWorkspaces(appPrefs.recent_workspaces ?? []);
   }, [appPrefs.recent_workspaces]);
 
-  // Refresh dataDirInfo and recent list when workspace tab is opened or dataDir changes.
   useEffect(() => {
     let cancelled = false;
     Promise.allSettled([backend.getDataDir(), backend.listRecentWorkspaces()]).then(
@@ -343,11 +408,17 @@ export function SettingsModal({
         ? dataDir === dataDirInfo.default_data_dir
         : !appPrefs.active_workspace_dir;
 
+  const conflictCount = webdavStatus?.pending_conflicts?.length ?? 0;
+
   return (
     <Modal label="工作区设置与外观偏好" className="settings-modal wide" onClose={onClose}>
       <div className="modal-header">
-        <h2>工作区设置与外观偏好</h2>
+        <div className="modal-title-with-icon">
+          <SettingsIcon size={16} strokeWidth={1.85} aria-hidden="true" />
+          <h2>工作区设置与外观偏好</h2>
+        </div>
         <button type="button" className="secondary-button small" onClick={onClose}>
+          <X size={13} strokeWidth={1.9} aria-hidden="true" />
           关闭
         </button>
       </div>
@@ -355,13 +426,14 @@ export function SettingsModal({
       <div className="subtabs settings-tabs" role="tablist" aria-label="设置分类">
         {(
           [
-            ["network", "网络与 Cookie"],
-            ["appearance", "外观与布局"],
-            ["workspace", "本地工作区"],
-            ["logs", "诊断日志"],
-            ["shortcuts", "快捷键"],
-          ] as [SettingsTab, string][]
-        ).map(([id, label]) => (
+            ["network", "网络与 Cookie", Globe],
+            ["appearance", "外观与布局", Palette],
+            ["workspace", "本地工作区", Folder],
+            ["sync", "同步", Cloud],
+            ["logs", "诊断日志", FileText],
+            ["shortcuts", "快捷键", Keyboard],
+          ] as [SettingsTab, string, typeof Globe][]
+        ).map(([id, label, TabIcon]) => (
           <button
             key={id}
             type="button"
@@ -370,7 +442,11 @@ export function SettingsModal({
             className={`subtab${activeTab === id ? " active" : ""}`}
             onClick={() => setActiveTab(id)}
           >
-            {label}
+            <TabIcon size={13} strokeWidth={1.8} aria-hidden="true" />
+            <span>{label}</span>
+            {id === "sync" && conflictCount > 0 && (
+              <span className="tab-count danger">{conflictCount}</span>
+            )}
           </button>
         ))}
       </div>
@@ -438,18 +514,15 @@ export function SettingsModal({
 
             <section className="modal-section">
               <h3>代理配置</h3>
-              <label className="field">
+              <div className="field">
                 <span>代理模式</span>
-                <select
-                  aria-label="代理模式"
+                <SelectMenu
+                  ariaLabel="代理模式"
                   value={proxyMode}
-                  onChange={(event) => setProxyMode(event.target.value as ProxyMode)}
-                >
-                  <option value="system">跟随系统代理（默认）</option>
-                  <option value="direct">直连（禁用代理）</option>
-                  <option value="custom">自定义代理（HTTP / HTTPS / SOCKS5）</option>
-                </select>
-              </label>
+                  options={PROXY_MODE_OPTIONS}
+                  onChange={setProxyMode}
+                />
+              </div>
 
               {proxyMode === "custom" && (
                 <div className="settings-subpanel">
@@ -488,6 +561,11 @@ export function SettingsModal({
                           aria-label={showProxyPassword ? "隐藏代理密码" : "显示代理密码"}
                           onClick={() => setShowProxyPassword((v) => !v)}
                         >
+                          {showProxyPassword ? (
+                            <EyeOff size={13} strokeWidth={1.85} aria-hidden="true" />
+                          ) : (
+                            <Eye size={13} strokeWidth={1.85} aria-hidden="true" />
+                          )}
                           {showProxyPassword ? "隐藏" : "显示"}
                         </button>
                       </div>
@@ -577,7 +655,7 @@ export function SettingsModal({
         {activeTab === "appearance" && (
           <>
             <section className="modal-section">
-              <h3>外观主题</h3>
+              <h3>主题模式</h3>
               <div className="segmented-control" role="radiogroup" aria-label="主题模式">
                 {THEME_MODES.map((item) => (
                   <button
@@ -587,6 +665,63 @@ export function SettingsModal({
                     aria-checked={ui.theme === item.id}
                     className={`segmented-option${ui.theme === item.id ? " active" : ""}`}
                     onClick={() => onSetTheme(item.id)}
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+            </section>
+
+            <section className="modal-section">
+              <h3>精选配色方案</h3>
+              <div className="theme-preset-grid" role="radiogroup" aria-label="精选配色方案">
+                {THEME_PRESETS.map((preset) => {
+                  const selected = effectivePreset === preset.id;
+                  return (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      role="radio"
+                      aria-checked={selected}
+                      className={`theme-preset-card${selected ? " active" : ""}`}
+                      onClick={() => {
+                        if (onSetThemePreset) onSetThemePreset(preset.id);
+                        else onUpdateUiPrefs({ theme: preset.colorScheme, theme_preset: preset.id }, true);
+                      }}
+                    >
+                      <span className="theme-swatch-group" aria-hidden="true">
+                        {preset.swatches.map((hex, i) => (
+                          <span
+                            key={i}
+                            className="theme-swatch-dot"
+                            style={{ backgroundColor: hex }}
+                          />
+                        ))}
+                      </span>
+                      <span className="theme-preset-meta">
+                        <strong>{preset.label}</strong>
+                        <span className="hint">{preset.description}</span>
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </section>
+
+            <section className="modal-section">
+              <h3>界面密度</h3>
+              <div className="segmented-control" role="radiogroup" aria-label="界面密度">
+                {UI_DENSITIES.map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={currentDensity === item.id}
+                    className={`segmented-option${currentDensity === item.id ? " active" : ""}`}
+                    onClick={() => {
+                      if (onSetDensity) onSetDensity(item.id);
+                      else onUpdateUiPrefs({ density: item.id }, true);
+                    }}
                   >
                     {item.label}
                   </button>
@@ -640,22 +775,15 @@ export function SettingsModal({
                 />
                 响应正文默认开启自动换行
               </label>
-              <label className="field narrow-field">
+              <div className="field narrow-field">
                 <span>编辑器字号（px）</span>
-                <select
-                  aria-label="编辑器字号"
+                <SelectMenu
+                  ariaLabel="编辑器字号"
                   value={String(ui.editor_font_size)}
-                  onChange={(event) =>
-                    onUpdateUiPrefs({ editor_font_size: Number(event.target.value) }, true)
-                  }
-                >
-                  {[12, 13, 14, 15, 16].map((size) => (
-                    <option key={size} value={size}>
-                      {size}px
-                    </option>
-                  ))}
-                </select>
-              </label>
+                  options={FONT_SIZE_OPTIONS}
+                  onChange={(next) => onUpdateUiPrefs({ editor_font_size: Number(next) }, true)}
+                />
+              </div>
             </section>
           </>
         )}
@@ -673,10 +801,20 @@ export function SettingsModal({
                 {dataDir || "未加载"}
               </code>
               <div className="button-row">
-                <button type="button" className="secondary-button small" onClick={() => void handleCopyDataDir()}>
+                <button
+                  type="button"
+                  className="secondary-button small"
+                  onClick={() => void handleCopyDataDir()}
+                >
+                  <Copy size={12} strokeWidth={1.85} aria-hidden="true" />
                   复制目录路径
                 </button>
-                <button type="button" className="secondary-button small" onClick={() => void handleOpenDataDir()}>
+                <button
+                  type="button"
+                  className="secondary-button small"
+                  onClick={() => void handleOpenDataDir()}
+                >
+                  <FolderOpen size={12} strokeWidth={1.85} aria-hidden="true" />
                   在文件管理器中打开
                 </button>
                 <button
@@ -770,6 +908,15 @@ export function SettingsModal({
           </>
         )}
 
+        {activeTab === "sync" && (
+          <WebDavSyncPanel
+            backend={backend}
+            dataDir={dataDir}
+            onStatusChanged={onWebDavStatusChanged}
+            onWorkspaceChanged={onWorkspaceChanged}
+          />
+        )}
+
         {activeTab === "logs" && (
           <section className="modal-section">
             <div className="section-head">
@@ -781,6 +928,7 @@ export function SettingsModal({
                   disabled={logsLoading}
                   onClick={() => void loadLogs()}
                 >
+                  <RefreshCw size={12} strokeWidth={1.85} className={logsLoading ? "spin" : ""} aria-hidden="true" />
                   {logsLoading ? "刷新中…" : "刷新日志"}
                 </button>
                 <button
@@ -789,22 +937,22 @@ export function SettingsModal({
                   disabled={filteredLogs.length === 0}
                   onClick={() => void handleCopyLogs()}
                 >
+                  <Copy size={12} strokeWidth={1.85} aria-hidden="true" />
                   {logsCopied ? "已复制" : "复制日志"}
                 </button>
               </div>
             </div>
             <p className="hint">日志由核心脱敏器处理，不含敏感变量、代理密码或 Cookie 明文。</p>
             <div className="logs-filter-row">
-              <select
-                aria-label="日志级别筛选"
-                value={logLevelFilter}
-                onChange={(event) => setLogLevelFilter(event.target.value)}
-              >
-                <option value="all">全部级别</option>
-                <option value="info">INFO</option>
-                <option value="warn">WARN</option>
-                <option value="error">ERROR</option>
-              </select>
+              <div className="logs-level-select">
+                <SelectMenu
+                  ariaLabel="日志级别筛选"
+                  size="sm"
+                  value={logLevelFilter}
+                  options={LOG_LEVEL_OPTIONS}
+                  onChange={setLogLevelFilter}
+                />
+              </div>
               <input
                 type="search"
                 aria-label="搜索诊断日志"
@@ -827,9 +975,20 @@ export function SettingsModal({
             ) : (
               <ul className="diagnostic-log-list" data-testid="diagnostic-log-list">
                 {filteredLogs.map((entry, index) => (
-                  <li key={`${entry.timestamp_ms}-${index}`} className={`log-item level-${entry.level.toLowerCase()}`}>
+                  <li
+                    key={`${entry.timestamp_ms}-${index}`}
+                    className={`log-item level-${entry.level.toLowerCase()}`}
+                  >
                     <span className="log-time">{formatTimestamp(entry.timestamp_ms)}</span>
-                    <span className={`badge ${entry.level.toLowerCase() === "error" ? "bad" : entry.level.toLowerCase() === "warn" ? "warn" : "neutral"}`}>
+                    <span
+                      className={`badge ${
+                        entry.level.toLowerCase() === "error"
+                          ? "bad"
+                          : entry.level.toLowerCase() === "warn"
+                            ? "warn"
+                            : "neutral"
+                      }`}
+                    >
                       {entry.level.toUpperCase()}
                     </span>
                     <span className="log-message">{entry.message}</span>
@@ -856,7 +1015,7 @@ export function SettingsModal({
       </div>
 
       <div className="modal-footer">
-        <span className="hint">Kitepost · 本地优先、严格离线、敏感脱敏</span>
+        <span className="hint">Kitepost · 本地优先、默认离线、敏感脱敏</span>
         <button type="button" className="secondary-button small" onClick={onClose}>
           完成
         </button>

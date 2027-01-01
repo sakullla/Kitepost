@@ -1,9 +1,18 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { Cookie, Eye, EyeOff, Pencil, Plus, RefreshCw, Trash2, X } from "lucide-react";
 
 import type { Backend } from "../backend";
 import { errorKindLabel, formatTimestamp, maskValue, normalizeError } from "../lib";
 import type { KitepostError, StoredCookie } from "../types";
 import { Modal } from "./Modal";
+import { SelectMenu, type SelectOption } from "./ui/SelectMenu";
+
+const SAME_SITE_OPTIONS: SelectOption[] = [
+  { value: "", label: "未指定" },
+  { value: "Lax", label: "Lax" },
+  { value: "Strict", label: "Strict" },
+  { value: "None", label: "None" },
+];
 
 interface CookieManagerModalProps {
   backend: Backend;
@@ -257,8 +266,12 @@ export function CookieManagerModal({ backend, onClose }: CookieManagerModalProps
   return (
     <Modal label="Cookie 管理器" className="wide cookie-manager-modal" onClose={onClose}>
       <div className="modal-header">
-        <h2>Cookie 管理器</h2>
+        <div className="modal-title-with-icon">
+          <Cookie size={16} strokeWidth={1.85} aria-hidden="true" />
+          <h2>Cookie 管理器</h2>
+        </div>
         <button type="button" className="secondary-button small" onClick={onClose}>
+          <X size={13} strokeWidth={1.9} aria-hidden="true" />
           关闭
         </button>
       </div>
@@ -274,6 +287,7 @@ export function CookieManagerModal({ backend, onClose }: CookieManagerModalProps
           />
           <div className="button-row">
             <button type="button" className="primary-button small" onClick={openCreateForm}>
+              <Plus size={13} strokeWidth={2} aria-hidden="true" />
               新建 Cookie
             </button>
             <button
@@ -282,6 +296,7 @@ export function CookieManagerModal({ backend, onClose }: CookieManagerModalProps
               disabled={loading || busy}
               onClick={() => void load()}
             >
+              <RefreshCw size={12} strokeWidth={1.85} className={loading ? "spin" : ""} aria-hidden="true" />
               刷新
             </button>
             <button
@@ -290,6 +305,7 @@ export function CookieManagerModal({ backend, onClose }: CookieManagerModalProps
               disabled={busy || cookies.length === 0}
               onClick={() => void handleClearAll()}
             >
+              <Trash2 size={12} strokeWidth={1.85} aria-hidden="true" />
               清空全部 Cookie
             </button>
           </div>
@@ -368,6 +384,11 @@ export function CookieManagerModal({ backend, onClose }: CookieManagerModalProps
                     aria-label={showFormValue ? "隐藏表单 Cookie 值" : "显示表单 Cookie 值"}
                     onClick={() => setShowFormValue((v) => !v)}
                   >
+                    {showFormValue ? (
+                      <EyeOff size={13} strokeWidth={1.85} aria-hidden="true" />
+                    ) : (
+                      <Eye size={13} strokeWidth={1.85} aria-hidden="true" />
+                    )}
                     {showFormValue ? "隐藏" : "显示"}
                   </button>
                 </div>
@@ -384,21 +405,15 @@ export function CookieManagerModal({ backend, onClose }: CookieManagerModalProps
                   }
                 />
               </label>
-              <label className="field">
+              <div className="field">
                 <span>SameSite</span>
-                <select
-                  aria-label="Cookie SameSite"
+                <SelectMenu
+                  ariaLabel="Cookie SameSite"
                   value={form.same_site}
-                  onChange={(event) =>
-                    setForm((cur) => ({ ...cur, same_site: event.target.value }))
-                  }
-                >
-                  <option value="">未指定</option>
-                  <option value="Lax">Lax</option>
-                  <option value="Strict">Strict</option>
-                  <option value="None">None</option>
-                </select>
-              </label>
+                  options={SAME_SITE_OPTIONS}
+                  onChange={(next) => setForm((cur) => ({ ...cur, same_site: next }))}
+                />
+              </div>
             </div>
             <div className="button-row">
               <label className="checkbox-field">
@@ -529,6 +544,7 @@ export function CookieManagerModal({ backend, onClose }: CookieManagerModalProps
                                   disabled={busy}
                                   onClick={() => openEditForm(cookie)}
                                 >
+                                  <Pencil size={11} strokeWidth={1.9} aria-hidden="true" />
                                   编辑
                                 </button>
                                 <button
@@ -538,6 +554,7 @@ export function CookieManagerModal({ backend, onClose }: CookieManagerModalProps
                                   disabled={busy}
                                   onClick={() => void handleDeleteCookie(cookie)}
                                 >
+                                  <Trash2 size={11} strokeWidth={1.9} aria-hidden="true" />
                                   删除
                                 </button>
                               </div>

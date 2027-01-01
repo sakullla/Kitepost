@@ -7,6 +7,7 @@ import { CommandPalette } from "./components/CommandPalette";
 import { ContainerEditor } from "./components/ContainerEditor";
 import { CookieManagerModal } from "./components/CookieManagerModal";
 import { CurlImportDialog } from "./components/CurlDialogs";
+import { DropImportOverlay } from "./components/DropImportOverlay";
 import { EnvironmentWorkspace } from "./components/EnvironmentWorkspace";
 import { ImportExportDialog } from "./components/ImportExportDialog";
 import { ConfirmDialog, type Confirmation } from "./components/Modal";
@@ -59,6 +60,7 @@ import {
   getTabTitle,
   openOrActivateTab,
   pruneDeletedTabs,
+  pushResponseSnapshot,
   removeTabs,
   reorderTabs,
   restoreWorkspaceSession,
@@ -108,10 +110,12 @@ import type {
   UiDensity,
   UiPreferences,
   UnknownFieldWarning,
+  WebDavConfigDto,
   WebDavStatusDto,
   WorkspaceSnapshot,
 } from "./types";
 import { syncPathParamsWithUrl } from "./urlQuery";
+import { buildAssertionSnippet } from "./utils/jsonPath";
 import { resolveScopeMap, type ResolvedVariable } from "./variables";
 
 function normalizeRequestForExecution(request: Request): Request {
@@ -182,6 +186,8 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [cookieCount, setCookieCount] = useState(0);
   const [webdavStatus, setWebdavStatus] = useState<WebDavStatusDto | null>(null);
+  const webdavConfigRef = useRef<WebDavConfigDto | null>(null);
+  const autoSyncTimerRef = useRef<number | null>(null);
 
   const [appPrefs, setAppPrefs] = useState<AppPreferences>(() => ({
     ...DEFAULT_APP_PREFS,
@@ -249,6 +255,14 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
         .then((status) => setWebdavStatus(status))
         .catch(() => undefined);
     }
+    if (typeof backend.getWebDavConfig === "function") {
+      void backend
+        .getWebDavConfig()
+        .then((cfg) => {
+          webdavConfigRef.current = cfg;
+        })
+        .catch(() => undefined);
+    }
   }, [backend]);
 
   const requestSeqRef = useRef(0);
@@ -277,6 +291,105 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
     }
     return snapshot;
   }, [backend, applyWorkspace, refreshAuxiliaryStatus]);
+
+  const runAutoWebDavSync = useCallback(async () => {
+    const cfg = webdavConfigRef.current;
+    if (!cfg || !cfg.enabled || !cfg.remote_url.trim()) return;
+    try {
+      const outcome = await backend.syncWebDav("bidirectional");
+      if (outcome.status === "conflict") {
+        pushToast("warning", `WebDAV 检测到 ${outcome.conflicts.length} 项冲突，请在「同步」设置中裁决`);
+      } else if (
+        outcome.downloaded_collections > 0 ||
+        outcome.downloaded_environments > 0 ||
+        outcome.deleted_local > 0
+      ) {
+        await reloadWorkspace();
+      }
+      if (typeof backend.getWebDavStatus === "function") {
+        const nextStatus = await backend.getWebDavStatus();
+        setWebdavStatus(nextStatus);
+      }
+    } catch {
+      if (typeof backend.getWebDavStatus === "function") {
+        void backend.getWebDavStatus().then(setWebdavStatus).catch(() => undefined);
+      }
+    }
+  }, [backend, pushToast, reloadWorkspace]);
+
+  const handleWebDavStatusChanged = useCallback(
+    (st: WebDavStatusDto) => {
+      setWebdavStatus(st);
+      if (typeof backend.getWebDavConfig === "function") {
+        void backend
+          .getWebDavConfig()
+          .then((cfg) => {
+            webdavConfigRef.current = cfg;
+          })
+          .catch(() => undefined);
+      }
+    },
+    [backend],
+  );
+
+  const scheduleAutoSyncOnSave = useCallback(() => {
+    const cfg = webdavConfigRef.current;
+    if (!cfg || !cfg.enabled || !cfg.auto_sync_on_save || !cfg.remote_url.trim()) {
+      return;
+    }
+    if (autoSyncTimerRef.current !== null) {
+      window.clearTimeout(autoSyncTimerRef.current);
+    }
+    autoSyncTimerRef.current = window.setTimeout(() => {
+      autoSyncTimerRef.current = null;
+      void runAutoWebDavSync();
+    }, 1200);
+  }, [runAutoWebDavSync]);
+
+  // Listen to backend WebDAV status push notifications.
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    void backend
+      .listen("webdav_status_changed", (status) => {
+        if (!disposed) {
+          setWebdavStatus(status);
+        }
+      })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(() => undefined);
+    return () => {
+      disposed = true;
+      unlisten?.();
+      if (autoSyncTimerRef.current !== null) {
+        window.clearTimeout(autoSyncTimerRef.current);
+        autoSyncTimerRef.current = null;
+      }
+    };
+  }, [backend]);
+
+  // Trigger auto-sync on workspace startup/switch ONLY when explicitly enabled.
+  useEffect(() => {
+    if (!workspaceLoaded || !dataDir || initError) return;
+    let cancelled = false;
+    if (typeof backend.getWebDavConfig !== "function") return;
+    void backend
+      .getWebDavConfig()
+      .then((cfg) => {
+        if (cancelled) return;
+        webdavConfigRef.current = cfg;
+        if (cfg.enabled && cfg.auto_sync_on_start && cfg.remote_url.trim()) {
+          void runAutoWebDavSync();
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [backend, dataDir, initError, runAutoWebDavSync, workspaceEpoch, workspaceLoaded]);
 
   // Load workspace and application UI preferences together on startup, then restore session tabs.
   useEffect(() => {
@@ -993,9 +1106,10 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
       return runAction(async () => {
         await backend.saveEnvironment(environment);
         await reloadWorkspace();
+        scheduleAutoSyncOnSave();
       }, `已保存环境「${environment.name}」`);
     },
-    [backend, reloadWorkspace, runAction],
+    [backend, reloadWorkspace, runAction, scheduleAutoSyncOnSave],
   );
 
   const handleDeleteEnvironment = useCallback(
@@ -1298,9 +1412,10 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
               : latest,
           ),
         );
+        scheduleAutoSyncOnSave();
       }, `已保存请求「${snapshotDraft.name}」`);
     },
-    [backend, reloadWorkspace, persistRequest],
+    [backend, reloadWorkspace, persistRequest, scheduleAutoSyncOnSave],
   );
 
   const saveRequestTabAs = useCallback(
@@ -1489,6 +1604,9 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
                     error: null,
                     locallyCancelled: false,
                   },
+                  responseHistory: responseValue.result
+                    ? pushResponseSnapshot(tab.responseHistory, responseValue.result)
+                    : tab.responseHistory,
                 }
               : tab,
           ),
@@ -1629,9 +1747,10 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
           );
         }
         await reloadWorkspace();
+        scheduleAutoSyncOnSave();
       }, "已保存");
     },
-    [backend, reloadWorkspace, runAction],
+    [backend, reloadWorkspace, runAction, scheduleAutoSyncOnSave],
   );
 
   const deleteContainerTab = useCallback(
@@ -1675,9 +1794,115 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
               : latest,
           ),
         );
+        scheduleAutoSyncOnSave();
       }, `已保存环境「${snapshotDraft.name}」`);
     },
-    [backend, reloadWorkspace, runAction],
+    [backend, reloadWorkspace, runAction, scheduleAutoSyncOnSave],
+  );
+
+  const handleExtractResponseVariable = useCallback(
+    async (
+      varName: string,
+      value: string,
+      options: { secret: boolean; environmentId?: string | null },
+    ): Promise<boolean> => {
+      const targetId = options.environmentId ?? activeEnvironmentId ?? environments[0]?.id ?? null;
+      const targetEnv = environments.find((env) => env.id === targetId) ?? null;
+      if (!targetEnv) {
+        handleSelectSidebarTab("environments");
+        pushToast("info", "当前暂无环境，请先新建环境后再提取变量。");
+        return false;
+      }
+
+      const nextVars = clone(targetEnv.variables);
+      const existingIndex = nextVars.findIndex((item) => item.key === varName);
+      if (existingIndex >= 0) {
+        nextVars[existingIndex] = {
+          ...nextVars[existingIndex],
+          value,
+          enabled: true,
+          secret: options.secret,
+        };
+      } else {
+        nextVars.push({
+          key: varName,
+          value,
+          enabled: true,
+          secret: options.secret,
+        });
+      }
+
+      const updatedEnv: Environment = {
+        ...targetEnv,
+        variables: nextVars,
+      };
+
+      return runAction(async () => {
+        const saved = await backend.saveEnvironment(updatedEnv);
+        if (!activeEnvironmentId) {
+          const nextSettings = await backend.setActiveEnvironment(saved.id);
+          setSettings(nextSettings);
+        }
+        await reloadWorkspace();
+        setWorkbench((state) => ({
+          ...state,
+          tabs: state.tabs.map((tab) =>
+            tab.kind === "environment" && tab.environmentId === saved.id && !tab.dirty
+              ? { ...tab, draft: clone(saved) }
+              : tab,
+          ),
+        }));
+        scheduleAutoSyncOnSave();
+      }, `已提取变量「${varName}」到环境「${targetEnv.name}」`);
+    },
+    [
+      activeEnvironmentId,
+      backend,
+      environments,
+      handleSelectSidebarTab,
+      pushToast,
+      reloadWorkspace,
+      runAction,
+      scheduleAutoSyncOnSave,
+    ],
+  );
+
+  const handleGenerateResponseAssertion = useCallback(
+    (tabId: string, jsonPath: string, value: unknown) => {
+      const snippet = buildAssertionSnippet(jsonPath, value);
+      setWorkbench((state) =>
+        updateTab(state, tabId, (tab) => {
+          if (tab.kind !== "request") return tab;
+          const events = tab.draft.scripts.events.slice();
+          let lastPostIndex = -1;
+          for (let i = events.length - 1; i >= 0; i -= 1) {
+            if (events[i].stage === "post_response") {
+              lastPostIndex = i;
+              break;
+            }
+          }
+          if (lastPostIndex >= 0) {
+            const existing = events[lastPostIndex].code.trimEnd();
+            events[lastPostIndex] = {
+              ...events[lastPostIndex],
+              code: existing ? `${existing}\n\n${snippet}` : snippet,
+            };
+          } else {
+            events.push({ stage: "post_response", code: snippet });
+          }
+          return {
+            ...tab,
+            dirty: true,
+            draft: {
+              ...tab.draft,
+              scripts: { events },
+            },
+          };
+        }),
+      );
+      pushToast("success", `已追加断言「校验 ${jsonPath}」到当前请求响应脚本`);
+    },
+    [pushToast],
   );
 
   const openSaveRequestModalForTab = useCallback((tabId: string) => {
@@ -1970,7 +2195,7 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
             onOpenCookieManager={() => setShowCookieManager(true)}
             onOpenImportExport={() => setShowImportExport(true)}
             onOpenCurlImport={() => setShowCurlImport(true)}
-            onOpenSync={() => openSettingsModal("workspace")}
+            onOpenSync={() => openSettingsModal("sync")}
             onOpenSettings={() => openSettingsModal("network")}
           />
 
@@ -2154,11 +2379,19 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
                       <ResponsePanel
                         key={activeRequestTab.id}
                         state={activeRequestTab.response}
+                        responseHistory={activeRequestTab.responseHistory}
                         onCancel={() => void cancelTab(activeRequestTab.id)}
                         backend={backend}
                         responseWrap={ui.response_wrap}
                         onToggleWrap={(wrap) => updateUiPrefs({ response_wrap: wrap }, true)}
                         onOpenCookieManager={() => setShowCookieManager(true)}
+                        environments={environments}
+                        activeEnvironmentId={activeEnvironmentId}
+                        onExtractVariable={handleExtractResponseVariable}
+                        onGenerateAssertion={(jsonPath, value) =>
+                          handleGenerateResponseAssertion(activeRequestTab.id, jsonPath, value)
+                        }
+                        onOpenEnvironments={() => handleSelectSidebarTab("environments")}
                       />
                     </div>
                   }
@@ -2205,7 +2438,7 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
         themePreset={ui.theme_preset ?? "porcelain"}
         density={ui.density ?? "comfortable"}
         onOpenWorkspace={() => openSettingsModal("workspace")}
-        onOpenSync={() => openSettingsModal("workspace")}
+        onOpenSync={() => openSettingsModal("sync")}
         onOpenCookieManager={() => setShowCookieManager(true)}
         onToggleSidebar={toggleSidebarCollapsed}
         onToggleSplitDirection={toggleSplitDirection}
@@ -2255,15 +2488,22 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
           appPrefs={appPrefs}
           dataDir={dataDir}
           initialTab={settingsInitialTab}
+          webdavStatus={webdavStatus}
           onSaveSettings={handleSaveSettings}
           onUpdateUiPrefs={updateUiPrefs}
           onSetTheme={setThemeMode}
+          onSetThemePreset={setThemePreset}
+          onSetDensity={setDensity}
           onSetSplitDirection={setSplitDirection}
           onToggleSidebar={toggleSidebarCollapsed}
           onResetLayout={resetLayout}
           onSwitchWorkspace={(path) => requestWorkspaceSwitch(path)}
           onResetDefaultWorkspace={() => requestWorkspaceSwitch(null)}
           onOpenCookieManager={() => setShowCookieManager(true)}
+          onWebDavStatusChanged={handleWebDavStatusChanged}
+          onWorkspaceChanged={async () => {
+            await reloadWorkspace();
+          }}
           onClose={() => setShowSettings(false)}
         />
       )}
@@ -2325,6 +2565,15 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
           onClose={() => setSaveModal(null)}
         />
       )}
+
+      <DropImportOverlay
+        backend={backend}
+        disabled={!workspaceLoaded || !!initError}
+        onWorkspaceChanged={async () => {
+          await reloadWorkspace();
+        }}
+        onNotify={pushToast}
+      />
 
       {confirmation && (
         <ConfirmDialog

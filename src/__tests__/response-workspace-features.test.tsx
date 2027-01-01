@@ -20,6 +20,17 @@ async function renderApp(backend: MemoryBackend) {
   await screen.findByRole("tablist", { name: "工作台标签页" });
 }
 
+function chooseOption(
+  container: HTMLElement | typeof screen,
+  comboboxLabel: string,
+  optionLabel: string | RegExp,
+) {
+  const scope = container === screen ? screen : within(container as HTMLElement);
+  fireEvent.click(scope.getByRole("combobox", { name: comboboxLabel }));
+  const listbox = scope.getByRole("listbox", { name: comboboxLabel });
+  fireEvent.click(within(listbox).getByRole("option", { name: optionLabel }));
+}
+
 function mockClipboard() {
   const writeText = vi.fn().mockResolvedValue(undefined);
   const original = Object.getOwnPropertyDescriptor(navigator, "clipboard");
@@ -429,7 +440,7 @@ describe("R8/R9/R10 设置面板、多本地工作区切换与诊断日志", () 
     fireEvent.click(within(dialog).getByLabelText("默认启用严格 TLS 证书校验"));
     expect(within(dialog).getByTestId("settings-tls-warning")).toBeInTheDocument();
 
-    fireEvent.change(within(dialog).getByLabelText("代理模式"), { target: { value: "custom" } });
+    chooseOption(dialog, "代理模式", /自定义代理/);
     fireEvent.change(within(dialog).getByLabelText("代理地址"), {
       target: { value: "socks5://127.0.0.1:1080" },
     });
@@ -462,7 +473,7 @@ describe("R8/R9/R10 设置面板、多本地工作区切换与诊断日志", () 
     fireEvent.click(within(dialog).getByRole("tab", { name: "诊断日志" }));
     const logList = await within(dialog).findByTestId("diagnostic-log-list");
     expect(logList).toHaveTextContent("***REDACTED***");
-    fireEvent.change(within(dialog).getByLabelText("日志级别筛选"), { target: { value: "error" } });
+    chooseOption(dialog, "日志级别筛选", "ERROR");
     expect(logList).toHaveTextContent("代理认证失败");
     expect(logList).not.toHaveTextContent("发送请求 GET");
   });
@@ -631,9 +642,7 @@ describe("R11 Cookie 管理器、R12 OpenAPI 导入、R13 6 语言代码片段�
     const dialog = screen.getByRole("dialog", { name: "导入导出" });
 
     fireEvent.click(within(dialog).getByRole("tab", { name: "OpenAPI / Swagger" }));
-    fireEvent.change(within(dialog).getByLabelText("OpenAPI 分组方式"), {
-      target: { value: "path" },
-    });
+    chooseOption(dialog, "OpenAPI 分组方式", "按路径层级分组");
     fireEvent.change(within(dialog).getByLabelText("OpenAPI 文档文本"), {
       target: { value: "openapi: 3.0.3\ninfo:\n  title: Petstore\n  version: 1.0.0\npaths: {}" },
     });
@@ -1113,7 +1122,7 @@ describe("R11 Cookie 管理器、R12 OpenAPI 导入、R13 6 语言代码片段�
     fireEvent.click(screen.getByRole("button", { name: "工作区设置" }));
     const dialog = screen.getByRole("dialog", { name: "工作区设置与外观偏好" });
     fireEvent.click(within(dialog).getByRole("tab", { name: "外观与布局" }));
-    fireEvent.change(within(dialog).getByLabelText("编辑器字号"), { target: { value: "15" } });
+    chooseOption(dialog, "编辑器字号", "15px");
 
     await waitFor(() => {
       expect(document.documentElement.style.getPropertyValue("--editor-font-size")).toBe("15px");

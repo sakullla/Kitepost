@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Download, Play, Square } from "lucide-react";
 
 import type { Backend } from "../backend";
 import {
@@ -22,6 +23,7 @@ import type {
   RunSummary,
 } from "../types";
 import { AssertionList, ScriptErrorList } from "./ResponsePanel";
+import { SelectMenu, type SelectOption } from "./ui/SelectMenu";
 
 export interface ExternalRunTrigger {
   id: number;
@@ -490,46 +492,58 @@ export function RunPanel({
   const selectedRequest =
     result && selectedIndex !== null ? result.requests[selectedIndex] ?? null : null;
 
+  const collectionOptions = useMemo<SelectOption[]>(
+    () =>
+      collections.length === 0
+        ? [{ value: "", label: "暂无集合", disabled: true }]
+        : collections.map((collection) => ({
+            value: collection.id,
+            label: collection.name,
+          })),
+    [collections],
+  );
+
+  const folderSelectOptions = useMemo<SelectOption[]>(
+    () => [
+      { value: "", label: "全部请求" },
+      ...folderOptions.map((option) => ({
+        value: option.path,
+        label: option.path,
+      })),
+    ],
+    [folderOptions],
+  );
+
   return (
     <aside className="run-panel" id="batch-runner" aria-label="批量运行面板">
       <h2>批量运行</h2>
 
-      <label className="field">
+      <div className="field">
         <span>集合</span>
-        <select
-          aria-label="运行集合"
+        <SelectMenu
+          ariaLabel="运行集合"
+          size="sm"
           value={collectionId}
-          disabled={running}
-          onChange={(event) => {
-            setCollectionId(event.target.value);
+          disabled={running || collections.length === 0}
+          options={collectionOptions}
+          onChange={(nextId) => {
+            setCollectionId(nextId);
             setFolder("");
           }}
-        >
-          {collections.length === 0 && <option value="">暂无集合</option>}
-          {collections.map((collection) => (
-            <option key={collection.id} value={collection.id}>
-              {collection.name}
-            </option>
-          ))}
-        </select>
-      </label>
+        />
+      </div>
 
-      <label className="field">
+      <div className="field">
         <span>文件夹（可选）</span>
-        <select
-          aria-label="运行文件夹"
+        <SelectMenu
+          ariaLabel="运行文件夹"
+          size="sm"
           value={folder}
           disabled={running || !selectedCollection}
-          onChange={(event) => setFolder(event.target.value)}
-        >
-          <option value="">全部请求</option>
-          {folderOptions.map((option) => (
-            <option key={option.folder.id} value={option.path}>
-              {option.path}
-            </option>
-          ))}
-        </select>
-      </label>
+          options={folderSelectOptions}
+          onChange={setFolder}
+        />
+      </div>
 
       <div className="field">
         <span>环境</span>
@@ -546,6 +560,7 @@ export function RunPanel({
           disabled={running || !collectionId}
           onClick={() => void start()}
         >
+          <Play size={13} strokeWidth={2} aria-hidden="true" />
           开始运行
         </button>
         {running && (
@@ -555,6 +570,7 @@ export function RunPanel({
             disabled={stopping || !runId}
             onClick={() => void stop()}
           >
+            <Square size={12} strokeWidth={2} aria-hidden="true" />
             {stopping ? "正在停止…" : "停止运行"}
           </button>
         )}
@@ -619,6 +635,7 @@ export function RunPanel({
                 disabled={exporting}
                 onClick={() => void exportReport("json")}
               >
+                <Download size={12} strokeWidth={1.85} aria-hidden="true" />
                 导出 JSON 报告
               </button>
               <button
@@ -627,6 +644,7 @@ export function RunPanel({
                 disabled={exporting}
                 onClick={() => void exportReport("text")}
               >
+                <Download size={12} strokeWidth={1.85} aria-hidden="true" />
                 导出文本报告
               </button>
             </div>

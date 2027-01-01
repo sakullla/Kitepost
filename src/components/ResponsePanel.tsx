@@ -1,6 +1,19 @@
 import { StateEffect, StateField } from "@codemirror/state";
 import { Decoration, EditorView, type DecorationSet } from "@codemirror/view";
 import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  ChevronDown,
+  ChevronUp,
+  Copy,
+  Download,
+  Filter,
+  GitCompareArrows,
+  Maximize2,
+  Minimize2,
+  Search,
+  Square,
+  X,
+} from "lucide-react";
 
 import type { Backend } from "../backend";
 import {
@@ -21,22 +34,35 @@ import {
   statusCodeClass,
   suggestResponseFileName,
 } from "../lib";
+import type { ResponseSnapshot } from "../state/workbench";
 import type {
   AssertionResult,
+  Environment,
   KitepostError,
   ParsedSetCookie,
   RequestResultDto,
   ResponsePayload,
 } from "../types";
+import { evaluateJsonPath } from "../utils/jsonPath";
 import {
   CodeEditor,
   languageFromContentType,
   type CodeEditorHandle,
   type CodeLanguage,
 } from "./CodeEditor";
+import { JsonInspectorTree } from "./JsonInspectorTree";
+import { RequestTimelineView } from "./RequestTimelineView";
+import { ResponseDiffView } from "./ResponseDiffView";
 
-type ResponseTab = "body" | "headers" | "cookies" | "assertions" | "diagnostics" | "request";
-type BodyViewMode = "formatted" | "raw" | "preview";
+type ResponseTab =
+  | "body"
+  | "headers"
+  | "cookies"
+  | "assertions"
+  | "diagnostics"
+  | "timeline"
+  | "diff";
+type BodyViewMode = "formatted" | "tree" | "raw" | "preview";
 type AssertionFilter = "all" | "failed";
 
 const setResponseMatchEffect = StateEffect.define<{ from: number; to: number } | null>();
@@ -154,25 +180,47 @@ function ErrorBanner({ error }: { error: KitepostError }) {
   );
 }
 
-function resolveAvailableBodyViews(response: ResponsePayload, effectiveRawText: string): {
+function resolveAvailableBodyViews(
+  response: ResponsePayload,
+  effectiveRawText: string,
+): {
   modes: BodyViewMode[];
   defaultMode: BodyViewMode;
   hasJson: boolean;
+  parsedJson: unknown;
   isImage: boolean;
   isHtml: boolean;
 } {
   const isImage = Boolean(response.image_data_url) || isImageContentType(response.content_type);
   const isHtml = isHtmlContentType(response.content_type);
-  let hasJson = response.body_json !== undefined && response.body_json !== null;
-  if (!hasJson && !isImage && !isHtml && effectiveRawText) {
-    const lang = languageFromContentType(response.content_type);
-    if (lang === "json") {
-      try {
-        JSON.parse(effectiveRawText);
+  let hasJson = false;
+  let parsedJson: unknown = undefined;
+
+  if (!isImage && !isHtml) {
+    if (effectiveRawText.trim()) {
+      const lang = languageFromContentType(response.content_type);
+      if (
+        response.body_json !== undefined &&
+        response.body_json !== null &&
+        effectiveRawText === response.body_text
+      ) {
         hasJson = true;
-      } catch {
-        hasJson = false;
+        parsedJson = response.body_json;
+      } else if (
+        lang === "json" ||
+        effectiveRawText.trimStart().startsWith("{") ||
+        effectiveRawText.trimStart().startsWith("[")
+      ) {
+        try {
+          parsedJson = JSON.parse(effectiveRawText);
+          hasJson = true;
+        } catch {
+          hasJson = false;
+        }
       }
+    } else if (response.body_json !== undefined && response.body_json !== null) {
+      hasJson = true;
+      parsedJson = response.body_json;
     }
   }
 
@@ -181,6 +229,7 @@ function resolveAvailableBodyViews(response: ResponsePayload, effectiveRawText: 
       modes: ["preview", "raw"],
       defaultMode: "preview",
       hasJson: false,
+      parsedJson: undefined,
       isImage: true,
       isHtml: false,
     };
@@ -190,15 +239,17 @@ function resolveAvailableBodyViews(response: ResponsePayload, effectiveRawText: 
       modes: ["raw", "preview"],
       defaultMode: "raw",
       hasJson: false,
+      parsedJson: undefined,
       isImage: false,
       isHtml: true,
     };
   }
   if (hasJson) {
     return {
-      modes: ["formatted", "raw"],
+      modes: ["formatted", "tree", "raw"],
       defaultMode: "formatted",
       hasJson: true,
+      parsedJson,
       isImage: false,
       isHtml: false,
     };
@@ -207,6 +258,7 @@ function resolveAvailableBodyViews(response: ResponsePayload, effectiveRawText: 
     modes: ["raw"],
     defaultMode: "raw",
     hasJson: false,
+    parsedJson: undefined,
     isImage: false,
     isHtml: false,
   };
@@ -225,6 +277,12 @@ function ResponseBodyView({
   canLoadFullText,
   canSaveFile,
   onActiveTextChange,
+  environments,
+  activeEnvironmentId,
+  onExtractVariable,
+  onGenerateAssertion,
+  onOpenEnvironments,
+  onNotify,
 }: {
   response: ResponsePayload;
   effectiveRawText: string;
@@ -238,6 +296,16 @@ function ResponseBodyView({
   canLoadFullText: boolean;
   canSaveFile: boolean;
   onActiveTextChange: (text: string) => void;
+  environments?: Environment[];
+  activeEnvironmentId?: string | null;
+  onExtractVariable?: (
+    varName: string,
+    value: string,
+    options: { secret: boolean; environmentId?: string | null },
+  ) => Promise<boolean> | boolean | void;
+  onGenerateAssertion?: (jsonPath: string, value: unknown) => void;
+  onOpenEnvironments?: () => void;
+  onNotify?: (kind: "info" | "success" | "error", message: string) => void;
 }) {
   const viewInfo = useMemo(
     () => resolveAvailableBodyViews(response, effectiveRawText),
@@ -246,28 +314,65 @@ function ResponseBodyView({
   const [view, setView] = useState<BodyViewMode>(viewInfo.defaultMode);
   const [query, setQuery] = useState("");
   const [index, setIndex] = useState(0);
+  const [jsonPathExpr, setJsonPathExpr] = useState("");
   const searchRef = useRef<HTMLInputElement>(null);
   const editorRef = useRef<CodeEditorHandle>(null);
 
   useEffect(() => {
     setView(viewInfo.defaultMode);
     setIndex(0);
+    setJsonPathExpr("");
   }, [response.response_id, viewInfo.defaultMode]);
+
+  const jsonPathState = useMemo(() => {
+    const trimmed = jsonPathExpr.trim();
+    if (!viewInfo.hasJson || !trimmed) {
+      return null;
+    }
+    return evaluateJsonPath(viewInfo.parsedJson, trimmed);
+  }, [jsonPathExpr, viewInfo.hasJson, viewInfo.parsedJson]);
 
   const formatted = useMemo(() => {
     if (!viewInfo.hasJson) return effectiveRawText;
+    if (jsonPathState && jsonPathState.ok) {
+      const output =
+        !jsonPathState.isMultiSelector && jsonPathState.values.length === 1
+          ? jsonPathState.values[0]
+          : jsonPathState.values;
+      try {
+        return JSON.stringify(output, null, 2);
+      } catch {
+        return effectiveRawText;
+      }
+    }
     try {
       return formatJsonText(effectiveRawText);
     } catch {
       return effectiveRawText;
     }
-  }, [viewInfo.hasJson, effectiveRawText]);
+  }, [effectiveRawText, jsonPathState, viewInfo.hasJson]);
 
-  const text = view === "formatted" ? formatted : effectiveRawText;
+  const rawDisplayText = useMemo(() => {
+    if (viewInfo.hasJson && jsonPathState && jsonPathState.ok) {
+      const output =
+        !jsonPathState.isMultiSelector && jsonPathState.values.length === 1
+          ? jsonPathState.values[0]
+          : jsonPathState.values;
+      try {
+        return JSON.stringify(output);
+      } catch {
+        return effectiveRawText;
+      }
+    }
+    return effectiveRawText;
+  }, [effectiveRawText, jsonPathState, viewInfo.hasJson]);
+
+  const text = view === "formatted" ? formatted : rawDisplayText;
+  const usesCodeEditor = view === "formatted" || view === "raw";
 
   useEffect(() => {
-    onActiveTextChange(text);
-  }, [onActiveTextChange, text]);
+    onActiveTextChange(view === "tree" ? formatted : text);
+  }, [formatted, onActiveTextChange, text, view]);
 
   const language = useMemo<CodeLanguage>(() => {
     if (viewInfo.hasJson) return "json";
@@ -277,7 +382,7 @@ function ResponseBodyView({
 
   const positions = useMemo(() => {
     const offsets: number[] = [];
-    if (!query || view === "preview") return offsets;
+    if (!query || !usesCodeEditor) return offsets;
     const literal = query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     const pattern = new RegExp(literal, "gi");
     let hit: RegExpExecArray | null;
@@ -285,15 +390,14 @@ function ResponseBodyView({
       offsets.push(hit.index);
     }
     return offsets;
-  }, [query, text, view]);
+  }, [query, text, usesCodeEditor]);
 
   const safeIndex = positions.length > 0 ? Math.min(index, positions.length - 1) : 0;
   const start = positions[safeIndex];
 
   // Attach data-testid="response-body" onto CodeMirror contentDOM and keep match highlight synced.
-  // Use useEffect (not useLayoutEffect) so CodeEditor's child mount useEffect runs first.
   useEffect(() => {
-    if (view === "preview") return;
+    if (!usesCodeEditor) return;
     const cmView = editorRef.current?.getView();
     if (!cmView) return;
 
@@ -318,7 +422,7 @@ function ResponseBodyView({
         effects: setResponseMatchEffect.of(null),
       });
     }
-  }, [query.length, start, text, view]);
+  }, [query.length, start, text, usesCodeEditor]);
 
   useEffect(() => {
     const find = (event: KeyboardEvent) => {
@@ -378,6 +482,19 @@ function ResponseBodyView({
                   格式化
                 </button>
               )}
+              {viewInfo.modes.includes("tree") && (
+                <button
+                  type="button"
+                  className={`toggle-button ${view === "tree" ? "active" : ""}`}
+                  aria-pressed={view === "tree"}
+                  onClick={() => {
+                    setView("tree");
+                    setIndex(0);
+                  }}
+                >
+                  树形
+                </button>
+              )}
               {viewInfo.modes.includes("raw") && (
                 <button
                   type="button"
@@ -407,7 +524,7 @@ function ResponseBodyView({
             </div>
           )}
 
-          {view !== "preview" && (
+          {usesCodeEditor && (
             <button
               type="button"
               className={`secondary-button small${wrap ? " active-toggle" : ""}`}
@@ -426,8 +543,74 @@ function ResponseBodyView({
         )}
       </div>
 
+      {viewInfo.hasJson && (
+        <div className="jsonpath-filter-bar" data-testid="jsonpath-filter-bar">
+          <div className="jsonpath-input-wrap">
+            <Filter size={13} strokeWidth={1.85} className="jsonpath-icon" aria-hidden="true" />
+            <input
+              type="text"
+              className="jsonpath-input"
+              aria-label="JSONPath 过滤"
+              placeholder="JSONPath 实时过滤，例如 $.items[*].id 或 $.data.token"
+              spellCheck={false}
+              value={jsonPathExpr}
+              onChange={(event) => {
+                setJsonPathExpr(event.target.value);
+                setIndex(0);
+              }}
+              onKeyDown={(event) => {
+                if (event.key === "Escape" && jsonPathExpr) {
+                  event.preventDefault();
+                  setJsonPathExpr("");
+                }
+              }}
+            />
+            {jsonPathExpr && (
+              <button
+                type="button"
+                className="icon-ghost-button jsonpath-clear-btn"
+                aria-label="清空 JSONPath"
+                title="清空过滤恢复完整正文"
+                onClick={() => {
+                  setJsonPathExpr("");
+                  setIndex(0);
+                }}
+              >
+                <X size={13} strokeWidth={2} aria-hidden="true" />
+              </button>
+            )}
+          </div>
+
+          {jsonPathState && jsonPathState.ok && (
+            <span
+              className={`meta-chip jsonpath-match-badge ${
+                jsonPathState.matches.length > 0 ? "ok" : "warn"
+              }`}
+              data-testid="jsonpath-match-count"
+              aria-live="polite"
+            >
+              命中 {jsonPathState.matches.length} 项
+            </span>
+          )}
+
+          {jsonPathState && !jsonPathState.ok && (
+            <span
+              className="jsonpath-error-hint"
+              data-testid="jsonpath-error"
+              role="status"
+            >
+              {jsonPathState.error}
+            </span>
+          )}
+        </div>
+      )}
+
       {showTruncatedBanner && (
-        <div className="banner warning response-truncated-banner" data-testid="response-truncated-banner" role="status">
+        <div
+          className="banner warning response-truncated-banner"
+          data-testid="response-truncated-banner"
+          role="status"
+        >
           <div className="response-banner-text">
             <strong>大响应安全预览（总计 {formatBytes(response.body_len)}）</strong>
             <span>默认仅展示前段内容以防界面卡顿，您可以按需加载完整文本或直接保存原始文件。</span>
@@ -472,8 +655,9 @@ function ResponseBodyView({
         </div>
       )}
 
-      {view !== "preview" && (
+      {usesCodeEditor && (
         <div className="response-search">
+          <Search size={13} strokeWidth={1.85} className="response-search-icon" aria-hidden="true" />
           <input
             ref={searchRef}
             type="search"
@@ -507,7 +691,7 @@ function ResponseBodyView({
                 aria-label="上一个匹配"
                 onClick={() => step(-1)}
               >
-                ↑
+                <ChevronUp size={13} strokeWidth={2} aria-hidden="true" />
               </button>
               <button
                 type="button"
@@ -515,7 +699,7 @@ function ResponseBodyView({
                 aria-label="下一个匹配"
                 onClick={() => step(1)}
               >
-                ↓
+                <ChevronDown size={13} strokeWidth={2} aria-hidden="true" />
               </button>
             </>
           )}
@@ -555,15 +739,28 @@ function ResponseBodyView({
         </div>
       )}
 
-      {view !== "preview" && (
+      {view === "tree" && viewInfo.hasJson && (
+        <JsonInspectorTree
+          data={viewInfo.parsedJson}
+          filteredMatches={jsonPathState && jsonPathState.ok ? jsonPathState.matches : null}
+          environments={environments}
+          activeEnvironmentId={activeEnvironmentId}
+          onExtractVariable={onExtractVariable}
+          onGenerateAssertion={onGenerateAssertion}
+          onOpenEnvironments={onOpenEnvironments}
+          onNotify={onNotify}
+        />
+      )}
+
+      {usesCodeEditor && (
         <CodeEditor
           ref={editorRef}
           value={text}
           language={language}
           readOnly
           lineWrap={wrap}
-          minHeight={220}
-          maxHeight={560}
+          fillHeight
+          minHeight={200}
           ariaLabel="响应正文内容"
           dataTestId="response-body-editor"
           className="response-code-editor"
@@ -749,67 +946,6 @@ function ResponseCookiesView({
   );
 }
 
-function SentRequestDetailsView({ result }: { result: RequestResultDto }) {
-  const sent = result.sent_request;
-  if (!sent) {
-    return (
-      <section className="response-section" aria-label="实际发出请求详情">
-        <p className="muted">
-          {result.request_sent
-            ? "未记录本次实际请求详情。"
-            : "请求尚未发出（可能因缺少变量、前置脚本失败或取消而中止）。"}
-        </p>
-      </section>
-    );
-  }
-
-  return (
-    <section className="response-section" aria-label="实际发出请求详情" data-testid="sent-request-details">
-      <div className="sent-request-summary">
-        <div className="sent-request-line">
-          <span className={`method-tag method-${sent.method.toLowerCase()}`}>{sent.method}</span>
-          <code className="sent-request-url">{sent.url}</code>
-        </div>
-        <div className="button-row">
-          <span className="meta-chip">
-            {sent.follow_redirects ? "已开启跟随重定向" : "未跟随重定向"}
-          </span>
-          {sent.tls_verification_skipped ? (
-            <span className="badge warn" data-testid="sent-request-tls-warning">
-              已跳过 TLS 证书校验
-            </span>
-          ) : (
-            <span className="meta-chip">严格 TLS 证书校验</span>
-          )}
-        </div>
-      </div>
-
-      <h4>实际发送请求头（{sent.headers.length}）</h4>
-      <p className="hint">所有敏感凭据与标记为敏感的字段均已由核心脱敏器处理。</p>
-      {sent.headers.length === 0 ? (
-        <p className="muted">无自定义请求头</p>
-      ) : (
-        <table className="headers-table">
-          <thead>
-            <tr>
-              <th>名称</th>
-              <th>值（已脱敏）</th>
-            </tr>
-          </thead>
-          <tbody>
-            {sent.headers.map(([name, value], index) => (
-              <tr key={`${name}-${index}`}>
-                <th>{name}</th>
-                <td>{value}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      )}
-    </section>
-  );
-}
-
 export interface ResponseState {
   loading: boolean;
   result: RequestResultDto | null;
@@ -819,20 +955,36 @@ export interface ResponseState {
 
 interface ResponsePanelProps {
   state: ResponseState;
+  responseHistory?: ResponseSnapshot[];
   onCancel: () => void;
   backend?: Backend;
   responseWrap?: boolean;
   onToggleWrap?: (wrap: boolean) => void;
   onOpenCookieManager?: () => void;
+  environments?: Environment[];
+  activeEnvironmentId?: string | null;
+  onExtractVariable?: (
+    varName: string,
+    value: string,
+    options: { secret: boolean; environmentId?: string | null },
+  ) => Promise<boolean> | boolean | void;
+  onGenerateAssertion?: (jsonPath: string, value: unknown) => void;
+  onOpenEnvironments?: () => void;
 }
 
 export function ResponsePanel({
   state,
+  responseHistory = [],
   onCancel,
   backend,
   responseWrap,
   onToggleWrap,
   onOpenCookieManager,
+  environments = [],
+  activeEnvironmentId = null,
+  onExtractVariable,
+  onGenerateAssertion,
+  onOpenEnvironments,
 }: ResponsePanelProps) {
   const { loading, result, error, locallyCancelled } = state;
 
@@ -840,7 +992,7 @@ export function ResponsePanel({
   const [assertionFilter, setAssertionFilter] = useState<AssertionFilter>("all");
   const [expanded, setExpanded] = useState(false);
   const [localWrap, setLocalWrap] = useState(responseWrap ?? true);
-  const [actionMessage, setActionMessage] = useState<{ kind: "info" | "error"; text: string } | null>(null);
+  const [actionMessage, setActionMessage] = useState<{ kind: "info" | "success" | "error"; text: string } | null>(null);
   const [fullTextState, setFullTextState] = useState<{ responseId: string; text: string } | null>(null);
   const [loadingFullText, setLoadingFullText] = useState(false);
   const [fullTextError, setFullTextError] = useState<string | null>(null);
@@ -862,7 +1014,7 @@ export function ResponsePanel({
     setFullTextError(null);
     if (!result.response && (result.error || result.script_errors.length > 0)) {
       setActiveTab("diagnostics");
-    } else {
+    } else if (activeTab !== "diff") {
       setActiveTab("body");
     }
   }, [result]);
@@ -947,6 +1099,7 @@ export function ResponsePanel({
   const assertionsFailed = assertionsTotal - assertionsPassed;
   const diagnosticsCount =
     (result?.script_errors.length ?? 0) + (result?.error ? 1 : 0);
+  const hopCount = result?.timeline?.hops?.length ?? 0;
 
   const filteredAssertions = useMemo(() => {
     if (!result) return [];
@@ -955,6 +1108,14 @@ export function ResponsePanel({
     }
     return result.assertions;
   }, [assertionFilter, result]);
+
+  const computedHeadersLen = useMemo(() => {
+    if (!response) return 0;
+    if (typeof response.headers_len === "number" && response.headers_len >= 0) {
+      return response.headers_len;
+    }
+    return response.headers.reduce((sum, [k, v]) => sum + k.length + v.length + 4, 0);
+  }, [response]);
 
   return (
     <section
@@ -967,12 +1128,18 @@ export function ResponsePanel({
         <div className="button-row">
           {loading && (
             <button type="button" className="danger-button small" onClick={onCancel}>
+              <Square size={12} strokeWidth={2} aria-hidden="true" />
               取消当前请求
             </button>
           )}
           {!loading && !locallyCancelled && response && (
             <>
-              <button type="button" className="secondary-button small" onClick={() => void handleCopyBody()}>
+              <button
+                type="button"
+                className="secondary-button small"
+                onClick={() => void handleCopyBody()}
+              >
+                <Copy size={12} strokeWidth={1.85} aria-hidden="true" />
                 复制正文
               </button>
               {backend && (
@@ -982,6 +1149,7 @@ export function ResponsePanel({
                   disabled={savingFile}
                   onClick={() => void handleSaveFile()}
                 >
+                  <Download size={12} strokeWidth={1.85} aria-hidden="true" />
                   {savingFile ? "正在保存…" : "保存为文件"}
                 </button>
               )}
@@ -991,6 +1159,11 @@ export function ResponsePanel({
                 aria-pressed={expanded}
                 onClick={() => setExpanded((v) => !v)}
               >
+                {expanded ? (
+                  <Minimize2 size={12} strokeWidth={1.85} aria-hidden="true" />
+                ) : (
+                  <Maximize2 size={12} strokeWidth={1.85} aria-hidden="true" />
+                )}
                 {expanded ? "退出全屏" : "全屏查看"}
               </button>
             </>
@@ -1000,7 +1173,9 @@ export function ResponsePanel({
 
       {actionMessage && (
         <div
-          className={`hint response-action-feedback ${actionMessage.kind === "error" ? "error-text" : ""}`}
+          className={`hint response-action-feedback ${
+            actionMessage.kind === "error" ? "error-text" : ""
+          }`}
           role={actionMessage.kind === "error" ? "alert" : "status"}
         >
           {actionMessage.text}
@@ -1054,9 +1229,16 @@ export function ResponsePanel({
                   <span
                     className="meta-chip"
                     data-testid="response-size"
-                    title={`${response.body_len} 字节`}
+                    title={`响应体 ${response.body_len} 字节 · 响应头 ${computedHeadersLen} 字节 · 总计 ${response.body_len + computedHeadersLen} 字节`}
                   >
                     大小 {formatBytes(response.body_len)}
+                  </span>
+                  <span
+                    className="meta-chip response-size-breakdown"
+                    data-testid="response-size-breakdown"
+                    title={`响应头 ${computedHeadersLen} B / 响应体 ${response.body_len} B`}
+                  >
+                    头 {formatBytes(computedHeadersLen)} / 体 {formatBytes(response.body_len)}
                   </span>
                 </>
               )}
@@ -1079,9 +1261,7 @@ export function ResponsePanel({
           {/* Subtle error alert strip when user is on another tab */}
           {activeTab !== "diagnostics" && diagnosticsCount > 0 && (
             <div className="response-inline-alert" role="status">
-              <span>
-                本次执行存在 {diagnosticsCount} 项错误或脚本异常
-              </span>
+              <span>本次执行存在 {diagnosticsCount} 项错误或脚本异常</span>
               <button
                 type="button"
                 className="link-button"
@@ -1092,7 +1272,7 @@ export function ResponsePanel({
             </div>
           )}
 
-          {/* 6-Tab Navigation */}
+          {/* 7-Tab Navigation */}
           <div className="subtabs response-tabs" role="tablist" aria-label="响应视图">
             <button
               type="button"
@@ -1154,17 +1334,32 @@ export function ResponsePanel({
             <button
               type="button"
               role="tab"
-              aria-selected={activeTab === "request"}
-              className={`subtab${activeTab === "request" ? " active" : ""}`}
-              onClick={() => setActiveTab("request")}
+              aria-selected={activeTab === "timeline"}
+              aria-label="时间线（请求详情）"
+              className={`subtab${activeTab === "timeline" ? " active" : ""}`}
+              onClick={() => setActiveTab("timeline")}
             >
-              请求详情
+              时间线
+              {hopCount > 1 && <span className="tab-count">{hopCount} 跳</span>}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === "diff"}
+              className={`subtab${activeTab === "diff" ? " active" : ""}`}
+              onClick={() => setActiveTab("diff")}
+            >
+              <GitCompareArrows size={12} strokeWidth={1.85} aria-hidden="true" />
+              对比
+              {responseHistory.length >= 2 && (
+                <span className="tab-count">{responseHistory.length}</span>
+              )}
             </button>
           </div>
 
           <div className="response-tab-body" role="tabpanel">
-            {activeTab === "body" && (
-              response ? (
+            {activeTab === "body" &&
+              (response ? (
                 <ResponseBodyView
                   response={response}
                   effectiveRawText={effectiveRawText}
@@ -1180,19 +1375,23 @@ export function ResponsePanel({
                   onActiveTextChange={(nextText) => {
                     activeTextRef.current = nextText;
                   }}
+                  environments={environments}
+                  activeEnvironmentId={activeEnvironmentId}
+                  onExtractVariable={onExtractVariable}
+                  onGenerateAssertion={onGenerateAssertion}
+                  onOpenEnvironments={onOpenEnvironments}
+                  onNotify={(kind, text) => setActionMessage({ kind, text })}
                 />
               ) : (
                 <p className="muted">本次请求未返回响应正文。</p>
-              )
-            )}
+              ))}
 
-            {activeTab === "headers" && (
-              response ? (
+            {activeTab === "headers" &&
+              (response ? (
                 <ResponseHeadersView headers={response.headers} />
               ) : (
                 <p className="muted">本次请求未返回响应头。</p>
-              )
-            )}
+              ))}
 
             {activeTab === "cookies" && (
               <ResponseCookiesView
@@ -1246,7 +1445,9 @@ export function ResponsePanel({
               </section>
             )}
 
-            {activeTab === "request" && <SentRequestDetailsView result={result} />}
+            {activeTab === "timeline" && <RequestTimelineView result={result} />}
+
+            {activeTab === "diff" && <ResponseDiffView snapshots={responseHistory} />}
           </div>
         </div>
       )}

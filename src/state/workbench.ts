@@ -6,6 +6,7 @@ import {
   findFolderInCollection,
   findRequestContext,
   findRequestInCollection,
+  formatJsonText,
   itemToFolder,
   itemToRequest,
   newId,
@@ -19,8 +20,75 @@ import type {
   HistoryEntry,
   PersistedTabRef,
   Request,
+  RequestResultDto,
   WorkspaceSession,
 } from "../types";
+
+export const MAX_RESPONSE_HISTORY = 10;
+const MAX_SNAPSHOT_BODY_CHARS = 512 * 1024;
+
+export interface ResponseSnapshot {
+  id: string;
+  sequence: number;
+  capturedAtMs: number;
+  status: number;
+  statusText: string;
+  durationMs: number;
+  bodyLen: number;
+  headersLen: number;
+  contentType?: string | null;
+  url: string;
+  bodyText: string;
+}
+
+export function createResponseSnapshot(
+  result: RequestResultDto,
+  sequence: number,
+  capturedAtMs: number = Date.now(),
+): ResponseSnapshot | null {
+  const response = result.response;
+  if (!response) return null;
+
+  let bodyText = response.body_text ?? "";
+  if (bodyText.length <= MAX_SNAPSHOT_BODY_CHARS) {
+    try {
+      if (response.body_json !== undefined && response.body_json !== null) {
+        bodyText = formatJsonText(bodyText);
+      } else if ((response.content_type ?? "").toLowerCase().includes("json") && bodyText.trim()) {
+        bodyText = formatJsonText(bodyText);
+      }
+    } catch {
+      // Keep raw body text if formatting fails.
+    }
+  } else {
+    bodyText = `${bodyText.slice(0, MAX_SNAPSHOT_BODY_CHARS)}\n…（快照已截断，仅保留前 512 KB 用于内存对比）`;
+  }
+
+  return {
+    id: response.response_id || `snap:${newId()}`,
+    sequence,
+    capturedAtMs,
+    status: response.status,
+    statusText: response.status_text,
+    durationMs: response.duration_ms,
+    bodyLen: response.body_len,
+    headersLen: response.headers_len ?? 0,
+    contentType: response.content_type ?? null,
+    url: response.url,
+    bodyText,
+  };
+}
+
+export function pushResponseSnapshot(
+  history: ResponseSnapshot[],
+  result: RequestResultDto,
+  capturedAtMs: number = Date.now(),
+): ResponseSnapshot[] {
+  const nextSeq = history.length > 0 ? history[0].sequence + 1 : 1;
+  const snapshot = createResponseSnapshot(result, nextSeq, capturedAtMs);
+  if (!snapshot) return history;
+  return [snapshot, ...history].slice(0, MAX_RESPONSE_HISTORY);
+}
 
 export const IDLE_RESPONSE: ResponseState = {
   loading: false,
@@ -41,6 +109,7 @@ export interface RequestTab {
   curlWarnings: CurlWarning[];
   curlBlocked: boolean;
   response: ResponseState;
+  responseHistory: ResponseSnapshot[];
 }
 
 export interface ContainerTab {
@@ -91,6 +160,7 @@ export function createNewRequestTab(name = "未命名请求"): RequestTab {
     curlWarnings: [],
     curlBlocked: false,
     response: IDLE_RESPONSE,
+    responseHistory: [],
   };
 }
 
@@ -112,6 +182,7 @@ export function createCollectionRequestTab(
     curlWarnings: [],
     curlBlocked: false,
     response: IDLE_RESPONSE,
+    responseHistory: [],
   };
 }
 
@@ -130,6 +201,7 @@ export function createHistoryRequestTab(entry: HistoryEntry): RequestTab {
     curlWarnings: [],
     curlBlocked: false,
     response: IDLE_RESPONSE,
+    responseHistory: [],
   };
 }
 
@@ -146,6 +218,7 @@ export function createCurlRequestTab(result: CurlImportDto): RequestTab {
     curlWarnings: result.warnings ?? [],
     curlBlocked: result.blocked || (result.warnings?.length ?? 0) > 0,
     response: IDLE_RESPONSE,
+    responseHistory: [],
   };
 }
 
@@ -368,6 +441,7 @@ export function duplicateRequestTab(state: WorkbenchState, tabId: string): Workb
     curlWarnings: [],
     curlBlocked: false,
     response: IDLE_RESPONSE,
+    responseHistory: [],
   };
 
   const nextTabs = state.tabs.slice();
