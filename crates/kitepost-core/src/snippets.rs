@@ -247,6 +247,7 @@ fn prepare_snippet(
     match &sanitized.auth {
         Auth::Inherit | Auth::None => {}
         Auth::Basic { username, password } => {
+            headers.retain(|(key, _)| !key.eq_ignore_ascii_case("authorization"));
             basic_auth = Some((username.clone(), password.clone()));
         }
         Auth::Bearer { token } => {
@@ -281,14 +282,23 @@ fn prepare_snippet(
                 headers.push(("Content-Type".to_string(), content_type.clone()));
             }
         }
-        RequestBody::Binary { content_type, .. } => {
-            if let Some(ct) = content_type {
-                if !ct.trim().is_empty() && !has_header(&headers, "content-type") {
-                    headers.push(("Content-Type".to_string(), ct.clone()));
-                }
+        RequestBody::Multipart { .. } => {
+            // Align with http::prepare_request_with_auth: drop any manual
+            // Content-Type header so each client / raw HTTP emitter generates a
+            // valid multipart/form-data header with its own boundary.
+            headers.retain(|(key, _)| !key.eq_ignore_ascii_case("content-type"));
+        }
+        RequestBody::Binary { path, content_type } => {
+            if !has_header(&headers, "content-type") {
+                let resolved_ct = content_type
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|ct| !ct.is_empty())
+                    .unwrap_or_else(|| crate::http::infer_binary_content_type(path));
+                headers.push(("Content-Type".to_string(), resolved_ct.to_string()));
             }
         }
-        RequestBody::None | RequestBody::UrlEncoded { .. } | RequestBody::Multipart { .. } => {}
+        RequestBody::None | RequestBody::UrlEncoded { .. } => {}
     }
 
     let full_url = build_full_url(&sanitized.url, &query);
@@ -412,7 +422,7 @@ fn rust_string(input: &str) -> String {
 
 fn emit_js_fetch(snippet: &PreparedSnippet) -> String {
     let mut lines: Vec<String> = Vec::new();
-    let mut headers: Vec<(String, String)> = snippet.headers.clone();
+    let headers = &snippet.headers;
 
     if let RequestBody::Binary { path, .. } = &snippet.body {
         lines.push("import { readFileSync } from \"node:fs\";".to_string());
@@ -488,8 +498,6 @@ fn emit_js_fetch(snippet: &PreparedSnippet) -> String {
     }
 
     let basic_auth_header_expr = snippet.basic_auth.as_ref().map(|(user, pass)| {
-        // Avoid duplicating Authorization if already present.
-        headers.retain(|(key, _)| !key.eq_ignore_ascii_case("authorization"));
         let creds = format!("{user}:{pass}");
         format!("`Basic ${{btoa({})}}`", js_string(&creds))
     });
@@ -506,12 +514,12 @@ fn emit_js_fetch(snippet: &PreparedSnippet) -> String {
 
     let total_headers = headers.len() + usize::from(basic_auth_header_expr.is_some());
     if total_headers > 0 {
-        if has_duplicate_header_names(&headers) {
+        if has_duplicate_header_names(headers) {
             lines.push("  headers: [".to_string());
             if let Some(auth_expr) = &basic_auth_header_expr {
                 lines.push(format!("    [\"Authorization\", {auth_expr}],"));
             }
-            for (key, value) in &headers {
+            for (key, value) in headers {
                 lines.push(format!("    [{}, {}],", js_string(key), js_string(value)));
             }
             lines.push("  ],".to_string());
@@ -520,7 +528,7 @@ fn emit_js_fetch(snippet: &PreparedSnippet) -> String {
             if let Some(auth_expr) = &basic_auth_header_expr {
                 lines.push(format!("    \"Authorization\": {auth_expr},"));
             }
-            for (key, value) in &headers {
+            for (key, value) in headers {
                 lines.push(format!("    {}: {},", js_string(key), js_string(value)));
             }
             lines.push("  },".to_string());
@@ -869,16 +877,20 @@ fn emit_rust_reqwest(snippet: &PreparedSnippet) -> String {
         }
         RequestBody::UrlEncoded { params } => {
             let enabled: Vec<&Param> = params.iter().filter(|p| p.enabled).collect();
-            lines.push("    let form = [".to_string());
-            for param in enabled {
-                lines.push(format!(
-                    "        ({}, {}),",
-                    rust_string(&param.key),
-                    rust_string(&param.value)
-                ));
+            if enabled.is_empty() {
+                lines.push("    let form: &[(&str, &str)] = &[];".to_string());
+            } else {
+                lines.push("    let form: &[(&str, &str)] = &[".to_string());
+                for param in enabled {
+                    lines.push(format!(
+                        "        ({}, {}),",
+                        rust_string(&param.key),
+                        rust_string(&param.value)
+                    ));
+                }
+                lines.push("    ];".to_string());
             }
-            lines.push("    ];".to_string());
-            body_chain = Some("        .form(&form)".to_string());
+            body_chain = Some("        .form(form)".to_string());
         }
         RequestBody::Multipart { parts } => {
             let enabled: Vec<&FormPart> = parts.iter().filter(|p| p.is_enabled()).collect();
@@ -973,67 +985,80 @@ fn sanitize_http_line(text: &str) -> String {
     text.replace(['\r', '\n'], " ")
 }
 
+fn strip_userinfo(authority: &str) -> &str {
+    authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host)
+}
+
+fn split_authority_and_target(after_scheme: &str) -> (Option<String>, String) {
+    let slash_idx = after_scheme.find('/');
+    let query_idx = after_scheme.find('?');
+    let (authority, target) = match (slash_idx, query_idx) {
+        (Some(s), Some(q)) if q < s => (&after_scheme[..q], format!("/{}", &after_scheme[q..])),
+        (Some(s), _) => (&after_scheme[..s], after_scheme[s..].to_string()),
+        (None, Some(q)) => (&after_scheme[..q], format!("/{}", &after_scheme[q..])),
+        (None, None) => (after_scheme, "/".to_string()),
+    };
+    let host = strip_userinfo(authority);
+    ((!host.is_empty()).then(|| host.to_string()), target)
+}
+
 fn split_http_host_and_target(raw_url: &str) -> (Option<String>, String) {
     let trimmed = raw_url.trim();
-    if let Ok(parsed) = Url::parse(trimmed) {
-        let host = parsed.host_str().map(|h| match parsed.port() {
-            Some(port) => format!("{h}:{port}"),
-            None => h.to_string(),
-        });
-        let mut target = parsed.path().to_string();
-        if target.is_empty() {
-            target.push('/');
-        }
-        if let Some(query) = parsed.query() {
-            target.push('?');
-            target.push_str(query);
-        }
-        return (host, target);
-    }
+    let without_fragment = trimmed
+        .split_once('#')
+        .map_or(trimmed, |(before, _)| before);
 
-    // Handle template URLs such as `{{baseUrl}}/items?a=1` gracefully.
-    if let Some(after_scheme) = trimmed.split_once("://").map(|(_, rest)| rest) {
-        if let Some((authority, rest)) = after_scheme.split_once('/') {
-            return (
-                (!authority.is_empty()).then(|| authority.to_string()),
-                format!("/{rest}"),
-            );
-        }
-        if let Some((authority, query)) = after_scheme.split_once('?') {
-            return (
-                (!authority.is_empty()).then(|| authority.to_string()),
-                format!("/?{query}"),
-            );
-        }
-        return (
-            (!after_scheme.is_empty()).then(|| after_scheme.to_string()),
-            "/".to_string(),
-        );
-    }
-
-    if trimmed.starts_with("{{") {
-        if let Some(close_idx) = trimmed.find("}}") {
-            let var_host = &trimmed[..close_idx + 2];
-            let rest = &trimmed[close_idx + 2..];
-            let target = if rest.is_empty() {
-                "/".to_string()
-            } else if rest.starts_with('/') {
-                rest.to_string()
-            } else if rest.starts_with('?') {
-                format!("/{rest}")
-            } else {
-                format!("/{rest}")
-            };
-            return (Some(var_host.to_string()), target);
+    if !without_fragment.contains("{{") {
+        if let Ok(parsed) = Url::parse(without_fragment) {
+            let host = parsed.host_str().map(|h| match parsed.port() {
+                Some(port) => format!("{h}:{port}"),
+                None => h.to_string(),
+            });
+            let mut target = parsed.path().to_string();
+            if target.is_empty() {
+                target.push('/');
+            }
+            if let Some(query) = parsed.query() {
+                target.push('?');
+                target.push_str(query);
+            }
+            return (host, target);
         }
     }
 
-    let target = if trimmed.is_empty() {
+    // Handle template URLs (such as `https://api.example.com/users/{{id}}` or
+    // `https://user:pass@{{host}}/items?a=1`) without percent-encoding `{{...}}`
+    // and without leaking userinfo into the Host header.
+    if let Some((scheme, after_scheme)) = without_fragment.split_once("://") {
+        if !scheme.is_empty() && !scheme.contains(['/', '?', '#', ' ', '@']) {
+            return split_authority_and_target(after_scheme);
+        }
+    }
+
+    if without_fragment.starts_with("{{") {
+        if let Some(close_idx) = without_fragment.find("}}") {
+            let after_var = &without_fragment[close_idx + 2..];
+            if after_var.is_empty()
+                || after_var.starts_with('/')
+                || after_var.starts_with('?')
+                || after_var.starts_with(':')
+                || after_var.starts_with('@')
+            {
+                return split_authority_and_target(without_fragment);
+            }
+            let var_host = &without_fragment[..close_idx + 2];
+            return (Some(var_host.to_string()), format!("/{after_var}"));
+        }
+    }
+
+    let target = if without_fragment.is_empty() {
         "/".to_string()
-    } else if trimmed.starts_with('/') {
-        trimmed.to_string()
+    } else if without_fragment.starts_with('/') {
+        without_fragment.to_string()
     } else {
-        format!("/{trimmed}")
+        format!("/{without_fragment}")
     };
     (None, target)
 }
@@ -1069,9 +1094,6 @@ fn emit_http_raw(snippet: &PreparedSnippet) -> String {
     }
 
     for (key, value) in &snippet.headers {
-        if snippet.basic_auth.is_some() && key.eq_ignore_ascii_case("authorization") {
-            continue;
-        }
         headers.push((sanitize_http_line(key), sanitize_http_line(value)));
     }
 
@@ -1145,7 +1167,7 @@ fn emit_http_raw(snippet: &PreparedSnippet) -> String {
             if !has_header(&headers, "content-type") {
                 headers.push((
                     "Content-Type".to_string(),
-                    "application/octet-stream".to_string(),
+                    crate::http::infer_binary_content_type(path).to_string(),
                 ));
             }
             Some(format!("<binary file: {path}>"))

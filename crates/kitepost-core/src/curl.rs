@@ -1265,6 +1265,10 @@ pub fn export_curl_with_context(
             data_args.push(posix_quote(&pairs.join("&")));
         }
         RequestBody::Multipart { parts } => {
+            // Match http::prepare_request_with_auth: drop any manual
+            // Content-Type header so curl emits a valid multipart/form-data
+            // boundary via -F/--form-string.
+            headers.retain(|(key, _)| !key.eq_ignore_ascii_case("content-type"));
             for part in parts.iter().filter(|part| part.is_enabled()) {
                 match part {
                     FormPart::Field { key, value, .. } => {
@@ -1300,10 +1304,13 @@ pub fn export_curl_with_context(
             }
         }
         RequestBody::Binary { path, content_type } => {
-            if let Some(content_type) = content_type {
-                if !content_type.trim().is_empty() && !has_explicit_content_type {
-                    body_headers.push(("Content-Type".to_string(), content_type.clone()));
-                }
+            if !has_explicit_content_type {
+                let resolved_ct = content_type
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|ct| !ct.is_empty())
+                    .unwrap_or_else(|| crate::http::infer_binary_content_type(path));
+                body_headers.push(("Content-Type".to_string(), resolved_ct.to_string()));
             }
             data_args.push("--data-binary".to_string());
             data_args.push(posix_quote(&format!("@{path}")));

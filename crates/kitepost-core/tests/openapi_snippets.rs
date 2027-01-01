@@ -1102,3 +1102,438 @@ fn snippet_target_parsing_and_metadata_cover_all_six_languages() {
     );
     assert!("ruby".parse::<SnippetTarget>().is_err());
 }
+
+#[test]
+fn snippets_preserve_path_templates_on_concrete_hosts_and_strip_userinfo_in_http_raw() {
+    let redactor = Redactor::new();
+
+    // 1. Concrete host with path template + query template across all 6 targets.
+    let mut req = Request::new(
+        "Get User",
+        HttpMethod::Get,
+        "https://api.example.com/users/{{userId}}",
+    );
+    req.query = vec![Param::new("role", "{{role}}")];
+
+    for target in SnippetTarget::ALL {
+        let snippet = generate_snippet(
+            &req,
+            &Auth::None,
+            &redactor,
+            target,
+            SnippetOptions::default(),
+        );
+        assert!(
+            snippet.contains("/users/{{userId}}?role={{role}}"),
+            "target {target} failed to preserve path/query template:\n{snippet}"
+        );
+        assert!(
+            !snippet.contains("%7B%7B") && !snippet.contains("%7D%7D"),
+            "target {target} percent-encoded template braces:\n{snippet}"
+        );
+    }
+
+    let raw = generate_snippet(
+        &req,
+        &Auth::None,
+        &redactor,
+        SnippetTarget::HttpRaw,
+        SnippetOptions::default(),
+    );
+    assert!(
+        raw.starts_with("GET /users/{{userId}}?role={{role}} HTTP/1.1\r\n"),
+        "unexpected HTTP raw request line:\n{raw}"
+    );
+    assert!(
+        raw.contains("\r\nHost: api.example.com"),
+        "missing Host header:\n{raw}"
+    );
+
+    // 2. Concrete host with port, path template, and fragment stripped in HttpRaw.
+    let req_port = Request::new(
+        "Echo",
+        HttpMethod::Get,
+        "http://127.0.0.1:8787/echo/{{path}}#section",
+    );
+    let raw_port = generate_snippet(
+        &req_port,
+        &Auth::None,
+        &redactor,
+        SnippetTarget::HttpRaw,
+        SnippetOptions::default(),
+    );
+    assert!(
+        raw_port.starts_with("GET /echo/{{path}} HTTP/1.1\r\n"),
+        "{raw_port}"
+    );
+    assert!(raw_port.contains("\r\nHost: 127.0.0.1:8787"), "{raw_port}");
+    assert!(!raw_port.contains("#section"), "{raw_port}");
+
+    // 3. Query delimiter appearing before slash on concrete host with template.
+    let req_query_first = Request::new(
+        "Query First",
+        HttpMethod::Get,
+        "https://api.example.com?next=/a/{{id}}",
+    );
+    let raw_query_first = generate_snippet(
+        &req_query_first,
+        &Auth::None,
+        &redactor,
+        SnippetTarget::HttpRaw,
+        SnippetOptions::default(),
+    );
+    assert!(
+        raw_query_first.starts_with("GET /?next=/a/{{id}} HTTP/1.1\r\n"),
+        "{raw_query_first}"
+    );
+    assert!(
+        raw_query_first.contains("\r\nHost: api.example.com"),
+        "{raw_query_first}"
+    );
+
+    // 4. Template host with userinfo must never leak credentials into Host header.
+    let req_userinfo_tpl = Request::new(
+        "Userinfo Tpl",
+        HttpMethod::Get,
+        "https://alice:topsecret@{{host}}:8443/v1/{{resource}}",
+    );
+    let raw_userinfo_tpl = generate_snippet(
+        &req_userinfo_tpl,
+        &Auth::None,
+        &redactor,
+        SnippetTarget::HttpRaw,
+        SnippetOptions {
+            redact_secrets: false,
+        },
+    );
+    assert!(
+        raw_userinfo_tpl.starts_with("GET /v1/{{resource}} HTTP/1.1\r\n"),
+        "{raw_userinfo_tpl}"
+    );
+    assert!(
+        raw_userinfo_tpl.contains("\r\nHost: {{host}}:8443"),
+        "{raw_userinfo_tpl}"
+    );
+    assert!(!raw_userinfo_tpl.contains("alice"), "{raw_userinfo_tpl}");
+    assert!(
+        !raw_userinfo_tpl.contains("topsecret"),
+        "{raw_userinfo_tpl}"
+    );
+
+    // 5. Concrete host with userinfo + path template also strips userinfo from Host.
+    let req_userinfo_concrete = Request::new(
+        "Userinfo Concrete",
+        HttpMethod::Get,
+        "https://alice:topsecret@api.example.com/users/{{userId}}",
+    );
+    let raw_userinfo_concrete = generate_snippet(
+        &req_userinfo_concrete,
+        &Auth::None,
+        &redactor,
+        SnippetTarget::HttpRaw,
+        SnippetOptions {
+            redact_secrets: false,
+        },
+    );
+    assert!(
+        raw_userinfo_concrete.starts_with("GET /users/{{userId}} HTTP/1.1\r\n"),
+        "{raw_userinfo_concrete}"
+    );
+    assert!(
+        raw_userinfo_concrete.contains("\r\nHost: api.example.com"),
+        "{raw_userinfo_concrete}"
+    );
+    assert!(
+        !raw_userinfo_concrete.contains("topsecret"),
+        "{raw_userinfo_concrete}"
+    );
+
+    // 6. Template baseUrl with embedded `https://` in query must not mis-split scheme.
+    let req_nested_scheme = Request::new(
+        "Nested Scheme",
+        HttpMethod::Get,
+        "{{baseUrl}}/callback?next=https://other.example.com/done",
+    );
+    let raw_nested = generate_snippet(
+        &req_nested_scheme,
+        &Auth::None,
+        &redactor,
+        SnippetTarget::HttpRaw,
+        SnippetOptions::default(),
+    );
+    assert!(
+        raw_nested.starts_with("GET /callback?next=https://other.example.com/done HTTP/1.1\r\n"),
+        "{raw_nested}"
+    );
+    assert!(raw_nested.contains("\r\nHost: {{baseUrl}}"), "{raw_nested}");
+}
+
+#[test]
+fn snippets_normalize_basic_auth_and_multipart_headers_like_core_http() {
+    let redactor = Redactor::new();
+
+    // 1. Auth::Basic must replace/remove any stale Authorization headers across all 6 targets.
+    let mut basic_req = Request::new(
+        "Basic Override",
+        HttpMethod::Get,
+        "https://api.example.com/me",
+    );
+    basic_req.headers = vec![
+        Param::new("Authorization", "Bearer STALE_HEADER_TOKEN"),
+        Param::new("authorization", "Custom STALE_SECOND_TOKEN"),
+        Param::new("X-Trace", "trace-1"),
+    ];
+    let basic_auth = Auth::Basic {
+        username: "alice".to_string(),
+        password: "BASIC_REAL_PASSWORD".to_string(),
+    };
+
+    for target in SnippetTarget::ALL {
+        let code = generate_snippet(
+            &basic_req,
+            &basic_auth,
+            &redactor,
+            target,
+            SnippetOptions {
+                redact_secrets: false,
+            },
+        );
+        assert!(
+            !code.contains("STALE_HEADER_TOKEN") && !code.contains("STALE_SECOND_TOKEN"),
+            "target {target} leaked stale Authorization header:\n{code}"
+        );
+        assert!(code.contains("X-Trace"), "target {target}:\n{code}");
+
+        match target {
+            SnippetTarget::Curl => {
+                assert!(code.contains("-u alice:BASIC_REAL_PASSWORD"), "{code}");
+                assert!(!code.contains("Authorization"), "{code}");
+            }
+            SnippetTarget::JsFetch => {
+                assert_eq!(code.matches("\"Authorization\"").count(), 1, "{code}");
+                assert!(
+                    code.contains("btoa(\"alice:BASIC_REAL_PASSWORD\")"),
+                    "{code}"
+                );
+            }
+            SnippetTarget::PythonRequests => {
+                assert!(
+                    code.contains("auth = (\"alice\", \"BASIC_REAL_PASSWORD\")"),
+                    "{code}"
+                );
+                assert!(!code.contains("Authorization"), "{code}");
+            }
+            SnippetTarget::GoNetHttp => {
+                assert!(
+                    code.contains("req.SetBasicAuth(\"alice\", \"BASIC_REAL_PASSWORD\")"),
+                    "{code}"
+                );
+                assert!(!code.contains("Authorization"), "{code}");
+            }
+            SnippetTarget::RustReqwest => {
+                assert!(
+                    code.contains(".basic_auth(\"alice\", Some(\"BASIC_REAL_PASSWORD\"))"),
+                    "{code}"
+                );
+                assert!(!code.contains("Authorization"), "{code}");
+            }
+            SnippetTarget::HttpRaw => {
+                assert_eq!(code.matches("Authorization:").count(), 1, "{code}");
+            }
+        }
+    }
+
+    // 2. RequestBody::Multipart must drop manual Content-Type headers across all 6 targets.
+    let mut mp_req = Request::new(
+        "Multipart",
+        HttpMethod::Post,
+        "https://api.example.com/upload",
+    );
+    mp_req.headers = vec![
+        Param::new("Content-Type", "multipart/form-data"),
+        Param::new("content-type", "application/json"),
+        Param::new("X-Upload", "yes"),
+    ];
+    mp_req.body = RequestBody::Multipart {
+        parts: vec![
+            FormPart::field("name", "report"),
+            FormPart::File {
+                key: "file".to_string(),
+                path: "/tmp/report.pdf".to_string(),
+                enabled: true,
+                content_type: Some("application/pdf".to_string()),
+            },
+        ],
+    };
+
+    for target in SnippetTarget::ALL {
+        let code = generate_snippet(
+            &mp_req,
+            &Auth::None,
+            &redactor,
+            target,
+            SnippetOptions::default(),
+        );
+        assert!(code.contains("X-Upload"), "target {target}:\n{code}");
+        assert!(
+            !code.contains("application/json"),
+            "target {target} retained stale manual Content-Type:\n{code}"
+        );
+
+        match target {
+            SnippetTarget::Curl
+            | SnippetTarget::JsFetch
+            | SnippetTarget::PythonRequests
+            | SnippetTarget::RustReqwest => {
+                assert!(
+                    !code.to_ascii_lowercase().contains("content-type"),
+                    "target {target} should not emit manual Content-Type for multipart:\n{code}"
+                );
+            }
+            SnippetTarget::GoNetHttp => {
+                assert!(
+                    code.contains("req.Header.Set(\"Content-Type\", writer.FormDataContentType())"),
+                    "Go snippet missing writer.FormDataContentType():\n{code}"
+                );
+                assert_eq!(
+                    code.to_ascii_lowercase().matches("content-type").count(),
+                    1,
+                    "{code}"
+                );
+            }
+            SnippetTarget::HttpRaw => {
+                assert!(
+                    code.contains(
+                        "Content-Type: multipart/form-data; boundary=----KitepostBoundary"
+                    ),
+                    "HTTP raw snippet missing multipart boundary header:\n{code}"
+                );
+                assert!(
+                    !code.contains("Content-Type: multipart/form-data\r\n"),
+                    "HTTP raw snippet kept boundary-less manual Content-Type:\n{code}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn snippets_handle_empty_urlencoded_rust_type_and_infer_binary_content_type() {
+    let redactor = Redactor::new();
+
+    // 1. Empty enabled UrlEncoded params produce compilable Rust with explicit slice type.
+    let mut empty_form = Request::new(
+        "Empty Form",
+        HttpMethod::Post,
+        "https://api.example.com/form",
+    );
+    empty_form.body = RequestBody::UrlEncoded {
+        params: vec![Param::new("disabled_only", "1").disabled()],
+    };
+
+    for target in SnippetTarget::ALL {
+        let code = generate_snippet(
+            &empty_form,
+            &Auth::None,
+            &redactor,
+            target,
+            SnippetOptions::default(),
+        );
+        assert!(!code.contains("disabled_only"), "{target}:\n{code}");
+    }
+
+    let rust_empty = generate_snippet(
+        &empty_form,
+        &Auth::None,
+        &redactor,
+        SnippetTarget::RustReqwest,
+        SnippetOptions::default(),
+    );
+    assert!(
+        rust_empty.contains("let form: &[(&str, &str)] = &[];"),
+        "Rust snippet must annotate empty form slice type:\n{rust_empty}"
+    );
+    assert!(rust_empty.contains(".form(form)"), "{rust_empty}");
+
+    // Verify the exact Rust form pattern compiles cleanly against reqwest.
+    let empty_slice: &[(&str, &str)] = &[];
+    let _req_empty = reqwest::Client::new()
+        .request(reqwest::Method::POST, "https://api.example.com/form")
+        .form(empty_slice);
+    let non_empty_slice: &[(&str, &str)] = &[("a", "1")];
+    let _req_non_empty = reqwest::Client::new()
+        .request(reqwest::Method::POST, "https://api.example.com/form")
+        .form(non_empty_slice);
+
+    // 2. Binary body without explicit content_type or Content-Type header infers MIME from path.
+    let mut png_req = Request::new("Upload PNG", HttpMethod::Put, "https://api.example.com/img");
+    png_req.body = RequestBody::Binary {
+        path: "/tmp/avatar.png".to_string(),
+        content_type: None,
+    };
+
+    for target in SnippetTarget::ALL {
+        let code = generate_snippet(
+            &png_req,
+            &Auth::None,
+            &redactor,
+            target,
+            SnippetOptions::default(),
+        );
+        assert!(
+            code.contains("image/png"),
+            "target {target} did not infer image/png from .png path:\n{code}"
+        );
+    }
+
+    // Unknown extension falls back to application/octet-stream across all 6 targets (including cURL).
+    let mut bin_req = Request::new("Upload Bin", HttpMethod::Put, "https://api.example.com/raw");
+    bin_req.body = RequestBody::Binary {
+        path: "/tmp/blob.unknown".to_string(),
+        content_type: Some("   ".to_string()),
+    };
+
+    for target in SnippetTarget::ALL {
+        let code = generate_snippet(
+            &bin_req,
+            &Auth::None,
+            &redactor,
+            target,
+            SnippetOptions::default(),
+        );
+        assert!(
+            code.contains("application/octet-stream"),
+            "target {target} did not fall back to application/octet-stream:\n{code}"
+        );
+    }
+
+    // Explicit Content-Type header takes precedence over inferred MIME.
+    let mut custom_ct_req = Request::new(
+        "Upload Custom",
+        HttpMethod::Put,
+        "https://api.example.com/img",
+    );
+    custom_ct_req.headers = vec![Param::new("Content-Type", "application/vnd.custom")];
+    custom_ct_req.body = RequestBody::Binary {
+        path: "/tmp/avatar.png".to_string(),
+        content_type: None,
+    };
+
+    for target in SnippetTarget::ALL {
+        let code = generate_snippet(
+            &custom_ct_req,
+            &Auth::None,
+            &redactor,
+            target,
+            SnippetOptions::default(),
+        );
+        assert!(
+            code.contains("application/vnd.custom"),
+            "target {target} dropped explicit Content-Type:\n{code}"
+        );
+        assert!(
+            !code.contains("image/png"),
+            "target {target} overrode explicit Content-Type with inferred type:\n{code}"
+        );
+    }
+}
