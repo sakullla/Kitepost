@@ -1,13 +1,17 @@
 import { newId } from "../lib";
 import type {
+  AppPreferences,
   Collection,
   Environment,
   Folder,
   HistoryEntry,
+  LogEntry,
   Param,
   Request,
   RequestResultDto,
   ResponsePayload,
+  SentRequestSummary,
+  StoredCookie,
   Variable,
 } from "../types";
 
@@ -79,15 +83,33 @@ export function makeHistoryEntry(
 
 export function makeResponse(overrides: Partial<ResponsePayload> = {}): ResponsePayload {
   return {
+    response_id: newId(),
     status: 200,
     status_text: "OK",
     headers: [["content-type", "application/json"]],
+    content_type: "application/json",
     body_text: '{"ok":true}',
     body_len: 11,
     body_is_utf8: true,
+    body_truncated: false,
     body_json: { ok: true },
+    cookies: [],
+    image_data_url: null,
     url: "http://localhost/echo",
     duration_ms: 8,
+    ...overrides,
+  };
+}
+
+export function makeSentRequest(
+  overrides: Partial<SentRequestSummary> = {},
+): SentRequestSummary {
+  return {
+    method: "GET",
+    url: "http://localhost/echo",
+    headers: [],
+    tls_verification_skipped: false,
+    follow_redirects: true,
     ...overrides,
   };
 }
@@ -106,6 +128,7 @@ export function makeResult(
     duration_ms: 8,
     assertions: [],
     script_errors: [],
+    sent_request: makeSentRequest(),
     response: makeResponse(),
     ...overrides,
   };
@@ -113,4 +136,46 @@ export function makeResult(
 
 export function makeParam(key: string, value: string, overrides: Partial<Param> = {}): Param {
   return { key, value, enabled: true, secret: false, ...overrides };
+}
+
+export function makeCookie(overrides: Partial<StoredCookie> = {}): StoredCookie {
+  return {
+    name: "sid",
+    value: "session-token",
+    domain: "127.0.0.1",
+    host_only: true,
+    path: "/",
+    expires_at_ms: null,
+    http_only: true,
+    secure: false,
+    same_site: "Lax",
+    ...overrides,
+  };
+}
+
+export function makeAppPrefs(overrides: Partial<AppPreferences> = {}): AppPreferences {
+  return {
+    active_workspace_dir: null,
+    recent_workspaces: [],
+    ...overrides,
+    ui: {
+      theme: "system",
+      split_direction: "horizontal",
+      sidebar_width: 280,
+      split_ratio: 0.5,
+      sidebar_collapsed: false,
+      response_wrap: true,
+      editor_font_size: 13,
+      ...(overrides.ui ?? {}),
+    },
+  };
+}
+
+export function makeLogEntry(overrides: Partial<LogEntry> = {}): LogEntry {
+  return {
+    timestamp_ms: Date.now(),
+    level: "info",
+    message: "操作成功",
+    ...overrides,
+  };
 }

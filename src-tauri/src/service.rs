@@ -27,31 +27,36 @@ use std::collections::{HashMap, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use kitepost_core::auth::{register_auth_secrets, resolve_auth};
-use kitepost_core::curl::{
-    export_curl_with_options as core_export_curl_with_options, import_curl as core_import_curl,
-    CurlExportOptions, CurlWarning,
-};
+use kitepost_core::cookies::{parse_set_cookie_headers, CookieJar, ParsedSetCookie, StoredCookie};
+use kitepost_core::curl::{import_curl as core_import_curl, CurlWarning};
 use kitepost_core::error::{ErrorKind, KitepostError, Result};
 use kitepost_core::http::{CancelToken, HttpResponse};
+use kitepost_core::import_openapi::{
+    import_openapi_into_workspace, OpenApiGrouping, OpenApiImportOptions,
+};
 use kitepost_core::import_postman::{
     export_collection_json_with_options, export_environment_json_with_options,
     import_environment_json, import_postman_json, ExportOptions, ImportWarning, PostmanImport,
 };
 use kitepost_core::model::{
     Collection, Environment, Folder, HistoryEntry, HttpMethod, Item, Param, Request, RequestBody,
-    Settings, UnknownFieldWarning,
+    SentRequestSummary, Settings, UnknownFieldWarning,
 };
 use kitepost_core::redact::{Redactor, REDACTED_PLACEHOLDER};
-use kitepost_core::report::classify_exit;
+use kitepost_core::report::{classify_exit, render as render_report, ReportFormat};
 use kitepost_core::runner::{
     plan_run, record_run_history, redact_assertion, run_batch, RequestResult, RequestStatus,
     RunConfig, RunEvent, RunHandle, RunProgress, RunReport, RunSummary,
 };
 use kitepost_core::script::{AssertionResult, ScriptFailure};
+use kitepost_core::snippets::{
+    generate_snippet as core_generate_snippet, SnippetOptions, SnippetTarget,
+};
 use kitepost_core::store::Workspace;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -62,6 +67,33 @@ const MAX_LOG_ENTRIES: usize = 500;
 
 /// Bound retained batch reports without touching persisted request history.
 const MAX_COMPLETED_RUNS: usize = 32;
+
+/// Default tab identifier when a caller does not pass `tab_id`.
+pub const DEFAULT_TAB_ID: &str = "default";
+
+/// Default response body text preview threshold (2 MiB).
+pub const MAX_PREVIEW_BYTES: usize = 2 * 1024 * 1024;
+
+/// Maximum inline base64 image preview size (5 MiB).
+const MAX_IMAGE_PREVIEW_BYTES: usize = 5 * 1024 * 1024;
+
+/// Maximum number of cached raw response bodies held in memory.
+const MAX_CACHED_RESPONSES: usize = 32;
+
+/// Maximum size of a single cached raw response body (64 MiB).
+const MAX_CACHED_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Maximum total size across all cached raw response bodies (128 MiB).
+const MAX_TOTAL_CACHE_BYTES: usize = 128 * 1024 * 1024;
+
+/// Maximum preview bytes included in a batch run's redacted response summary.
+const MAX_RUN_SUMMARY_PREVIEW_BYTES: usize = 4 * 1024;
+
+/// Maximum number of recent workspaces remembered in app preferences.
+const MAX_RECENT_WORKSPACES: usize = 10;
+
+/// Application-level preferences filename inside `app_config_dir`.
+const PREFERENCES_FILE: &str = "preferences.json";
 
 /// Tauri event names emitted by the service.
 pub const EVENT_SINGLE_REQUEST_STARTED: &str = "single_request_started";
@@ -82,6 +114,17 @@ fn now_ms() -> u64 {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_tab_id() -> String {
+    DEFAULT_TAB_ID.to_string()
+}
+
+fn normalize_tab_id(tab_id: Option<&str>) -> String {
+    match tab_id.map(str::trim).filter(|id| !id.is_empty()) {
+        Some(id) => id.to_string(),
+        None => DEFAULT_TAB_ID.to_string(),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -112,6 +155,105 @@ impl EventSink for NoopEventSink {
 pub struct DataDirInfo {
     pub data_dir: String,
     pub workspace_dir: String,
+    #[serde(default)]
+    pub default_data_dir: String,
+    #[serde(default)]
+    pub is_default: bool,
+}
+
+/// Application-level UI preferences stored outside project workspaces in
+/// `<app_config_dir>/preferences.json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiPreferences {
+    pub theme: String,
+    pub split_direction: String,
+    pub sidebar_width: u32,
+    pub split_ratio: f64,
+    pub sidebar_collapsed: bool,
+    pub response_wrap: bool,
+    pub editor_font_size: u32,
+}
+
+impl Default for UiPreferences {
+    fn default() -> Self {
+        Self {
+            theme: "system".to_string(),
+            split_direction: "horizontal".to_string(),
+            sidebar_width: 280,
+            split_ratio: 0.5,
+            sidebar_collapsed: false,
+            response_wrap: true,
+            editor_font_size: 13,
+        }
+    }
+}
+
+impl UiPreferences {
+    fn normalized(mut self) -> Self {
+        self.theme = match self.theme.trim().to_ascii_lowercase().as_str() {
+            "light" => "light".to_string(),
+            "dark" => "dark".to_string(),
+            _ => "system".to_string(),
+        };
+        self.split_direction = match self.split_direction.trim().to_ascii_lowercase().as_str() {
+            "vertical" => "vertical".to_string(),
+            _ => "horizontal".to_string(),
+        };
+        self.sidebar_width = self.sidebar_width.clamp(180, 600);
+        if !self.split_ratio.is_finite() {
+            self.split_ratio = 0.5;
+        } else {
+            self.split_ratio = self.split_ratio.clamp(0.2, 0.8);
+        }
+        self.editor_font_size = self.editor_font_size.clamp(10, 24);
+        self
+    }
+}
+
+/// Application-level preferences persisted in `<app_config_dir>/preferences.json`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppPreferences {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_workspace_dir: Option<String>,
+    #[serde(default)]
+    pub recent_workspaces: Vec<String>,
+    #[serde(default)]
+    pub ui: UiPreferences,
+}
+
+impl AppPreferences {
+    fn normalized(mut self) -> Self {
+        self.active_workspace_dir = self
+            .active_workspace_dir
+            .map(|dir| dir.trim().to_string())
+            .filter(|dir| !dir.is_empty());
+        let mut deduped = Vec::new();
+        for dir in self.recent_workspaces {
+            let trimmed = dir.trim().to_string();
+            if trimmed.is_empty() || deduped.contains(&trimmed) {
+                continue;
+            }
+            deduped.push(trimmed);
+            if deduped.len() >= MAX_RECENT_WORKSPACES {
+                break;
+            }
+        }
+        self.recent_workspaces = deduped;
+        self.ui = self.ui.normalized();
+        self
+    }
+
+    fn record_recent(&mut self, path: &str) {
+        let trimmed = path.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.recent_workspaces.retain(|existing| existing != &trimmed);
+        self.recent_workspaces.insert(0, trimmed);
+        self.recent_workspaces.truncate(MAX_RECENT_WORKSPACES);
+    }
 }
 
 /// Full workspace snapshot for initial UI load.
@@ -133,36 +275,98 @@ pub struct LogEntry {
     pub message: String,
 }
 
+/// Lightweight, redacted response summary included on batch run entries for
+/// desktop inspection without keeping full response bodies in memory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResponseSummaryDto {
+    pub status: u16,
+    pub status_text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<String>,
+    pub body_len: usize,
+    pub body_preview: String,
+    pub body_truncated: bool,
+    pub url: String,
+    pub duration_ms: u64,
+}
+
+impl ResponseSummaryDto {
+    pub fn from_response(response: &HttpResponse, redactor: &Redactor) -> Self {
+        let content_type = extract_content_type(&response.headers);
+        let (preview_raw, body_truncated) =
+            utf8_truncated_preview(&response.body, MAX_RUN_SUMMARY_PREVIEW_BYTES);
+        Self {
+            status: response.status,
+            status_text: response.status_text.clone(),
+            content_type,
+            body_len: response.body.len(),
+            body_preview: redactor.redact(&preview_raw),
+            body_truncated,
+            url: redactor.redact(&response.url),
+            duration_ms: response.duration_ms,
+        }
+    }
+}
+
 /// Captured HTTP response as exposed to the frontend.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResponsePayload {
+    pub response_id: Uuid,
     pub status: u16,
     pub status_text: String,
     pub headers: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<String>,
     pub body_text: String,
     pub body_len: usize,
     pub body_is_utf8: bool,
-    /// Parsed JSON body when the response is valid JSON (for the UI's
-    /// formatted/raw toggle). `None` for non-JSON responses.
+    #[serde(default)]
+    pub body_truncated: bool,
+    /// Parsed JSON body when the response is valid JSON and within the preview
+    /// threshold (for the UI's formatted/raw toggle). `None` for non-JSON or
+    /// truncated responses.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body_json: Option<Value>,
+    /// Parsed `Set-Cookie` headers for the response Cookie tab.
+    #[serde(default)]
+    pub cookies: Vec<ParsedSetCookie>,
+    /// Safe inline base64 data URL for images up to 5 MiB.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_data_url: Option<String>,
     pub url: String,
     pub duration_ms: u64,
 }
 
 impl ResponsePayload {
     pub fn from_response(response: &HttpResponse) -> Self {
-        let body_text = response.text();
+        Self::from_response_with_id(response, Uuid::new_v4())
+    }
+
+    pub fn from_response_with_id(response: &HttpResponse, response_id: Uuid) -> Self {
+        let content_type = extract_content_type(&response.headers);
         let body_is_utf8 = std::str::from_utf8(&response.body).is_ok();
-        let body_json = serde_json::from_slice::<Value>(&response.body).ok();
+        let (body_text, body_truncated) =
+            utf8_truncated_preview(&response.body, MAX_PREVIEW_BYTES);
+        let body_json = if !body_truncated {
+            serde_json::from_slice::<Value>(&response.body).ok()
+        } else {
+            None
+        };
+        let cookies = parse_set_cookie_headers(&response.headers);
+        let image_data_url = build_image_data_url(content_type.as_deref(), &response.body);
         Self {
+            response_id,
             status: response.status,
             status_text: response.status_text.clone(),
             headers: response.headers.clone(),
+            content_type,
             body_text,
             body_len: response.body.len(),
             body_is_utf8,
+            body_truncated,
             body_json,
+            cookies,
+            image_data_url,
             url: response.url.clone(),
             duration_ms: response.duration_ms,
         }
@@ -187,10 +391,16 @@ pub struct RequestResultDto {
     pub script_errors: Vec<ScriptFailure>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<KitepostError>,
+    /// Redacted summary of the actual request sent over the wire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_request: Option<SentRequestSummary>,
     /// Raw response for the desktop response panel. Never persisted or put in
     /// reports; only present for single-request sends.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response: Option<ResponsePayload>,
+    /// Redacted lightweight response summary for batch run entries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_summary: Option<ResponseSummaryDto>,
 }
 
 fn redact_script_failure(failure: &ScriptFailure, redactor: &Redactor) -> ScriptFailure {
@@ -208,11 +418,37 @@ fn redact_script_failure(failure: &ScriptFailure, redactor: &Redactor) -> Script
     }
 }
 
+fn redact_sent_request_summary(
+    summary: &SentRequestSummary,
+    redactor: &Redactor,
+) -> SentRequestSummary {
+    SentRequestSummary {
+        method: summary.method,
+        url: redactor.redact(&summary.url),
+        headers: summary
+            .headers
+            .iter()
+            .map(|(k, v)| (k.clone(), redactor.redact(v)))
+            .collect(),
+        tls_verification_skipped: summary.tls_verification_skipped,
+        follow_redirects: summary.follow_redirects,
+    }
+}
+
 impl RequestResultDto {
     pub fn from_result(
         result: &RequestResult,
         redactor: &Redactor,
         include_response: bool,
+    ) -> Self {
+        Self::from_result_with_options(result, redactor, include_response, false)
+    }
+
+    pub fn from_result_with_options(
+        result: &RequestResult,
+        redactor: &Redactor,
+        include_response: bool,
+        include_response_summary: bool,
     ) -> Self {
         Self {
             request_id: result.request_id,
@@ -237,11 +473,23 @@ impl RequestResultDto {
                 .error
                 .as_ref()
                 .map(|error| error.clone().redacted(redactor)),
+            sent_request: result
+                .sent_request
+                .as_ref()
+                .map(|summary| redact_sent_request_summary(summary, redactor)),
             response: if include_response {
                 result
                     .response
                     .as_ref()
                     .map(ResponsePayload::from_response)
+            } else {
+                None
+            },
+            response_summary: if include_response_summary {
+                result
+                    .response
+                    .as_ref()
+                    .map(|response| ResponseSummaryDto::from_response(response, redactor))
             } else {
                 None
             },
@@ -251,13 +499,15 @@ impl RequestResultDto {
 
 /// Result of a single-request send command.
 ///
-/// `accepted == true` means this sequence is still the current request and
-/// `result` is populated (including cancellation / connection failures as
-/// typed `result.error`). `accepted == false` means the request was superseded
-/// by a newer `request_seq` before finishing; the late result is intentionally
-/// discarded (`result == None`, `dropped_reason == Some("superseded")`).
+/// `accepted == true` means this sequence is still the current request for its
+/// `tab_id` and `result` is populated (including cancellation / connection
+/// failures as typed `result.error`). `accepted == false` means the request was
+/// superseded by a newer `request_seq` in the same tab or cancelled by a
+/// workspace switch; the late result is intentionally discarded (`result == None`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SendResponse {
+    #[serde(default = "default_tab_id")]
+    pub tab_id: String,
     pub request_seq: u64,
     pub request_id: Uuid,
     pub accepted: bool,
@@ -270,6 +520,8 @@ pub struct SendResponse {
 /// Payload of `single_request_result` events (same shape as [`SendResponse`]).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SingleRequestResultEvent {
+    #[serde(default = "default_tab_id")]
+    pub tab_id: String,
     pub request_seq: u64,
     pub request_id: Uuid,
     pub accepted: bool,
@@ -476,7 +728,11 @@ pub struct SaveSettingsArgs {
 /// Arguments for sending one request.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct SendRequestArgs {
-    /// Monotonically increasing frontend sequence number.
+    /// Tab identifier for concurrent multi-tab execution. Defaults to
+    /// `"default"` when omitted.
+    #[serde(default)]
+    pub tab_id: Option<String>,
+    /// Monotonically increasing frontend sequence number within `tab_id`.
     pub request_seq: u64,
     /// Identifier correlating the request with results and events. Also used as
     /// the request's model id for path/script resolution.
@@ -497,8 +753,81 @@ pub struct SendRequestArgs {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct CancelRequestArgs {
+    #[serde(default)]
+    pub tab_id: Option<String>,
     pub request_seq: u64,
     pub request_id: Uuid,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ResponseIdArgs {
+    pub response_id: Uuid,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SaveResponseBodyArgs {
+    pub response_id: Uuid,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SaveAppPrefsArgs {
+    pub prefs: AppPreferences,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SwitchWorkspaceArgs {
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ExportRunReportArgs {
+    pub run_id: Uuid,
+    pub format: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct UpsertCookieArgs {
+    pub cookie: StoredCookie,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct DeleteCookieArgs {
+    pub domain: String,
+    pub path: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ClearCookiesArgs {
+    #[serde(default)]
+    pub domain: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ImportOpenApiTextArgs {
+    pub text: String,
+    #[serde(default)]
+    pub grouping: OpenApiGrouping,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ImportOpenApiFileArgs {
+    pub path: String,
+    #[serde(default)]
+    pub grouping: OpenApiGrouping,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct GenerateSnippetArgs {
+    pub request: Request,
+    pub target: SnippetTarget,
+    #[serde(default)]
+    pub collection_id: Option<Uuid>,
+    #[serde(default)]
+    pub environment_id: Option<Uuid>,
+    #[serde(default = "default_true")]
+    pub redact_secrets: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -557,6 +886,10 @@ pub struct ExportCurlArgs {
     pub request: Request,
     #[serde(default = "default_true")]
     pub redact_secrets: bool,
+    #[serde(default)]
+    pub collection_id: Option<Uuid>,
+    #[serde(default)]
+    pub environment_id: Option<Uuid>,
 }
 
 // ---------------------------------------------------------------------------
@@ -569,19 +902,96 @@ struct ActiveSend {
     cancel: CancelToken,
 }
 
+struct CachedResponse {
+    raw_bytes: Vec<u8>,
+    #[allow(dead_code)]
+    content_type: Option<String>,
+}
+
+/// Bounded in-memory LRU cache for raw HTTP response bytes. Never written to
+/// `history/`; entries are evicted by count and total byte budget, or freed
+/// explicitly via `release_response`.
+#[derive(Default)]
+struct ResponseCache {
+    entries: HashMap<Uuid, CachedResponse>,
+    order: VecDeque<Uuid>,
+    total_bytes: usize,
+}
+
+impl ResponseCache {
+    fn insert(&mut self, id: Uuid, raw_bytes: Vec<u8>, content_type: Option<String>) -> bool {
+        let len = raw_bytes.len();
+        if len > MAX_CACHED_RESPONSE_BYTES {
+            return false;
+        }
+        self.remove(id);
+        while self.entries.len() >= MAX_CACHED_RESPONSES
+            || self.total_bytes.saturating_add(len) > MAX_TOTAL_CACHE_BYTES
+        {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(evicted) = self.entries.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.raw_bytes.len());
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(len);
+        self.entries.insert(
+            id,
+            CachedResponse {
+                raw_bytes,
+                content_type,
+            },
+        );
+        self.order.push_back(id);
+        true
+    }
+
+    fn get(&mut self, id: Uuid) -> Option<&CachedResponse> {
+        if !self.entries.contains_key(&id) {
+            return None;
+        }
+        self.order.retain(|existing| *existing != id);
+        self.order.push_back(id);
+        self.entries.get(&id)
+    }
+
+    fn remove(&mut self, id: Uuid) -> bool {
+        if let Some(removed) = self.entries.remove(&id) {
+            self.total_bytes = self.total_bytes.saturating_sub(removed.raw_bytes.len());
+            self.order.retain(|existing| *existing != id);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+        self.total_bytes = 0;
+    }
+}
+
 struct RunRecord {
     handle: RunHandle,
     finished: bool,
     result: Option<RunResultDto>,
+    report: Option<RunReport>,
     final_progress: Option<RunProgress>,
     error_message: Option<String>,
 }
 
 struct ServiceState {
+    root: PathBuf,
     workspace: Workspace,
-    latest_send_seq: Option<u64>,
-    active_send: Option<ActiveSend>,
-    current_result: Option<SendResponse>,
+    workspace_generation: u64,
+    preferences: AppPreferences,
+    latest_send_seqs: HashMap<String, u64>,
+    active_sends: HashMap<String, ActiveSend>,
+    current_results: HashMap<String, SendResponse>,
+    last_accepted_tab: Option<String>,
+    response_cache: ResponseCache,
     runs: HashMap<Uuid, RunRecord>,
     completed_runs: VecDeque<Uuid>,
     active_run: Option<Uuid>,
@@ -614,7 +1024,8 @@ impl ServiceState {
 }
 
 struct ServiceInner {
-    root: PathBuf,
+    default_root: PathBuf,
+    config_dir: Option<PathBuf>,
     state: Mutex<ServiceState>,
     sink: Arc<dyn EventSink>,
 }
@@ -632,16 +1043,103 @@ impl AppService {
         let root = workspace.root().to_path_buf();
         Ok(Self {
             inner: Arc::new(ServiceInner {
-                root,
+                default_root: root.clone(),
+                config_dir: None,
                 state: Mutex::new(ServiceState {
+                    root,
                     workspace,
-                    latest_send_seq: None,
-                    active_send: None,
-                    current_result: None,
+                    workspace_generation: 0,
+                    preferences: AppPreferences::default(),
+                    latest_send_seqs: HashMap::new(),
+                    active_sends: HashMap::new(),
+                    current_results: HashMap::new(),
+                    last_accepted_tab: None,
+                    response_cache: ResponseCache::default(),
                     runs: HashMap::new(),
                     completed_runs: VecDeque::new(),
                     active_run: None,
                     logs: VecDeque::new(),
+                }),
+                sink,
+            }),
+        })
+    }
+
+    /// Open the desktop service with a separate `config_dir` for application
+    /// preferences (`preferences.json`). If `active_workspace_dir` is saved in
+    /// preferences and valid, that workspace is opened; otherwise it falls back
+    /// to `default_root` so startup never breaks on a moved/deleted folder.
+    pub fn open_with_config(
+        default_root: impl AsRef<Path>,
+        config_dir: impl AsRef<Path>,
+        sink: Arc<dyn EventSink>,
+    ) -> Result<Self> {
+        let default_root_path = default_root.as_ref().to_path_buf();
+        let config_dir_path = config_dir.as_ref().to_path_buf();
+        let mut startup_logs: Vec<(&str, String)> = Vec::new();
+        let mut prefs = match load_preferences(&config_dir_path) {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                startup_logs.push((
+                    "warn",
+                    format!("读取应用偏好失败，已回退默认配置: {}", error.message),
+                ));
+                AppPreferences::default()
+            }
+        };
+
+        let workspace = if let Some(saved_dir) = prefs.active_workspace_dir.clone() {
+            let candidate = PathBuf::from(&saved_dir);
+            if candidate != default_root_path {
+                match Workspace::open(&candidate) {
+                    Ok(ws) => ws,
+                    Err(error) => {
+                        startup_logs.push((
+                            "warn",
+                            format!(
+                                "上次工作区不可用，已回退默认工作区: {}",
+                                error.message
+                            ),
+                        ));
+                        prefs.active_workspace_dir = None;
+                        let _ = save_preferences(&config_dir_path, &prefs);
+                        Workspace::open(&default_root_path)?
+                    }
+                }
+            } else {
+                Workspace::open(&default_root_path)?
+            }
+        } else {
+            Workspace::open(&default_root_path)?
+        };
+
+        let active_root = workspace.root().to_path_buf();
+        let mut logs = VecDeque::new();
+        for (level, message) in startup_logs {
+            logs.push_back(LogEntry {
+                timestamp_ms: now_ms(),
+                level: level.to_string(),
+                message,
+            });
+        }
+        Ok(Self {
+            inner: Arc::new(ServiceInner {
+                default_root: default_root_path,
+                config_dir: Some(config_dir_path),
+                state: Mutex::new(ServiceState {
+                    root: active_root,
+                    workspace,
+                    workspace_generation: 0,
+                    preferences: prefs,
+                    latest_send_seqs: HashMap::new(),
+                    active_sends: HashMap::new(),
+                    current_results: HashMap::new(),
+                    last_accepted_tab: None,
+                    response_cache: ResponseCache::default(),
+                    runs: HashMap::new(),
+                    completed_runs: VecDeque::new(),
+                    active_run: None,
+                    logs,
                 }),
                 sink,
             }),
@@ -664,38 +1162,137 @@ impl AppService {
         self.inner.sink.emit(event, payload);
     }
 
-    /// Workspace root directory.
+    /// Current active workspace root directory.
     pub fn root(&self) -> PathBuf {
-        self.inner.root.clone()
+        self.lock().root.clone()
+    }
+
+    /// Default OS application-data workspace directory.
+    pub fn default_root(&self) -> PathBuf {
+        self.inner.default_root.clone()
     }
 
     pub fn data_dir_info(&self) -> DataDirInfo {
-        let path = self.inner.root.display().to_string();
+        let state = self.lock();
+        let path = state.root.display().to_string();
+        let default_path = self.inner.default_root.display().to_string();
+        let is_default = state.root == self.inner.default_root;
         DataDirInfo {
             data_dir: path.clone(),
             workspace_dir: path,
+            default_data_dir: default_path,
+            is_default,
         }
     }
 
     pub fn workspace_snapshot(&self) -> WorkspaceSnapshot {
         let state = self.lock();
-        WorkspaceSnapshot {
-            data_dir: self.inner.root.display().to_string(),
-            collections: state.workspace.collections().to_vec(),
-            environments: state.workspace.environments().to_vec(),
-            settings: state.workspace.settings().clone(),
-            history: state
-                .workspace
-                .history_newest_first()
-                .into_iter()
-                .cloned()
-                .collect(),
-            warnings: state.workspace.warnings().to_vec(),
-        }
+        snapshot_from_state(&state)
     }
 
     pub fn logs(&self) -> Vec<LogEntry> {
         self.lock().logs.iter().cloned().collect()
+    }
+
+    // -----------------------------------------------------------------
+    // App preferences & multi-workspace switching
+    // -----------------------------------------------------------------
+
+    pub fn app_prefs(&self) -> AppPreferences {
+        self.lock().preferences.clone()
+    }
+
+    pub fn save_app_prefs(&self, prefs: AppPreferences) -> Result<AppPreferences> {
+        let mut state = self.lock();
+        let mut merged = prefs.normalized();
+        // Preserve authoritative workspace tracking unless the caller explicitly
+        // provides a non-empty list.
+        merged.active_workspace_dir = state.preferences.active_workspace_dir.clone();
+        if merged.recent_workspaces.is_empty() && !state.preferences.recent_workspaces.is_empty() {
+            merged.recent_workspaces = state.preferences.recent_workspaces.clone();
+        }
+        if let Some(config_dir) = &self.inner.config_dir {
+            save_preferences(config_dir, &merged)?;
+        }
+        state.preferences = merged.clone();
+        state.push_log("info", "保存应用偏好");
+        Ok(merged)
+    }
+
+    pub fn list_recent_workspaces(&self) -> Vec<String> {
+        self.lock().preferences.recent_workspaces.clone()
+    }
+
+    /// Atomically validate and switch to another local workspace directory.
+    ///
+    /// `Workspace::open` validates the entire target directory before any state
+    /// changes; corrupt JSON or invalid structure leaves the current workspace
+    /// and target files completely untouched.
+    pub fn switch_workspace(&self, path: impl AsRef<Path>) -> Result<WorkspaceSnapshot> {
+        let target = path.as_ref();
+        if target.as_os_str().is_empty() {
+            return Err(KitepostError::input("工作区目录路径不能为空"));
+        }
+        let new_workspace = Workspace::open(target)?;
+        let new_root = new_workspace.root().to_path_buf();
+        let new_root_str = new_root.display().to_string();
+
+        let mut state = self.lock();
+        let mut next_prefs = state.preferences.clone();
+        next_prefs.active_workspace_dir = if new_root == self.inner.default_root {
+            None
+        } else {
+            Some(new_root_str.clone())
+        };
+        next_prefs.record_recent(&new_root_str);
+        if let Some(config_dir) = &self.inner.config_dir {
+            save_preferences(config_dir, &next_prefs)?;
+        }
+
+        // Cancel all in-flight sends and active batch run, then drop cached
+        // response bytes from the old workspace.
+        for (_, active) in state.active_sends.drain() {
+            active.cancel.cancel();
+        }
+        state.latest_send_seqs.clear();
+        state.current_results.clear();
+        state.last_accepted_tab = None;
+        if let Some(run_id) = state.active_run.take() {
+            if let Some(record) = state.runs.get(&run_id) {
+                if !record.finished {
+                    record.handle.stop();
+                }
+            }
+        }
+        state.response_cache.clear();
+        state.workspace = new_workspace;
+        state.root = new_root;
+        state.workspace_generation = state.workspace_generation.saturating_add(1);
+        state.preferences = next_prefs;
+        state.push_log("info", format!("切换工作区: {new_root_str}"));
+        Ok(snapshot_from_state(&state))
+    }
+
+    /// Switch back to the default OS application-data workspace directory.
+    pub fn reset_default_workspace(&self) -> Result<WorkspaceSnapshot> {
+        self.switch_workspace(&self.inner.default_root)
+    }
+
+    /// Open the active workspace directory in the operating system's file
+    /// manager. Returns the opened directory path.
+    pub fn open_data_dir(&self) -> Result<String> {
+        let root = self.root();
+        if !root.is_dir() {
+            return Err(KitepostError::not_found(format!(
+                "工作区目录不存在: {}",
+                root.display()
+            )));
+        }
+        open_directory_in_os(&root)?;
+        let path_str = root.display().to_string();
+        self.lock()
+            .push_log("info", format!("打开工作区目录: {path_str}"));
+        Ok(path_str)
     }
 
     // -----------------------------------------------------------------
@@ -1002,7 +1599,14 @@ impl AppService {
 
     pub fn save_settings(&self, settings: Settings) -> Result<Settings> {
         let mut state = self.lock();
+        let was_persisting = state.workspace.settings().persist_cookies == Some(true);
         state.workspace.save_settings(settings.clone())?;
+        let now_persisting = settings.persist_cookies == Some(true);
+        if now_persisting {
+            state.workspace.persist_cookies_if_enabled()?;
+        } else if was_persisting || settings.persist_cookies == Some(false) {
+            state.workspace.remove_cookies_file()?;
+        }
         state.push_log("info", "保存设置");
         Ok(settings)
     }
@@ -1041,16 +1645,86 @@ impl AppService {
     }
 
     // -----------------------------------------------------------------
-    // Single request send / cancel
+    // Cookies CRUD
+    // -----------------------------------------------------------------
+
+    pub fn list_cookies(&self) -> Vec<StoredCookie> {
+        let state = self.lock();
+        let mut cookies = state.workspace.cookies().list_active(now_ms());
+        cookies.sort_by(|a, b| {
+            a.domain
+                .cmp(&b.domain)
+                .then_with(|| a.path.cmp(&b.path))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        cookies
+    }
+
+    pub fn upsert_cookie(&self, cookie: StoredCookie) -> Result<Vec<StoredCookie>> {
+        if cookie.name.trim().is_empty() {
+            return Err(KitepostError::input("Cookie 名称不能为空"));
+        }
+        if cookie.domain.trim().is_empty() {
+            return Err(KitepostError::input("Cookie 域名不能为空"));
+        }
+        let mut state = self.lock();
+        let domain_log = cookie.domain.trim().to_string();
+        state.workspace.cookies_mut().upsert(cookie);
+        state.workspace.persist_cookies_if_enabled()?;
+        state.push_log("info", format!("更新域名 {domain_log} 的 Cookie"));
+        let mut cookies = state.workspace.cookies().list_active(now_ms());
+        cookies.sort_by(|a, b| {
+            a.domain
+                .cmp(&b.domain)
+                .then_with(|| a.path.cmp(&b.path))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        Ok(cookies)
+    }
+
+    pub fn delete_cookie(&self, args: DeleteCookieArgs) -> Result<bool> {
+        let mut state = self.lock();
+        let removed = state
+            .workspace
+            .cookies_mut()
+            .delete(&args.domain, &args.path, &args.name);
+        if removed {
+            state.workspace.persist_cookies_if_enabled()?;
+            state.push_log("info", format!("删除域名 {} 的 Cookie", args.domain));
+        }
+        Ok(removed)
+    }
+
+    pub fn clear_cookies(&self, domain: Option<&str>) -> Result<usize> {
+        let mut state = self.lock();
+        let domain = domain.map(str::trim).filter(|d| !d.is_empty());
+        let removed = match domain {
+            Some(domain) => state.workspace.cookies_mut().clear_domain(domain),
+            None => state.workspace.cookies_mut().clear(),
+        };
+        state.workspace.persist_cookies_if_enabled()?;
+        if let Some(domain) = domain {
+            state.push_log("info", format!("清空域名 {domain} 的 Cookie，共 {removed} 条"));
+        } else {
+            state.push_log("info", format!("清空全部 Cookie，共 {removed} 条"));
+        }
+        Ok(removed)
+    }
+
+    // -----------------------------------------------------------------
+    // Single request send / cancel / response cache
     // -----------------------------------------------------------------
 
     /// Execute one request through the shared core pipeline.
     ///
-    /// `request_seq` must increase strictly; a new send supersedes (cancels)
-    /// any in-flight send. Only the latest sequence can become the current
-    /// result, so a late result from an older sequence is discarded instead of
-    /// overwriting the newer response (R2).
+    /// Sends are scoped by `tab_id` (default `"default"`): within a tab,
+    /// `request_seq` must increase strictly and a new send supersedes (cancels)
+    /// that tab's previous in-flight send, while other tabs run concurrently
+    /// without interference (R2). Raw response bytes are retained in a bounded
+    /// in-memory cache for full-text fetch / binary file save and are never
+    /// written to `history/` (R7).
     pub async fn send_request(&self, args: SendRequestArgs) -> Result<SendResponse> {
+        let tab_id = normalize_tab_id(args.tab_id.as_deref());
         let request_seq = args.request_seq;
         let request_id = args.request_id;
         let mut request = args.request.clone();
@@ -1064,9 +1738,11 @@ impl AppService {
             cancel,
             started_payload,
             original_path,
+            start_generation,
+            initial_cookies,
         ) = {
             let mut state = self.lock();
-            if let Some(previous) = state.latest_send_seq {
+            if let Some(&previous) = state.latest_send_seqs.get(&tab_id) {
                 if request_seq <= previous {
                     return Err(KitepostError::input(format!(
                         "请求序号必须严格递增: {request_seq} <= {previous}"
@@ -1092,10 +1768,13 @@ impl AppService {
                 ),
                 None => None,
             };
-            let mut config = RunConfig::default();
-            config.timeout_ms = args
-                .timeout_ms
-                .or(state.workspace.settings().default_timeout_ms);
+            let initial_cookies = state.workspace.cookies().list().to_vec();
+            let mut config = RunConfig::default()
+                .with_settings(state.workspace.settings())
+                .with_cookie_jar(CookieJar::from_cookies(initial_cookies.clone()));
+            if let Some(timeout_ms) = args.timeout_ms {
+                config.timeout_ms = Some(timeout_ms);
+            }
             let pre_redactor =
                 build_request_redactor(&state.workspace, &collection, environment.as_ref(), &request);
             let path = request_display_path(&collection, &request);
@@ -1109,8 +1788,7 @@ impl AppService {
             // Run the request through the same batch pipeline used by CLI
             // runs (RunPlan + run_batch) so we can use the run's final
             // `report.redactor`, which includes secret values assigned at
-            // runtime by pre/post scripts. `run_one` never exposes the
-            // in-pipeline ExecutionState redactor otherwise.
+            // runtime by pre/post scripts.
             let synthetic = single_request_collection(&collection, &request);
             let plan = match plan_run(&synthetic, None, environment.as_ref(), config) {
                 Ok(plan) => plan,
@@ -1118,19 +1796,27 @@ impl AppService {
             };
             let run_handle = RunHandle::new();
             let cancel = run_handle.cancel_token();
+            let start_generation = state.workspace_generation;
 
-            if let Some(active) = state.active_send.take() {
+            if let Some(active) = state.active_sends.remove(&tab_id) {
                 active.cancel.cancel();
             }
-            state.latest_send_seq = Some(request_seq);
-            state.active_send = Some(ActiveSend {
-                request_seq,
-                request_id,
-                cancel: cancel.clone(),
-            });
-            state.push_log("info", format!("开始发送请求 [{request_seq}] {safe_path}"));
+            state.latest_send_seqs.insert(tab_id.clone(), request_seq);
+            state.active_sends.insert(
+                tab_id.clone(),
+                ActiveSend {
+                    request_seq,
+                    request_id,
+                    cancel: cancel.clone(),
+                },
+            );
+            state.push_log(
+                "info",
+                format!("开始发送请求 [{tab_id}#{request_seq}] {safe_path}"),
+            );
 
             let started_payload = json!({
+                "tab_id": tab_id,
                 "request_seq": request_seq,
                 "request_id": request_id,
                 "path": safe_path,
@@ -1143,6 +1829,8 @@ impl AppService {
                 cancel,
                 started_payload,
                 original_path,
+                start_generation,
+                initial_cookies,
             )
         };
         self.emit(EVENT_SINGLE_REQUEST_STARTED, started_payload);
@@ -1173,89 +1861,127 @@ impl AppService {
             .cloned()
             .expect("plan_run guarantees one request");
         // Merge the pre-send redactor (workspace-wide secret variables,
-        // auth literals, secret-flagged params) with the run redactor that
-        // also contains secret values set by pre/post scripts.
+        // auth literals, secret-flagged params, proxy password, cookies) with
+        // the run redactor that also contains runtime secret values.
         let mut redactor = pre_redactor;
         redactor.merge(&report.redactor);
         let dto = RequestResultDto::from_result(&result, &redactor, true);
-        // Event payloads omit the raw response body (which may legitimately
-        // echo credentials for the user to inspect) and only carry the
-        // redacted result summary. The command return value carries the full
-        // response for the response panel.
+        // Event payloads omit the raw response body and only carry the
+        // redacted result summary. The command return value carries the
+        // preview payload + response_id for the response panel.
         let event_dto = RequestResultDto::from_result(&result, &redactor, false);
 
-        // Persist a redacted history snapshot for requests that reached the
-        // wire, then decide whether this sequence is still current.
+        let raw_response_to_cache = result.response.as_ref().and_then(|resp| {
+            dto.response.as_ref().map(|payload| {
+                (
+                    payload.response_id,
+                    resp.body.clone(),
+                    payload.content_type.clone(),
+                )
+            })
+        });
+
+        // Persist history/cookies if still on the same workspace, cache raw
+        // response bytes if accepted, and decide whether this sequence is still
+        // current for `tab_id`.
         let response = {
             let mut state = self.lock();
-            let accepted = state.latest_send_seq == Some(request_seq);
-            let still_active = state
-                .active_send
-                .as_ref()
-                .is_some_and(|active| {
-                    active.request_seq == request_seq && active.request_id == request_id
-                });
-
-            // Record history for every request that reached the wire, even if
-            // its result was superseded later (mirrors the batch runner). The
-            // run redactor includes runtime-assigned secret values so they can
-            // never leak into history files.
-            for entry in &report.history_entries {
-                if let Err(error) = state
-                    .workspace
-                    .record_history_with_redactor(entry.clone(), &redactor)
-                {
-                    let safe = error.redacted(&redactor);
-                    state.push_log("warn", format!("写入历史失败: {}", safe.message));
-                }
-            }
-
-            if accepted {
-                if still_active {
-                    state.active_send = None;
-                }
-                let response = SendResponse {
-                    request_seq,
-                    request_id,
-                    accepted: true,
-                    dropped_reason: None,
-                    result: Some(dto.clone()),
-                };
-                state.current_result = Some(response.clone());
-                let summary = if let Some(error) = &dto.error {
-                    format!("失败 [{}] {}", error.kind.as_str(), error.message)
-                } else {
-                    format!("状态 {}", dto.status.as_str())
-                };
-                state.push_log(
-                    "info",
-                    format!(
-                        "完成请求 [{request_seq}] {}: {summary}",
-                        redactor.redact(&path)
-                    ),
-                );
-                response
-            } else {
-                // A newer sequence superseded this one. Keep its active slot
-                // untouched and drop the late result.
-                state.push_log(
-                    "info",
-                    format!(
-                        "丢弃过期请求结果 [{request_seq}] {}",
-                        redactor.redact(&path)
-                    ),
-                );
+            if state.workspace_generation != start_generation {
                 SendResponse {
+                    tab_id: tab_id.clone(),
                     request_seq,
                     request_id,
                     accepted: false,
-                    dropped_reason: Some("superseded".to_string()),
+                    dropped_reason: Some("workspace_switched".to_string()),
                     result: None,
+                }
+            } else {
+                let accepted = state.latest_send_seqs.get(&tab_id) == Some(&request_seq);
+                let still_active = state.active_sends.get(&tab_id).is_some_and(|active| {
+                    active.request_seq == request_seq && active.request_id == request_id
+                });
+
+                // Merge any Set-Cookie changes into the workspace cookie jar.
+                merge_cookie_jar_diff(
+                    state.workspace.cookies_mut(),
+                    &initial_cookies,
+                    &report.cookie_jar,
+                );
+                if let Err(error) = state.workspace.persist_cookies_if_enabled() {
+                    let safe = error.redacted(&redactor);
+                    state.push_log("warn", format!("保存 Cookie 失败: {}", safe.message));
+                }
+
+                // Record history for every request that reached the wire (never
+                // contains response bodies).
+                for entry in &report.history_entries {
+                    if let Err(error) = state
+                        .workspace
+                        .record_history_with_redactor(entry.clone(), &redactor)
+                    {
+                        let safe = error.redacted(&redactor);
+                        state.push_log("warn", format!("写入历史失败: {}", safe.message));
+                    }
+                }
+
+                if accepted {
+                    if still_active {
+                        state.active_sends.remove(&tab_id);
+                    }
+                    if let Some((response_id, raw_bytes, content_type)) = raw_response_to_cache {
+                        state
+                            .response_cache
+                            .insert(response_id, raw_bytes, content_type);
+                    }
+                    let response = SendResponse {
+                        tab_id: tab_id.clone(),
+                        request_seq,
+                        request_id,
+                        accepted: true,
+                        dropped_reason: None,
+                        result: Some(dto.clone()),
+                    };
+                    state
+                        .current_results
+                        .insert(tab_id.clone(), response.clone());
+                    state.last_accepted_tab = Some(tab_id.clone());
+                    let summary = if let Some(error) = &dto.error {
+                        format!("失败 [{}] {}", error.kind.as_str(), error.message)
+                    } else {
+                        format!("状态 {}", dto.status.as_str())
+                    };
+                    state.push_log(
+                        "info",
+                        format!(
+                            "完成请求 [{tab_id}#{request_seq}] {}: {summary}",
+                            redactor.redact(&path)
+                        ),
+                    );
+                    response
+                } else {
+                    // A newer sequence in this tab superseded this one. Keep
+                    // the newer active slot untouched and drop the late result.
+                    state.push_log(
+                        "info",
+                        format!(
+                            "丢弃过期请求结果 [{tab_id}#{request_seq}] {}",
+                            redactor.redact(&path)
+                        ),
+                    );
+                    SendResponse {
+                        tab_id: tab_id.clone(),
+                        request_seq,
+                        request_id,
+                        accepted: false,
+                        dropped_reason: Some("superseded".to_string()),
+                        result: None,
+                    }
                 }
             }
         };
 
         let event = SingleRequestResultEvent {
+            tab_id: response.tab_id.clone(),
             request_seq: response.request_seq,
             request_id: response.request_id,
             accepted: response.accepted,
@@ -1272,30 +1998,107 @@ impl AppService {
         Ok(response)
     }
 
-    /// Cancel the in-flight send identified by `request_seq` + `request_id`.
-    /// Returns `true` when a matching active send was cancelled.
-    pub fn cancel_request(&self, request_seq: u64, request_id: Uuid) -> bool {
+    /// Cancel an in-flight send identified by optional `tab_id` plus
+    /// `request_seq` and `request_id`.
+    pub fn cancel_request_in_tab(
+        &self,
+        tab_id: Option<&str>,
+        request_seq: u64,
+        request_id: Uuid,
+    ) -> bool {
         let mut state = self.lock();
-        let matched = state
-            .active_send
-            .as_ref()
-            .is_some_and(|active| {
-                active.request_seq == request_seq && active.request_id == request_id
-            });
-        if !matched {
+        let target_tab = match tab_id.map(str::trim).filter(|id| !id.is_empty()) {
+            Some(tid) => state
+                .active_sends
+                .get(tid)
+                .is_some_and(|active| {
+                    active.request_seq == request_seq && active.request_id == request_id
+                })
+                .then(|| tid.to_string()),
+            None => {
+                if state
+                    .active_sends
+                    .get(DEFAULT_TAB_ID)
+                    .is_some_and(|active| {
+                        active.request_seq == request_seq && active.request_id == request_id
+                    })
+                {
+                    Some(DEFAULT_TAB_ID.to_string())
+                } else {
+                    state.active_sends.iter().find_map(|(tid, active)| {
+                        (active.request_seq == request_seq && active.request_id == request_id)
+                            .then(|| tid.clone())
+                    })
+                }
+            }
+        };
+        let Some(tid) = target_tab else {
             return false;
-        }
-        if let Some(active) = &state.active_send {
+        };
+        if let Some(active) = state.active_sends.get(&tid) {
             active.cancel.cancel();
         }
-        state.push_log("info", format!("取消请求 [{request_seq}]"));
+        state.push_log("info", format!("取消请求 [{tid}#{request_seq}]"));
         true
     }
 
-    /// The last accepted single-request result (stale/superseded results are
-    /// never stored here).
+    /// Cancel the in-flight send identified by `request_seq` + `request_id`.
+    /// Returns `true` when a matching active send was cancelled.
+    pub fn cancel_request(&self, request_seq: u64, request_id: Uuid) -> bool {
+        self.cancel_request_in_tab(None, request_seq, request_id)
+    }
+
+    /// The last accepted single-request result across tabs (or for the default
+    /// tab). Stale/superseded results are never stored here.
     pub fn current_result(&self) -> Option<SendResponse> {
-        self.lock().current_result.clone()
+        let state = self.lock();
+        if let Some(tab_id) = &state.last_accepted_tab {
+            if let Some(result) = state.current_results.get(tab_id) {
+                return Some(result.clone());
+            }
+        }
+        state.current_results.get(DEFAULT_TAB_ID).cloned()
+    }
+
+    /// The last accepted single-request result for a specific `tab_id`.
+    pub fn current_result_for_tab(&self, tab_id: &str) -> Option<SendResponse> {
+        self.lock().current_results.get(tab_id).cloned()
+    }
+
+    /// Retrieve the full UTF-8 (lossy) text for a cached response whose preview
+    /// exceeded [`MAX_PREVIEW_BYTES`].
+    pub fn get_response_full_text(&self, response_id: Uuid) -> Result<String> {
+        let mut state = self.lock();
+        let entry = state.response_cache.get(response_id).ok_or_else(|| {
+            KitepostError::not_found(format!("响应缓存不存在或已释放: {response_id}"))
+        })?;
+        Ok(String::from_utf8_lossy(&entry.raw_bytes).into_owned())
+    }
+
+    /// Atomically write the exact cached raw response bytes to a user-selected
+    /// file path.
+    pub fn save_response_body(&self, response_id: Uuid, path: impl AsRef<Path>) -> Result<String> {
+        let bytes = {
+            let mut state = self.lock();
+            let entry = state.response_cache.get(response_id).ok_or_else(|| {
+                KitepostError::not_found(format!("响应缓存不存在或已释放: {response_id}"))
+            })?;
+            entry.raw_bytes.clone()
+        };
+        let path = path.as_ref();
+        atomic_write_bytes(path, &bytes)?;
+        let mut state = self.lock();
+        state.push_log(
+            "info",
+            format!("保存响应正文 ({} 字节) 至 {}", bytes.len(), path.display()),
+        );
+        Ok(path.display().to_string())
+    }
+
+    /// Release a cached response's raw bytes from memory (e.g. when a tab is
+    /// closed or replaced).
+    pub fn release_response(&self, response_id: Uuid) -> bool {
+        self.lock().response_cache.remove(response_id)
     }
 
     // -----------------------------------------------------------------
@@ -1332,10 +2135,14 @@ impl AppService {
             ),
             None => None,
         };
-        let mut config = RunConfig::default();
-        config.timeout_ms = args
-            .timeout_ms
-            .or(state.workspace.settings().default_timeout_ms);
+        let start_generation = state.workspace_generation;
+        let initial_cookies = state.workspace.cookies().list().to_vec();
+        let mut config = RunConfig::default()
+            .with_settings(state.workspace.settings())
+            .with_cookie_jar(CookieJar::from_cookies(initial_cookies.clone()));
+        if let Some(timeout_ms) = args.timeout_ms {
+            config.timeout_ms = Some(timeout_ms);
+        }
         let plan = plan_run(&collection, args.folder.as_deref(), environment.as_ref(), config)?;
         let run_id = plan.run_id;
         let total = plan.request_count();
@@ -1365,6 +2172,7 @@ impl AppService {
                 handle: handle.clone(),
                 finished: false,
                 result: None,
+                report: None,
                 final_progress: None,
                 error_message: None,
             },
@@ -1386,7 +2194,12 @@ impl AppService {
                             &plan,
                             Some(handle),
                         ));
-                        worker.complete_run(&report, pending_finished);
+                        worker.complete_run(
+                            report,
+                            pending_finished,
+                            start_generation,
+                            &initial_cookies,
+                        );
                     }
                     Err(error) => {
                         worker.fail_run(run_id, format!("创建异步运行时失败: {error}"));
@@ -1450,6 +2263,38 @@ impl AppService {
         }
     }
 
+    /// Render a redacted batch run report (`"text"` or `"json"`) using
+    /// `kitepost_core::report::render`.
+    pub fn export_run_report(&self, args: ExportRunReportArgs) -> Result<ExportPayload> {
+        let format = ReportFormat::parse(&args.format)?;
+        let state = self.lock();
+        let record = state
+            .runs
+            .get(&args.run_id)
+            .ok_or_else(|| KitepostError::not_found(format!("运行不存在: {}", args.run_id)))?;
+        if let Some(message) = &record.error_message {
+            return Err(KitepostError::internal(message.clone()));
+        }
+        let report = record
+            .report
+            .as_ref()
+            .ok_or_else(|| KitepostError::conflict("批量运行尚未结束"))?;
+        let content = render_report(report, format)?;
+        let ext = match format {
+            ReportFormat::Json => "json",
+            ReportFormat::Text => "txt",
+        };
+        let file_name = format!(
+            "{}-report.{ext}",
+            safe_file_stem(&report.redactor.redact(&report.collection_name))
+        );
+        Ok(ExportPayload {
+            file_name,
+            content,
+            include_secrets: false,
+        })
+    }
+
     pub fn active_run(&self) -> Option<ActiveRunInfo> {
         let state = self.lock();
         let run_id = state.active_run?;
@@ -1464,8 +2309,15 @@ impl AppService {
         Some(ActiveRunInfo { run_id, progress })
     }
 
-    fn complete_run(&self, report: &RunReport, pending_finished: Arc<Mutex<Option<RunEvent>>>) {
-        let result = build_run_result(report);
+    fn complete_run(
+        &self,
+        report: RunReport,
+        pending_finished: Arc<Mutex<Option<RunEvent>>>,
+        start_generation: u64,
+        initial_cookies: &[StoredCookie],
+    ) {
+        let run_id = report.run_id;
+        let result = build_run_result(&report);
         let pending_progress = match pending_finished.lock() {
             Ok(mut slot) => match slot.take() {
                 Some(RunEvent::RunFinished { progress, .. }) => Some(progress),
@@ -1473,27 +2325,36 @@ impl AppService {
             },
             Err(_) => None,
         };
-        let final_progress =
-            pending_progress.unwrap_or_else(|| progress_from_report(report));
+        let final_progress = pending_progress.unwrap_or_else(|| progress_from_report(&report));
         {
             let mut state = self.lock();
-            let history_result = record_run_history(&mut state.workspace, report);
-            if let Some(record) = state.runs.get_mut(&report.run_id) {
+            if state.workspace_generation == start_generation {
+                merge_cookie_jar_diff(
+                    state.workspace.cookies_mut(),
+                    initial_cookies,
+                    &report.cookie_jar,
+                );
+                if let Err(error) = state.workspace.persist_cookies_if_enabled() {
+                    let safe = error.redacted(&report.redactor);
+                    state.push_log("warn", format!("批量运行保存 Cookie 失败: {}", safe.message));
+                }
+                if let Err(error) = record_run_history(&mut state.workspace, &report) {
+                    let safe = error.redacted(&report.redactor);
+                    state.push_log("warn", format!("批量运行写入历史失败: {}", safe.message));
+                }
+            }
+            let summary = report.summary.clone();
+            if let Some(record) = state.runs.get_mut(&run_id) {
                 record.finished = true;
                 record.result = Some(result);
+                record.report = Some(report);
                 record.final_progress = Some(final_progress.clone());
             }
-            state.finish_run(report.run_id);
-            if let Err(error) = history_result {
-                let safe = error.redacted(&report.redactor);
-                state.push_log("warn", format!("批量运行写入历史失败: {}", safe.message));
-            }
-            let summary = &report.summary;
+            state.finish_run(run_id);
             state.push_log(
                 "info",
                 format!(
-                    "批量运行 {} 完成: 通过 {}，失败 {}，取消 {}，未执行 {}，断言 {}/{}",
-                    report.run_id,
+                    "批量运行 {run_id} 完成: 通过 {}，失败 {}，取消 {}，未执行 {}，断言 {}/{}",
                     summary.passed,
                     summary.failed,
                     summary.cancelled,
@@ -1504,7 +2365,7 @@ impl AppService {
             );
         }
         let payload = serde_json::to_value(RunEvent::RunFinished {
-            run_id: report.run_id,
+            run_id,
             progress: final_progress,
         })
         .unwrap_or(Value::Null);
@@ -1690,6 +2551,45 @@ impl AppService {
         Ok(path.display().to_string())
     }
 
+    /// Import a local OpenAPI 3.x / Swagger 2.0 document (JSON or YAML) into
+    /// the workspace. Invalid specs and duplicate collection names fail before
+    /// modifying any workspace files.
+    pub fn import_openapi_text(&self, args: ImportOpenApiTextArgs) -> Result<ImportResultDto> {
+        let mut state = self.lock();
+        let imported = import_openapi_into_workspace(
+            &mut state.workspace,
+            &args.text,
+            OpenApiImportOptions {
+                grouping: args.grouping,
+            },
+        )?;
+        state.push_log(
+            "info",
+            format!(
+                "导入 OpenAPI 集合 {}（{} 条警告）",
+                imported.collection.id,
+                imported.warnings.len()
+            ),
+        );
+        Ok(ImportResultDto {
+            kind: ImportKind::Collection,
+            collection: Some(imported.collection),
+            environment: None,
+            warnings: imported.warnings,
+            saved: true,
+        })
+    }
+
+    /// Read a local OpenAPI 3.x / Swagger 2.0 file (JSON or YAML) and import it
+    /// into the workspace.
+    pub fn import_openapi_file(&self, args: ImportOpenApiFileArgs) -> Result<ImportResultDto> {
+        let text = read_text_file(Path::new(&args.path))?;
+        self.import_openapi_text(ImportOpenApiTextArgs {
+            text,
+            grouping: args.grouping,
+        })
+    }
+
     /// Parse a pasted cURL command through the core parser. `warnings` and the
     /// `blocked` flag are forwarded unchanged.
     pub fn import_curl(&self, command: &str) -> Result<CurlImportDto> {
@@ -1701,21 +2601,217 @@ impl AppService {
         })
     }
 
-    /// Generate a copyable cURL command from a request model. Secrets are
-    /// redacted by default while `{{variable}}` references are preserved.
-    pub fn export_curl(&self, args: ExportCurlArgs) -> String {
-        core_export_curl_with_options(
+    /// Generate a code snippet in one of the 6 supported languages from a
+    /// request, resolving inherited auth when `collection_id` is given and
+    /// redacting secrets by default.
+    pub fn generate_snippet(&self, args: GenerateSnippetArgs) -> String {
+        let state = self.lock();
+        let collection = args
+            .collection_id
+            .and_then(|id| state.workspace.collection(id))
+            .cloned()
+            .unwrap_or_else(|| Collection::new(""));
+        let environment = args
+            .environment_id
+            .and_then(|id| state.workspace.environment(id))
+            .cloned();
+        let folders: Vec<&Folder> = collection
+            .flatten_requests()
+            .into_iter()
+            .find(|flat| flat.request.id == args.request.id)
+            .map(|flat| flat.folders)
+            .unwrap_or_default();
+        let effective_auth = resolve_auth(&collection, &folders, &args.request);
+        // Use workspace/collection/environment/cookie secrets as the redactor;
+        // `core_generate_snippet` applies `redact_request_snapshot` to the
+        // request's own secret-flagged params and auth literals while
+        // preserving `{{variable}}` template references like `Bearer {{token}}`.
+        let mut redactor = state.workspace.redactor();
+        redactor.register_collection(&collection);
+        if let Some(env) = environment.as_ref() {
+            redactor.register_environment(env);
+        }
+        if let Some(proxy) = args
+            .request
+            .http_options
+            .as_ref()
+            .and_then(|opts| opts.proxy.as_ref())
+        {
+            redactor.register_proxy(proxy);
+        }
+        redactor.register_url_encoded_variants_for_existing();
+        core_generate_snippet(
             &args.request,
-            CurlExportOptions {
+            &effective_auth,
+            &redactor,
+            args.target,
+            SnippetOptions {
                 redact_secrets: args.redact_secrets,
             },
         )
+    }
+
+    /// Generate a copyable cURL command from a request model. Secrets are
+    /// redacted by default while `{{variable}}` references are preserved.
+    pub fn export_curl(&self, args: ExportCurlArgs) -> String {
+        self.generate_snippet(GenerateSnippetArgs {
+            request: args.request,
+            target: SnippetTarget::Curl,
+            collection_id: args.collection_id,
+            environment_id: args.environment_id,
+            redact_secrets: args.redact_secrets,
+        })
     }
 }
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+fn snapshot_from_state(state: &ServiceState) -> WorkspaceSnapshot {
+    WorkspaceSnapshot {
+        data_dir: state.root.display().to_string(),
+        collections: state.workspace.collections().to_vec(),
+        environments: state.workspace.environments().to_vec(),
+        settings: state.workspace.settings().clone(),
+        history: state
+            .workspace
+            .history_newest_first()
+            .into_iter()
+            .cloned()
+            .collect(),
+        warnings: state.workspace.warnings().to_vec(),
+    }
+}
+
+fn load_preferences(config_dir: &Path) -> Result<AppPreferences> {
+    let path = config_dir.join(PREFERENCES_FILE);
+    if !path.exists() {
+        return Ok(AppPreferences::default());
+    }
+    let text = fs::read_to_string(&path).map_err(|err| {
+        let mut e = KitepostError::from(err);
+        e.path = Some(path.display().to_string());
+        e
+    })?;
+    let parsed: AppPreferences = serde_json::from_str(&text).map_err(|err| {
+        let mut e = KitepostError::corrupt_data(format!("解析应用偏好失败: {err}"));
+        e.path = Some(path.display().to_string());
+        e
+    })?;
+    Ok(parsed.normalized())
+}
+
+fn save_preferences(config_dir: &Path, prefs: &AppPreferences) -> Result<()> {
+    let path = config_dir.join(PREFERENCES_FILE);
+    let content = serde_json::to_string_pretty(prefs)?;
+    atomic_write_text(&path, &content)
+}
+
+fn open_directory_in_os(dir: &Path) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = Command::new("open");
+        c.arg(dir);
+        c
+    };
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = Command::new("explorer");
+        c.arg(dir);
+        c
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut cmd = {
+        let mut c = Command::new("xdg-open");
+        c.arg(dir);
+        c
+    };
+    cmd.spawn()
+        .map_err(|err| KitepostError::io(format!("打开系统文件管理器失败: {err}")))?;
+    Ok(())
+}
+
+fn extract_content_type(headers: &[(String, String)]) -> Option<String> {
+    headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+        .map(|(_, value)| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+fn safe_image_mime(content_type: Option<&str>) -> Option<&'static str> {
+    let media_type = content_type?.split(';').next()?.trim().to_ascii_lowercase();
+    match media_type.as_str() {
+        "image/png" => Some("image/png"),
+        "image/jpeg" | "image/jpg" => Some("image/jpeg"),
+        "image/gif" => Some("image/gif"),
+        "image/webp" => Some("image/webp"),
+        "image/svg+xml" => Some("image/svg+xml"),
+        _ => None,
+    }
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn build_image_data_url(content_type: Option<&str>, bytes: &[u8]) -> Option<String> {
+    let mime = safe_image_mime(content_type)?;
+    if bytes.is_empty() || bytes.len() > MAX_IMAGE_PREVIEW_BYTES {
+        return None;
+    }
+    Some(format!("data:{mime};base64,{}", encode_base64(bytes)))
+}
+
+fn utf8_truncated_preview(bytes: &[u8], max_bytes: usize) -> (String, bool) {
+    if bytes.len() <= max_bytes {
+        return (String::from_utf8_lossy(bytes).into_owned(), false);
+    }
+    // Back off up to 3 bytes to avoid splitting a multi-byte UTF-8 sequence.
+    let mut end = max_bytes;
+    while end > 0 && end > max_bytes.saturating_sub(4) && (bytes[end] & 0b1100_0000) == 0b1000_0000 {
+        end -= 1;
+    }
+    (String::from_utf8_lossy(&bytes[..end]).into_owned(), true)
+}
+
+fn merge_cookie_jar_diff(target: &mut CookieJar, before: &[StoredCookie], after: &CookieJar) {
+    for old in before {
+        let still_present = after.list().iter().any(|cookie| {
+            cookie.name == old.name && cookie.domain == old.domain && cookie.path == old.path
+        });
+        if !still_present {
+            target.delete(&old.domain, &old.path, &old.name);
+        }
+    }
+    for updated in after.list() {
+        let unchanged = before.iter().any(|old| old == updated);
+        if !unchanged {
+            target.upsert(updated.clone());
+        }
+    }
+}
 
 fn run_event_name(event: &RunEvent) -> &'static str {
     match event {
@@ -1768,7 +2864,9 @@ fn build_run_result(report: &RunReport) -> RunResultDto {
         requests: report
             .requests
             .iter()
-            .map(|result| RequestResultDto::from_result(result, redactor, false))
+            .map(|result| {
+                RequestResultDto::from_result_with_options(result, redactor, false, true)
+            })
             .collect(),
         exit_code: exit.as_i32(),
         exit_reason: exit.reason().to_string(),
@@ -1920,8 +3018,8 @@ fn safe_file_stem(name: &str) -> String {
     }
 }
 
-/// Atomically write UTF-8 text through a same-directory temp file + rename.
-fn atomic_write_text(path: &Path, content: &str) -> Result<()> {
+/// Atomically write raw bytes through a same-directory temp file + rename.
+fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -1937,7 +3035,7 @@ fn atomic_write_text(path: &Path, content: &str) -> Result<()> {
             .write(true)
             .create_new(true)
             .open(&temp_path)?;
-        file.write_all(content.as_bytes())?;
+        file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
         fs::rename(&temp_path, path)?;
@@ -1947,6 +3045,11 @@ fn atomic_write_text(path: &Path, content: &str) -> Result<()> {
         let _ = fs::remove_file(&temp_path);
     }
     result
+}
+
+/// Atomically write UTF-8 text through a same-directory temp file + rename.
+fn atomic_write_text(path: &Path, content: &str) -> Result<()> {
+    atomic_write_bytes(path, content.as_bytes())
 }
 
 // ---------------------------------------------------------------------------
@@ -2280,6 +3383,49 @@ mod tests {
         (StatusCode::INTERNAL_SERVER_ERROR, "boom").into_response()
     }
 
+    async fn large_handler() -> Response {
+        // 2.5 MiB body exceeding MAX_PREVIEW_BYTES (2 MiB).
+        let payload = "A".repeat(2 * 1024 * 1024 + 512 * 1024);
+        (
+            StatusCode::OK,
+            [(axum::http::header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            payload,
+        )
+            .into_response()
+    }
+
+    async fn image_handler() -> Response {
+        // Minimal valid PNG header + non-UTF8 binary payload.
+        let bytes: Vec<u8> = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0xFF, 0x00, 0xAB];
+        (
+            StatusCode::OK,
+            [(axum::http::header::CONTENT_TYPE, "image/png")],
+            bytes,
+        )
+            .into_response()
+    }
+
+    async fn login_cookie_handler() -> Response {
+        (
+            StatusCode::OK,
+            [(
+                axum::http::header::SET_COOKIE,
+                "session_id=SUPER-SECRET-COOKIE-9988; Path=/; HttpOnly; SameSite=Lax",
+            )],
+            Json(json!({ "logged_in": true })),
+        )
+            .into_response()
+    }
+
+    async fn check_cookie_handler(headers: HeaderMap) -> Response {
+        let cookie = headers
+            .get(axum::http::header::COOKIE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        Json(json!({ "cookie": cookie })).into_response()
+    }
+
     struct TestServer {
         addr: std::net::SocketAddr,
         state: Arc<ServerState>,
@@ -2294,6 +3440,10 @@ mod tests {
                 .route("/fail", any(status_handler))
                 .route("/slow", any(echo_handler))
                 .route("/delay/{ms}", any(echo_handler))
+                .route("/large", any(large_handler))
+                .route("/image", any(image_handler))
+                .route("/login-cookie", any(login_cookie_handler))
+                .route("/check-cookie", any(check_cookie_handler))
                 .with_state(state.clone());
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
                 .await
@@ -2613,6 +3763,7 @@ mod tests {
 
         let response = service
             .send_request(SendRequestArgs {
+                tab_id: None,
                 request_seq: 1,
                 request_id: request.id,
                 request: request.clone(),
@@ -2671,6 +3822,7 @@ mod tests {
 
         let response = service
             .send_request(SendRequestArgs {
+                tab_id: None,
                 request_seq: 1,
                 request_id: request.id,
                 request: request.clone(),
@@ -2715,6 +3867,7 @@ mod tests {
         let request = simple_request("Missing", HttpMethod::Get, "http://127.0.0.1/{{nope}}");
         let response = service
             .send_request(SendRequestArgs {
+                tab_id: None,
                 request_seq: 1,
                 request_id: request.id,
                 request: request.clone(),
@@ -2734,6 +3887,7 @@ mod tests {
         let slow = simple_request("Slow", HttpMethod::Get, &server.url("/slow"));
         let response = service
             .send_request(SendRequestArgs {
+                tab_id: None,
                 request_seq: 2,
                 request_id: slow.id,
                 request: slow.clone(),
@@ -2757,6 +3911,7 @@ mod tests {
         );
         let response = service
             .send_request(SendRequestArgs {
+                tab_id: None,
                 request_seq: 3,
                 request_id: refused.id,
                 request: refused.clone(),
@@ -2792,6 +3947,7 @@ mod tests {
         let send = tokio::spawn(async move {
             service_task
                 .send_request(SendRequestArgs {
+                    tab_id: None,
                     request_seq: 1,
                     request_id,
                     request,
@@ -2838,6 +3994,7 @@ mod tests {
         let slow_send = tokio::spawn(async move {
             service_task
                 .send_request(SendRequestArgs {
+                    tab_id: None,
                     request_seq: 1,
                     request_id: slow_id,
                     request: slow,
@@ -2852,6 +4009,7 @@ mod tests {
         // A newer send supersedes seq 1 and completes with the real result.
         let second = service
             .send_request(SendRequestArgs {
+                tab_id: None,
                 request_seq: 2,
                 request_id: fast_id,
                 request: fast.clone(),
@@ -2914,6 +4072,7 @@ mod tests {
         // Non-increasing sequence numbers are rejected.
         let error = service
             .send_request(SendRequestArgs {
+                tab_id: None,
                 request_seq: 2,
                 request_id: slow_id,
                 request: fast,
@@ -2940,6 +4099,7 @@ mod tests {
         let request = collection.find_request(request_id).unwrap().clone();
         let response = service
             .send_request(SendRequestArgs {
+                tab_id: None,
                 request_seq: 1,
                 request_id,
                 request: request.clone(),
@@ -2985,6 +4145,7 @@ mod tests {
         );
         let response = service
             .send_request(SendRequestArgs {
+                tab_id: None,
                 request_seq: 2,
                 request_id: error_request.id,
                 request: error_request.clone(),
@@ -3046,6 +4207,7 @@ mod tests {
         // --- Scenario 1 assertions ---
         let response = service
             .send_request(SendRequestArgs {
+                tab_id: None,
                 request_seq: 1,
                 request_id: invalid.id,
                 request: invalid.clone(),
@@ -3085,6 +4247,7 @@ mod tests {
         // --- Scenario 2 assertions ---
         let response = service
             .send_request(SendRequestArgs {
+                tab_id: None,
                 request_seq: 2,
                 request_id: assertion.id,
                 request: assertion.clone(),
@@ -3159,6 +4322,7 @@ mod tests {
                 handle: RunHandle::new(),
                 finished: false,
                 result: None,
+                report: None,
                 final_progress: None,
                 error_message: None,
             });
@@ -3477,6 +4641,8 @@ mod tests {
         let exported = service.export_curl(ExportCurlArgs {
             request: request.clone(),
             redact_secrets: true,
+            collection_id: None,
+            environment_id: None,
         });
         assert!(exported.contains("{{path}}"));
         assert!(exported.contains("{{token}}"));
@@ -3484,6 +4650,8 @@ mod tests {
         let raw = service.export_curl(ExportCurlArgs {
             request,
             redact_secrets: false,
+            collection_id: None,
+            environment_id: None,
         });
         assert!(raw.contains("LITERAL-CURL-SECRET"));
     }
@@ -3523,5 +4691,524 @@ mod tests {
         assert_eq!(redactor.redact("P%23ssw0rd!2027"), REDACTED_PLACEHOLDER);
         assert_eq!(redactor.redact("p#ssword123"), REDACTED_PLACEHOLDER);
         assert_eq!(redactor.redact("1%23abcdef0123"), REDACTED_PLACEHOLDER);
+    }
+
+    // ------------------------------------------------------------------
+    // T3: Multi-tab concurrency, response byte cache, app prefs,
+    // multi-workspace switching, report export, cookies, OpenAPI, snippets
+    // ------------------------------------------------------------------
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn multi_tab_concurrent_sends_do_not_cancel_or_overwrite_each_other() {
+        let server = TestServer::start().await;
+        let (_dir, _sink, service) = new_service();
+        let collection = service
+            .create_collection(CreateCollectionArgs {
+                name: "Tabs".into(),
+                description: None,
+            })
+            .unwrap();
+
+        let slow_a = simple_request("SlowA", HttpMethod::Get, &server.url("/delay/350"));
+        let fast_b = simple_request("FastB", HttpMethod::Get, &server.url("/ok"));
+        let slow_a_id = slow_a.id;
+        let fast_b_id = fast_b.id;
+
+        let svc_a = service.clone();
+        let handle_a = tokio::spawn(async move {
+            svc_a
+                .send_request(SendRequestArgs {
+                    tab_id: Some("tab-a".into()),
+                    request_seq: 1,
+                    request_id: slow_a_id,
+                    request: slow_a,
+                    collection_id: Some(collection.id),
+                    environment_id: None,
+                    timeout_ms: Some(10_000),
+                })
+                .await
+        });
+        assert!(server.state.wait_hits(1));
+
+        // Sending in tab-b while tab-a is in-flight must NOT cancel tab-a.
+        let resp_b = service
+            .send_request(SendRequestArgs {
+                tab_id: Some("tab-b".into()),
+                request_seq: 1,
+                request_id: fast_b_id,
+                request: fast_b,
+                collection_id: Some(collection.id),
+                environment_id: None,
+                timeout_ms: Some(10_000),
+            })
+            .await
+            .expect("tab-b send");
+        assert!(resp_b.accepted);
+        assert_eq!(resp_b.tab_id, "tab-b");
+        assert_eq!(resp_b.result.as_ref().unwrap().status, RequestStatus::Passed);
+
+        let resp_a = handle_a.await.expect("join a").expect("tab-a send");
+        assert!(resp_a.accepted);
+        assert_eq!(resp_a.tab_id, "tab-a");
+        assert_eq!(resp_a.result.as_ref().unwrap().status, RequestStatus::Passed);
+
+        // Each tab keeps its own independent result.
+        assert_eq!(
+            service.current_result_for_tab("tab-a").unwrap().request_id,
+            slow_a_id
+        );
+        assert_eq!(
+            service.current_result_for_tab("tab-b").unwrap().request_id,
+            fast_b_id
+        );
+
+        // Cancelling tab-c does not cancel tab-d.
+        let slow_c = simple_request("SlowC", HttpMethod::Get, &server.url("/slow"));
+        let slow_d = simple_request("SlowD", HttpMethod::Get, &server.url("/delay/300"));
+        let slow_c_id = slow_c.id;
+        let slow_d_id = slow_d.id;
+        let svc_c = service.clone();
+        let svc_d = service.clone();
+        let h_c = tokio::spawn(async move {
+            svc_c
+                .send_request(SendRequestArgs {
+                    tab_id: Some("tab-c".into()),
+                    request_seq: 1,
+                    request_id: slow_c_id,
+                    request: slow_c,
+                    collection_id: Some(collection.id),
+                    environment_id: None,
+                    timeout_ms: Some(10_000),
+                })
+                .await
+        });
+        let h_d = tokio::spawn(async move {
+            svc_d
+                .send_request(SendRequestArgs {
+                    tab_id: Some("tab-d".into()),
+                    request_seq: 1,
+                    request_id: slow_d_id,
+                    request: slow_d,
+                    collection_id: Some(collection.id),
+                    environment_id: None,
+                    timeout_ms: Some(10_000),
+                })
+                .await
+        });
+        assert!(server.state.wait_hits(4));
+        assert!(service.cancel_request_in_tab(Some("tab-c"), 1, slow_c_id));
+        let res_c = h_c.await.unwrap().unwrap();
+        let res_d = h_d.await.unwrap().unwrap();
+        assert_eq!(res_c.result.unwrap().status, RequestStatus::Cancelled);
+        assert_eq!(res_d.result.unwrap().status, RequestStatus::Passed);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn large_response_truncates_preview_and_binary_image_saves_exact_bytes_without_history_leak() {
+        let server = TestServer::start().await;
+        let (dir, _sink, service) = new_service();
+
+        // 1. > 2 MiB response truncates preview and serves full text from cache.
+        let large_req = simple_request("Large", HttpMethod::Get, &server.url("/large"));
+        let large_resp = service
+            .send_request(SendRequestArgs {
+                tab_id: Some("tab-large".into()),
+                request_seq: 1,
+                request_id: large_req.id,
+                request: large_req,
+                collection_id: None,
+                environment_id: None,
+                timeout_ms: Some(10_000),
+            })
+            .await
+            .unwrap();
+        let payload = large_resp.result.unwrap().response.unwrap();
+        assert!(payload.body_truncated);
+        assert_eq!(payload.body_len, 2 * 1024 * 1024 + 512 * 1024);
+        assert!(payload.body_text.len() <= MAX_PREVIEW_BYTES);
+        assert!(payload.body_json.is_none());
+
+        let full = service.get_response_full_text(payload.response_id).unwrap();
+        assert_eq!(full.len(), payload.body_len);
+        assert!(service.release_response(payload.response_id));
+        assert_eq!(
+            service.get_response_full_text(payload.response_id).unwrap_err().kind,
+            ErrorKind::NotFound
+        );
+
+        // 2. Binary PNG produces safe image_data_url and saves byte-identical file.
+        let img_req = simple_request("Image", HttpMethod::Get, &server.url("/image"));
+        let img_resp = service
+            .send_request(SendRequestArgs {
+                tab_id: Some("tab-img".into()),
+                request_seq: 1,
+                request_id: img_req.id,
+                request: img_req,
+                collection_id: None,
+                environment_id: None,
+                timeout_ms: Some(10_000),
+            })
+            .await
+            .unwrap();
+        let img_payload = img_resp.result.unwrap().response.unwrap();
+        assert!(!img_payload.body_is_utf8);
+        assert!(!img_payload.body_truncated);
+        assert_eq!(img_payload.content_type.as_deref(), Some("image/png"));
+        let data_url = img_payload.image_data_url.as_deref().expect("image preview");
+        assert!(data_url.starts_with("data:image/png;base64,"));
+
+        let out_file = dir.path().join("saved.png");
+        service
+            .save_response_body(img_payload.response_id, &out_file)
+            .unwrap();
+        let saved_bytes = std::fs::read(&out_file).unwrap();
+        assert_eq!(
+            saved_bytes,
+            vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0xFF, 0x00, 0xAB]
+        );
+
+        // 3. History files must never contain response bodies.
+        for entry in std::fs::read_dir(dir.path().join("history")).unwrap() {
+            let text = std::fs::read_to_string(entry.unwrap().path()).unwrap();
+            assert!(!text.contains(&"A".repeat(1024)));
+            assert!(!text.contains("data:image/png"));
+        }
+    }
+
+    #[test]
+    fn app_preferences_and_atomic_workspace_switching_work_and_reject_corrupt_targets() {
+        let default_dir = tempfile::tempdir().unwrap();
+        let config_dir = tempfile::tempdir().unwrap();
+        let custom_dir = tempfile::tempdir().unwrap();
+        let corrupt_dir = tempfile::tempdir().unwrap();
+
+        let sink = Arc::new(NoopEventSink);
+        let service =
+            AppService::open_with_config(default_dir.path(), config_dir.path(), sink.clone())
+                .unwrap();
+
+        // Default workspace + preferences persistence in config_dir (not workspace).
+        assert!(service.data_dir_info().is_default);
+        let mut prefs = service.app_prefs();
+        prefs.ui.theme = "dark".into();
+        prefs.ui.split_direction = "vertical".into();
+        prefs.ui.sidebar_width = 340;
+        prefs.ui.split_ratio = 0.62;
+        let saved_prefs = service.save_app_prefs(prefs).unwrap();
+        assert_eq!(saved_prefs.ui.theme, "dark");
+        assert_eq!(saved_prefs.ui.split_direction, "vertical");
+        assert!(config_dir.path().join(PREFERENCES_FILE).exists());
+        assert!(!default_dir.path().join(PREFERENCES_FILE).exists());
+
+        // Create data in default workspace.
+        service
+            .create_collection(CreateCollectionArgs {
+                name: "DefaultCol".into(),
+                description: None,
+            })
+            .unwrap();
+
+        // Switch to a valid custom workspace.
+        let snap = service.switch_workspace(custom_dir.path()).unwrap();
+        assert!(snap.collections.is_empty());
+        assert!(!service.data_dir_info().is_default);
+        assert!(service
+            .list_recent_workspaces()
+            .contains(&custom_dir.path().display().to_string()));
+        assert!(!custom_dir.path().join(PREFERENCES_FILE).exists());
+
+        service
+            .create_collection(CreateCollectionArgs {
+                name: "CustomCol".into(),
+                description: None,
+            })
+            .unwrap();
+
+        // Switching to a corrupt workspace fails without altering current workspace or corrupt file.
+        let bad_collections = corrupt_dir.path().join("collections");
+        std::fs::create_dir_all(&bad_collections).unwrap();
+        let bad_file = bad_collections.join(format!("{}.json", Uuid::new_v4()));
+        std::fs::write(&bad_file, "{ broken json").unwrap();
+        let err = service
+            .switch_workspace(corrupt_dir.path())
+            .expect_err("corrupt workspace rejected");
+        assert_eq!(err.kind, ErrorKind::CorruptData);
+        assert_eq!(service.list_collections().len(), 1);
+        assert_eq!(service.list_collections()[0].name, "CustomCol");
+        assert_eq!(std::fs::read_to_string(&bad_file).unwrap(), "{ broken json");
+
+        // Reopening with config_dir restores active custom workspace and dark theme.
+        let reopened =
+            AppService::open_with_config(default_dir.path(), config_dir.path(), sink).unwrap();
+        assert_eq!(reopened.app_prefs().ui.theme, "dark");
+        assert_eq!(reopened.list_collections().len(), 1);
+        assert_eq!(reopened.list_collections()[0].name, "CustomCol");
+
+        // Resetting returns to default workspace with original data intact.
+        let default_snap = reopened.reset_default_workspace().unwrap();
+        assert!(reopened.data_dir_info().is_default);
+        assert_eq!(default_snap.collections.len(), 1);
+        assert_eq!(default_snap.collections[0].name, "DefaultCol");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cookies_auto_roundtrip_crud_persistence_and_redaction() {
+        let server = TestServer::start().await;
+        let (dir, sink, service) = new_service();
+
+        // 1. Login endpoint sets HttpOnly cookie; ResponsePayload exposes parsed Set-Cookie.
+        let login_req = simple_request("Login", HttpMethod::Get, &server.url("/login-cookie"));
+        let login_resp = service
+            .send_request(SendRequestArgs {
+                tab_id: None,
+                request_seq: 1,
+                request_id: login_req.id,
+                request: login_req,
+                collection_id: None,
+                environment_id: None,
+                timeout_ms: Some(10_000),
+            })
+            .await
+            .unwrap();
+        let login_payload = login_resp.result.unwrap().response.unwrap();
+        assert_eq!(login_payload.cookies.len(), 1);
+        assert_eq!(login_payload.cookies[0].name, "session_id");
+        assert!(login_payload.cookies[0].http_only);
+        assert_eq!(service.list_cookies().len(), 1);
+
+        // 2. Follow-up request automatically sends the stored cookie; sent_request redacts it.
+        let check_req = simple_request("Check", HttpMethod::Get, &server.url("/check-cookie"));
+        let check_resp = service
+            .send_request(SendRequestArgs {
+                tab_id: None,
+                request_seq: 2,
+                request_id: check_req.id,
+                request: check_req,
+                collection_id: None,
+                environment_id: None,
+                timeout_ms: Some(10_000),
+            })
+            .await
+            .unwrap();
+        let check_result = check_resp.result.unwrap();
+        assert_eq!(
+            check_result.response.as_ref().unwrap().body_json.as_ref().unwrap()["cookie"],
+            "session_id=SUPER-SECRET-COOKIE-9988"
+        );
+        let sent_json = serde_json::to_string(&check_result.sent_request).unwrap();
+        assert!(!sent_json.contains("SUPER-SECRET-COOKIE-9988"));
+        assert!(!sink.serialized().contains("SUPER-SECRET-COOKIE-9988"));
+        assert!(!serde_json::to_string(&service.logs())
+            .unwrap()
+            .contains("SUPER-SECRET-COOKIE-9988"));
+
+        // 3. Persistence toggle writes and removes cookies.json.
+        let mut settings = service.settings();
+        settings.persist_cookies = Some(true);
+        service.save_settings(settings.clone()).unwrap();
+        assert!(dir.path().join("cookies.json").exists());
+        settings.persist_cookies = Some(false);
+        service.save_settings(settings).unwrap();
+        assert!(!dir.path().join("cookies.json").exists());
+
+        // 4. CRUD: upsert, delete, clear by domain and clear all.
+        service
+            .upsert_cookie(StoredCookie {
+                name: "theme".into(),
+                value: "dark".into(),
+                domain: "example.test".into(),
+                host_only: true,
+                path: "/".into(),
+                expires_at_ms: None,
+                http_only: false,
+                secure: false,
+                same_site: Some("Lax".into()),
+            })
+            .unwrap();
+        assert_eq!(service.list_cookies().len(), 2);
+        assert!(service
+            .delete_cookie(DeleteCookieArgs {
+                domain: "example.test".into(),
+                path: "/".into(),
+                name: "theme".into(),
+            })
+            .unwrap());
+        assert_eq!(service.list_cookies().len(), 1);
+        assert_eq!(service.clear_cookies(None).unwrap(), 1);
+        assert!(service.list_cookies().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn export_run_report_openapi_import_and_multilang_snippets_work() {
+        let server = TestServer::start().await;
+        let (_dir, sink, service) = new_service();
+
+        // 1. OpenAPI YAML import (with OAuth2 warning + tags grouping).
+        let openapi_yaml = r#"
+openapi: 3.0.3
+info:
+  title: PetStore
+  version: 1.0.0
+servers:
+  - url: http://127.0.0.1:8787
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+    oauth:
+      type: oauth2
+      flows:
+        implicit:
+          authorizationUrl: https://example.com/auth
+          scopes: {}
+paths:
+  /pets:
+    get:
+      tags: [Pets]
+      summary: List pets
+      responses:
+        '200':
+          description: ok
+"#;
+        let imported = service
+            .import_openapi_text(ImportOpenApiTextArgs {
+                text: openapi_yaml.into(),
+                grouping: OpenApiGrouping::Tags,
+            })
+            .unwrap();
+        assert_eq!(imported.kind, ImportKind::Collection);
+        let openapi_col = imported.collection.unwrap();
+        assert_eq!(openapi_col.name, "PetStore");
+        assert!(!imported.warnings.is_empty());
+
+        // 2. 6-language snippet generation with inherited collection auth + secret redaction.
+        let mut col = Collection::new("SnippetApi");
+        col.auth = kitepost_core::model::Auth::Bearer {
+            token: "SNIPPET-SECRET-TOKEN-4455".into(),
+        };
+        let mut req = simple_request("Create", HttpMethod::Post, "{{baseUrl}}/items");
+        req.body = RequestBody::Raw {
+            content_type: "application/json".into(),
+            text: "{\"ok\":true}".into(),
+        };
+        col.items.push(Item::Request(req.clone()));
+        service.save_collection(col.clone()).unwrap();
+
+        for target in SnippetTarget::ALL {
+            let redacted = service.generate_snippet(GenerateSnippetArgs {
+                request: req.clone(),
+                target,
+                collection_id: Some(col.id),
+                environment_id: None,
+                redact_secrets: true,
+            });
+            assert!(!redacted.is_empty());
+            assert!(
+                !redacted.contains("SNIPPET-SECRET-TOKEN-4455"),
+                "target {target} leaked secret: {redacted}"
+            );
+            assert!(
+                redacted.contains("{{baseUrl}}"),
+                "target {target} lost template var: {redacted}"
+            );
+
+            let plain = service.generate_snippet(GenerateSnippetArgs {
+                request: req.clone(),
+                target,
+                collection_id: Some(col.id),
+                environment_id: None,
+                redact_secrets: false,
+            });
+            assert!(
+                plain.contains("SNIPPET-SECRET-TOKEN-4455"),
+                "target {target} missing plaintext when opted in: {plain}"
+            );
+        }
+
+        // 3. Batch run report export (text & json, redacted) + response_summary.
+        let mut batch_col = Collection::new("ReportCol");
+        let mut batch_req = simple_request("Ping", HttpMethod::Get, &server.url("/ok"));
+        batch_req.auth = kitepost_core::model::Auth::Bearer {
+            token: "BATCH-REPORT-SECRET-9900".into(),
+        };
+        batch_col.items.push(Item::Request(batch_req));
+        service.save_collection(batch_col.clone()).unwrap();
+
+        let started = service
+            .start_run(StartRunArgs {
+                collection_id: batch_col.id,
+                folder: None,
+                environment_id: None,
+                timeout_ms: Some(5000),
+            })
+            .unwrap();
+        assert!(sink.wait_for(|events| events
+            .iter()
+            .any(|(name, _)| name == EVENT_RUN_FINISHED)));
+
+        let run_result = service.run_result(started.run_id).unwrap();
+        let summary = run_result.requests[0]
+            .response_summary
+            .as_ref()
+            .expect("response summary");
+        assert_eq!(summary.status, 200);
+        assert!(!summary.body_preview.contains("BATCH-REPORT-SECRET-9900"));
+
+        let json_report = service
+            .export_run_report(ExportRunReportArgs {
+                run_id: started.run_id,
+                format: "json".into(),
+            })
+            .unwrap();
+        assert!(json_report.file_name.ends_with(".json"));
+        assert!(!json_report.content.contains("BATCH-REPORT-SECRET-9900"));
+        let parsed: Value = serde_json::from_str(&json_report.content).unwrap();
+        assert_eq!(parsed["exit_code"], 0);
+
+        let text_report = service
+            .export_run_report(ExportRunReportArgs {
+                run_id: started.run_id,
+                format: "text".into(),
+            })
+            .unwrap();
+        assert!(text_report.file_name.ends_with(".txt"));
+        assert!(!text_report.content.contains("BATCH-REPORT-SECRET-9900"));
+    }
+
+    #[test]
+    fn base64_encoder_matches_rfc4648_vectors() {
+        assert_eq!(encode_base64(b""), "");
+        assert_eq!(encode_base64(b"f"), "Zg==");
+        assert_eq!(encode_base64(b"fo"), "Zm8=");
+        assert_eq!(encode_base64(b"foo"), "Zm9v");
+        assert_eq!(encode_base64(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn response_cache_enforces_lru_bounds_and_image_preview_cap() {
+        let mut cache = ResponseCache::default();
+        let mut ids = Vec::new();
+        for i in 0..=MAX_CACHED_RESPONSES {
+            let id = Uuid::new_v4();
+            ids.push(id);
+            assert!(cache.insert(id, vec![i as u8; 16], Some("application/octet-stream".into())));
+            if i == 0 {
+                // Touch ids[0] won't protect it once 32 newer inserts arrive.
+            }
+        }
+        assert_eq!(cache.entries.len(), MAX_CACHED_RESPONSES);
+        assert!(cache.get(ids[0]).is_none(), "oldest entry evicted");
+        assert!(cache.get(ids[1]).is_some(), "second entry retained and bumped");
+        let extra = Uuid::new_v4();
+        assert!(cache.insert(extra, vec![1; 16], None));
+        assert!(cache.get(ids[1]).is_some(), "recently accessed entry kept");
+        assert!(cache.get(ids[2]).is_none(), "least recently used evicted");
+
+        // Oversized image (> 5 MiB) does not produce an inline data URL.
+        let oversized = vec![0x89u8; MAX_IMAGE_PREVIEW_BYTES + 1];
+        assert!(build_image_data_url(Some("image/png"), &oversized).is_none());
+        // Non-image MIME types never produce an image data URL.
+        assert!(build_image_data_url(Some("text/html"), b"<svg/>").is_none());
     }
 }

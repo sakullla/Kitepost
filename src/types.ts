@@ -70,7 +70,27 @@ export type RequestBody =
   | { type: "none" }
   | { type: "raw"; content_type: string; text: string }
   | { type: "url_encoded"; params: Param[] }
-  | { type: "multipart"; parts: FormPart[] };
+  | { type: "multipart"; parts: FormPart[] }
+  | { type: "binary"; path: string; content_type?: string | null };
+
+export type ProxyMode = "system" | "direct" | "custom";
+
+export interface ProxyConfig {
+  mode: ProxyMode;
+  url?: string | null;
+  username?: string | null;
+  password?: string | null;
+  no_proxy?: string | null;
+}
+
+export interface HttpOptions {
+  follow_redirects?: boolean | null;
+  max_redirects?: number | null;
+  verify_tls?: boolean | null;
+  proxy?: ProxyConfig | null;
+  auto_send_cookies?: boolean | null;
+  auto_store_cookies?: boolean | null;
+}
 
 export type ScriptStage = "pre_request" | "post_response";
 
@@ -95,6 +115,7 @@ export interface Request {
   auth: Auth;
   scripts: Scripts;
   timeout_ms?: number | null;
+  http_options?: HttpOptions | null;
 }
 
 export interface Folder {
@@ -141,6 +162,13 @@ export interface HistoryEntry {
 export interface Settings {
   active_environment_id?: Uuid | null;
   default_timeout_ms?: number | null;
+  follow_redirects?: boolean | null;
+  max_redirects?: number | null;
+  verify_tls?: boolean | null;
+  proxy?: ProxyConfig | null;
+  auto_send_cookies?: boolean | null;
+  auto_store_cookies?: boolean | null;
+  persist_cookies?: boolean | null;
 }
 
 export interface UnknownFieldWarning {
@@ -160,6 +188,78 @@ export interface WorkspaceSnapshot {
 export interface DataDirInfo {
   data_dir: string;
   workspace_dir: string;
+  default_data_dir?: string;
+  is_default?: boolean;
+}
+
+export interface LogEntry {
+  timestamp_ms: number;
+  level: string;
+  message: string;
+}
+
+export type ThemeMode = "system" | "light" | "dark";
+
+export type SplitDirection = "horizontal" | "vertical";
+
+export interface UiPreferences {
+  theme: ThemeMode;
+  split_direction: SplitDirection;
+  sidebar_width: number;
+  split_ratio: number;
+  sidebar_collapsed: boolean;
+  response_wrap: boolean;
+  editor_font_size: number;
+}
+
+export interface AppPreferences {
+  active_workspace_dir?: string | null;
+  recent_workspaces: string[];
+  ui: UiPreferences;
+}
+
+export interface ParsedSetCookie {
+  name: string;
+  value: string;
+  domain?: string | null;
+  path?: string | null;
+  expires?: string | null;
+  expires_at_ms?: number | null;
+  max_age?: number | null;
+  http_only: boolean;
+  secure: boolean;
+  same_site?: string | null;
+}
+
+export interface StoredCookie {
+  name: string;
+  value: string;
+  domain: string;
+  host_only: boolean;
+  path: string;
+  expires_at_ms?: number | null;
+  http_only: boolean;
+  secure: boolean;
+  same_site?: string | null;
+}
+
+export interface SentRequestSummary {
+  method: HttpMethod;
+  url: string;
+  headers: [string, string][];
+  tls_verification_skipped: boolean;
+  follow_redirects: boolean;
+}
+
+export interface ResponseSummaryDto {
+  status: number;
+  status_text: string;
+  content_type?: string | null;
+  body_len: number;
+  body_preview: string;
+  body_truncated: boolean;
+  url: string;
+  duration_ms: number;
 }
 
 export type ErrorKind =
@@ -195,13 +295,18 @@ export interface MissingVariable {
 }
 
 export interface ResponsePayload {
+  response_id: Uuid;
   status: number;
   status_text: string;
   headers: [string, string][];
+  content_type?: string | null;
   body_text: string;
   body_len: number;
   body_is_utf8: boolean;
+  body_truncated: boolean;
   body_json?: unknown;
+  cookies: ParsedSetCookie[];
+  image_data_url?: string | null;
   url: string;
   duration_ms: number;
 }
@@ -247,10 +352,13 @@ export interface RequestResultDto {
   assertions: AssertionResult[];
   script_errors: ScriptFailure[];
   error?: KitepostError | null;
+  sent_request?: SentRequestSummary | null;
   response?: ResponsePayload | null;
+  response_summary?: ResponseSummaryDto | null;
 }
 
 export interface SendRequestArgs {
+  tab_id?: string | null;
   request_seq: number;
   request_id: Uuid;
   request: Request;
@@ -260,6 +368,7 @@ export interface SendRequestArgs {
 }
 
 export interface SendResponse {
+  tab_id?: string;
   request_seq: number;
   request_id: Uuid;
   accepted: boolean;
@@ -326,6 +435,40 @@ export interface StartRunResponse {
   total: number;
 }
 
+export interface ActiveRunInfo {
+  run_id: Uuid;
+  progress: RunProgress;
+}
+
+export type ReportFormat = "text" | "json";
+
+export type OpenApiGrouping = "tags" | "path";
+
+export type SnippetTarget =
+  | "curl"
+  | "js_fetch"
+  | "python_requests"
+  | "go_net_http"
+  | "rust_reqwest"
+  | "http_raw";
+
+export const SNIPPET_TARGETS: ReadonlyArray<{ id: SnippetTarget; label: string }> = [
+  { id: "curl", label: "cURL" },
+  { id: "js_fetch", label: "JavaScript (fetch)" },
+  { id: "python_requests", label: "Python (requests)" },
+  { id: "go_net_http", label: "Go (net/http)" },
+  { id: "rust_reqwest", label: "Rust (reqwest)" },
+  { id: "http_raw", label: "HTTP (原始报文)" },
+];
+
+export interface GenerateSnippetArgs {
+  request: Request;
+  target: SnippetTarget;
+  collection_id?: Uuid | null;
+  environment_id?: Uuid | null;
+  redact_secrets?: boolean;
+}
+
 export interface ImportWarning {
   path: string;
   reason: string;
@@ -380,6 +523,7 @@ export interface MoveItemArgs {
 // --- Event payloads -------------------------------------------------------
 
 export interface SingleRequestStartedEvent {
+  tab_id?: string;
   request_seq: number;
   request_id: Uuid;
   path: string;

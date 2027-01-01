@@ -30,6 +30,7 @@
 //! `request_started`, `assertion_result`, `request_finished`, `run_progress`,
 //! `run_finished`.
 
+use kitepost_core::cookies::StoredCookie;
 use kitepost_core::error::{KitepostError, Result};
 use kitepost_core::model::{
     Collection, Environment, Folder, HistoryEntry, Request, Settings,
@@ -40,18 +41,21 @@ use tauri::{AppHandle, State};
 use tauri_plugin_dialog::{DialogExt, FilePath};
 
 use crate::service::{
-    ActiveRunInfo, AppService, CancelRequestArgs, CreateCollectionArgs, CreateEnvironmentArgs,
-    CreateFolderArgs, CreateRequestArgs, CurlImportDto, DataDirInfo, DeleteFolderArgs,
-    DeleteRequestArgs, DuplicateItemArgs, ExportCollectionArgs, ExportCurlArgs,
-    ExportEnvironmentArgs, ExportPayload, GetByIdArgs, ImportCurlArgs, ImportResultDto,
-    ItemMutation, LogEntry, MoveItemArgs, PathArgs, RenameCollectionArgs, RunIdArgs,
-    RunResultDto, SaveCollectionArgs, SaveEnvironmentArgs, SaveFolderArgs, SaveRequestArgs,
-    SaveSettingsArgs, SendRequestArgs, SendResponse, SetActiveEnvironmentArgs, StartRunArgs,
-    StartRunResponse, TextArgs, WorkspaceSnapshot, WriteTextFileArgs,
+    ActiveRunInfo, AppPreferences, AppService, CancelRequestArgs, ClearCookiesArgs,
+    CreateCollectionArgs, CreateEnvironmentArgs, CreateFolderArgs, CreateRequestArgs,
+    CurlImportDto, DataDirInfo, DeleteCookieArgs, DeleteFolderArgs, DeleteRequestArgs,
+    DuplicateItemArgs, ExportCollectionArgs, ExportCurlArgs, ExportEnvironmentArgs, ExportPayload,
+    ExportRunReportArgs, GenerateSnippetArgs, GetByIdArgs, ImportCurlArgs, ImportOpenApiFileArgs,
+    ImportOpenApiTextArgs, ImportResultDto, ItemMutation, LogEntry, MoveItemArgs, PathArgs,
+    RenameCollectionArgs, ResponseIdArgs, RunIdArgs, RunResultDto, SaveAppPrefsArgs,
+    SaveCollectionArgs, SaveEnvironmentArgs, SaveFolderArgs, SaveRequestArgs,
+    SaveResponseBodyArgs, SaveSettingsArgs, SendRequestArgs, SendResponse,
+    SetActiveEnvironmentArgs, StartRunArgs, StartRunResponse, SwitchWorkspaceArgs, TextArgs,
+    UpsertCookieArgs, WorkspaceSnapshot, WriteTextFileArgs,
 };
 
 // ---------------------------------------------------------------------------
-// Workspace / logs
+// Workspace / logs / preferences / multi-workspace
 // ---------------------------------------------------------------------------
 
 #[tauri::command]
@@ -67,6 +71,42 @@ pub fn get_workspace(service: State<'_, AppService>) -> WorkspaceSnapshot {
 #[tauri::command]
 pub fn get_logs(service: State<'_, AppService>) -> Vec<LogEntry> {
     service.logs()
+}
+
+#[tauri::command]
+pub fn get_app_prefs(service: State<'_, AppService>) -> AppPreferences {
+    service.app_prefs()
+}
+
+#[tauri::command]
+pub fn save_app_prefs(
+    service: State<'_, AppService>,
+    args: SaveAppPrefsArgs,
+) -> Result<AppPreferences> {
+    service.save_app_prefs(args.prefs)
+}
+
+#[tauri::command]
+pub fn list_recent_workspaces(service: State<'_, AppService>) -> Vec<String> {
+    service.list_recent_workspaces()
+}
+
+#[tauri::command]
+pub fn switch_workspace(
+    service: State<'_, AppService>,
+    args: SwitchWorkspaceArgs,
+) -> Result<WorkspaceSnapshot> {
+    service.switch_workspace(&args.path)
+}
+
+#[tauri::command]
+pub fn reset_default_workspace(service: State<'_, AppService>) -> Result<WorkspaceSnapshot> {
+    service.reset_default_workspace()
+}
+
+#[tauri::command]
+pub fn open_data_dir(service: State<'_, AppService>) -> Result<String> {
+    service.open_data_dir()
 }
 
 // ---------------------------------------------------------------------------
@@ -225,7 +265,34 @@ pub fn clear_history(service: State<'_, AppService>) -> Result<usize> {
 }
 
 // ---------------------------------------------------------------------------
-// Single request send / cancel
+// Cookies
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub fn list_cookies(service: State<'_, AppService>) -> Vec<StoredCookie> {
+    service.list_cookies()
+}
+
+#[tauri::command]
+pub fn upsert_cookie(
+    service: State<'_, AppService>,
+    args: UpsertCookieArgs,
+) -> Result<Vec<StoredCookie>> {
+    service.upsert_cookie(args.cookie)
+}
+
+#[tauri::command]
+pub fn delete_cookie(service: State<'_, AppService>, args: DeleteCookieArgs) -> Result<bool> {
+    service.delete_cookie(args)
+}
+
+#[tauri::command]
+pub fn clear_cookies(service: State<'_, AppService>, args: ClearCookiesArgs) -> Result<usize> {
+    service.clear_cookies(args.domain.as_deref())
+}
+
+// ---------------------------------------------------------------------------
+// Single request send / cancel / response cache
 // ---------------------------------------------------------------------------
 
 #[tauri::command]
@@ -238,12 +305,33 @@ pub async fn send_request(
 
 #[tauri::command]
 pub fn cancel_request(service: State<'_, AppService>, args: CancelRequestArgs) -> bool {
-    service.cancel_request(args.request_seq, args.request_id)
+    service.cancel_request_in_tab(args.tab_id.as_deref(), args.request_seq, args.request_id)
 }
 
 #[tauri::command]
 pub fn get_current_result(service: State<'_, AppService>) -> Option<SendResponse> {
     service.current_result()
+}
+
+#[tauri::command]
+pub fn get_response_full_text(
+    service: State<'_, AppService>,
+    args: ResponseIdArgs,
+) -> Result<String> {
+    service.get_response_full_text(args.response_id)
+}
+
+#[tauri::command]
+pub fn save_response_body(
+    service: State<'_, AppService>,
+    args: SaveResponseBodyArgs,
+) -> Result<String> {
+    service.save_response_body(args.response_id, &args.path)
+}
+
+#[tauri::command]
+pub fn release_response(service: State<'_, AppService>, args: ResponseIdArgs) -> bool {
+    service.release_response(args.response_id)
 }
 
 // ---------------------------------------------------------------------------
@@ -279,6 +367,14 @@ pub fn get_run_result(
 #[tauri::command]
 pub fn get_active_run(service: State<'_, AppService>) -> Option<ActiveRunInfo> {
     service.active_run()
+}
+
+#[tauri::command]
+pub fn export_run_report(
+    service: State<'_, AppService>,
+    args: ExportRunReportArgs,
+) -> Result<ExportPayload> {
+    service.export_run_report(args)
 }
 
 // ---------------------------------------------------------------------------
@@ -342,6 +438,22 @@ pub fn write_text_file(
 }
 
 #[tauri::command]
+pub fn import_openapi_text(
+    service: State<'_, AppService>,
+    args: ImportOpenApiTextArgs,
+) -> Result<ImportResultDto> {
+    service.import_openapi_text(args)
+}
+
+#[tauri::command]
+pub fn import_openapi_file(
+    service: State<'_, AppService>,
+    args: ImportOpenApiFileArgs,
+) -> Result<ImportResultDto> {
+    service.import_openapi_file(args)
+}
+
+#[tauri::command]
 pub fn import_curl(service: State<'_, AppService>, args: ImportCurlArgs) -> Result<CurlImportDto> {
     service.import_curl(&args.command)
 }
@@ -349,6 +461,11 @@ pub fn import_curl(service: State<'_, AppService>, args: ImportCurlArgs) -> Resu
 #[tauri::command]
 pub fn export_curl(service: State<'_, AppService>, args: ExportCurlArgs) -> String {
     service.export_curl(args)
+}
+
+#[tauri::command]
+pub fn generate_snippet(service: State<'_, AppService>, args: GenerateSnippetArgs) -> String {
+    service.generate_snippet(args)
 }
 
 // ---------------------------------------------------------------------------
@@ -431,6 +548,30 @@ pub async fn pick_save_file(app: AppHandle, args: FileDialogArgs) -> Result<Opti
     let selected = rx
         .await
         .map_err(|_| KitepostError::internal("文件保存对话框意外关闭"))?;
+    match selected {
+        Some(path) => file_path_to_string(path).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// Open the native folder picker. Returns the selected directory path, or
+/// `None` when the user cancels.
+#[tauri::command]
+pub async fn pick_folder(app: AppHandle, args: FileDialogArgs) -> Result<Option<String>> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let mut builder = app.dialog().file();
+    if let Some(title) = args.title {
+        builder = builder.set_title(title);
+    }
+    if let Some(start_dir) = args.start_dir {
+        builder = builder.set_directory(start_dir);
+    }
+    builder.pick_folder(move |selected| {
+        let _ = tx.send(selected);
+    });
+    let selected = rx
+        .await
+        .map_err(|_| KitepostError::internal("文件夹选择对话框意外关闭"))?;
     match selected {
         Some(path) => file_path_to_string(path).map(Some),
         None => Ok(None),
