@@ -60,7 +60,8 @@ export function formatTimelineDiagnosticText(result: RequestResultDto): string {
   }
 
   if (timeline && timeline.hops.length > 0) {
-    for (const hop of timeline.hops) {
+    timeline.hops.forEach((hop, idx) => {
+      const hopNo = hop.index >= 1 ? hop.index : idx + 1;
       lines.push("");
       const statusPart =
         hop.status !== undefined && hop.status !== null
@@ -68,7 +69,7 @@ export function formatTimelineDiagnosticText(result: RequestResultDto): string {
           : hop.error
             ? `失败 (${hop.error})`
             : "无响应";
-      lines.push(`[第 ${hop.index + 1} 跳] ${hop.method} ${hop.url}`);
+      lines.push(`[第 ${hopNo} 跳] ${hop.method} ${hop.url}`);
       lines.push(
         `  状态：${statusPart} · 耗时：${hop.duration_ms}ms · 代理：${proxyModeLabel(hop.proxy_mode)} · TLS：${
           hop.tls_verification_skipped ? "已跳过证书校验" : "严格校验"
@@ -95,7 +96,7 @@ export function formatTimelineDiagnosticText(result: RequestResultDto): string {
       if (hop.set_cookie_names.length > 0) {
         lines.push(`  Set-Cookie 名称：${hop.set_cookie_names.join(", ")}`);
       }
-    }
+    });
   } else if (result.sent_request) {
     const sent = result.sent_request;
     lines.push("");
@@ -134,16 +135,19 @@ export function formatTimelineDiagnosticText(result: RequestResultDto): string {
 
 function HopCard({
   hop,
+  hopNumber,
   totalHops,
+  isFinal,
   expanded,
   onToggle,
 }: {
   hop: HttpHopRecord;
+  hopNumber: number;
   totalHops: number;
+  isFinal: boolean;
   expanded: boolean;
   onToggle: () => void;
 }) {
-  const isFinal = hop.index === totalHops - 1;
   const isRedirect =
     hop.status !== undefined && hop.status !== null && hop.status >= 300 && hop.status < 400;
 
@@ -171,7 +175,7 @@ function HopCard({
               <ChevronRight size={14} strokeWidth={1.85} aria-hidden="true" />
             )}
             <span className="timeline-hop-badge">
-              第 {hop.index + 1} 跳{totalHops > 1 && isFinal && !isRedirect ? " · 最终" : ""}
+              第 {hopNumber} 跳{totalHops > 1 && isFinal && !isRedirect ? " · 最终" : ""}
             </span>
             <span className={`method-tag method-${hop.method.toLowerCase()}`}>{hop.method}</span>
             <code className="timeline-url">{hop.url}</code>
@@ -435,11 +439,13 @@ export function RequestTimelineView({ result }: RequestTimelineViewProps) {
               </div>
             )}
 
-          {hops.map((hop) => (
+          {hops.map((hop, idx) => (
             <HopCard
-              key={hop.index}
+              key={`${hop.index}-${idx}`}
               hop={hop}
+              hopNumber={hop.index >= 1 ? hop.index : idx + 1}
               totalHops={hops.length}
+              isFinal={idx === hops.length - 1}
               expanded={expandedHops.has(hop.index)}
               onToggle={() => toggleHop(hop.index)}
             />

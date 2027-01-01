@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useMemo, useState, type ReactNode } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   ArrowDownUp,
   Check,
@@ -38,6 +38,8 @@ interface ImportExportDialogProps {
   collections: Collection[];
   environments: Environment[];
   selectedCollectionId?: string | null;
+  selectedFolderId?: string | null;
+  autoExportMarkdown?: boolean;
   selectedEnvironmentId?: string | null;
   onWorkspaceChanged: () => Promise<void>;
 }
@@ -173,6 +175,8 @@ export function ImportExportDialog({
   collections,
   environments,
   selectedCollectionId,
+  selectedFolderId = null,
+  autoExportMarkdown = false,
   selectedEnvironmentId,
   onWorkspaceChanged,
 }: ImportExportDialogProps) {
@@ -191,9 +195,19 @@ export function ImportExportDialog({
   const [importError, setImportError] = useState<KitepostError | null>(null);
 
   const [includeSecrets, setIncludeSecrets] = useState(false);
-  const [exportCollectionId, setExportCollectionId] = useState("");
-  const [exportEnvironmentId, setExportEnvironmentId] = useState("");
-  const [mdFolderId, setMdFolderId] = useState("");
+  const [exportCollectionId, setExportCollectionId] = useState(() => {
+    if (selectedCollectionId && collections.some((c) => c.id === selectedCollectionId)) {
+      return selectedCollectionId;
+    }
+    return collections[0]?.id ?? "";
+  });
+  const [exportEnvironmentId, setExportEnvironmentId] = useState(() => {
+    if (selectedEnvironmentId && environments.some((e) => e.id === selectedEnvironmentId)) {
+      return selectedEnvironmentId;
+    }
+    return environments[0]?.id ?? "";
+  });
+  const [mdFolderId, setMdFolderId] = useState(() => selectedFolderId ?? "");
   const [mdIncludeToc, setMdIncludeToc] = useState(true);
   const [mdIncludeCurl, setMdIncludeCurl] = useState(true);
   const [mdIncludeDisabled, setMdIncludeDisabled] = useState(false);
@@ -204,6 +218,7 @@ export function ImportExportDialog({
   const [exportMessage, setExportMessage] = useState("");
   const [copiedExport, setCopiedExport] = useState(false);
   const [busy, setBusy] = useState(false);
+  const autoExportTriggeredRef = useRef(false);
 
   useEffect(() => {
     setExportCollectionId((current) => {
@@ -435,6 +450,39 @@ export function ImportExportDialog({
       setBusy(false);
     }
   };
+
+  useEffect(() => {
+    if (!autoExportMarkdown || autoExportTriggeredRef.current || !exportCollectionId) {
+      return;
+    }
+    autoExportTriggeredRef.current = true;
+    const targetCollectionId = exportCollectionId;
+    const targetFolderId =
+      mdFolderId && exportFolderOptions.some((o) => o.value === mdFolderId)
+        ? mdFolderId
+        : null;
+    void runExport("markdown", () =>
+      backend.exportMarkdown(
+        targetCollectionId,
+        {
+          include_toc: mdIncludeToc,
+          include_curl: mdIncludeCurl,
+          include_disabled: mdIncludeDisabled,
+          include_secrets: false,
+        },
+        targetFolderId,
+      ),
+    );
+  }, [
+    autoExportMarkdown,
+    backend,
+    exportCollectionId,
+    exportFolderOptions,
+    mdFolderId,
+    mdIncludeCurl,
+    mdIncludeDisabled,
+    mdIncludeToc,
+  ]);
 
   const copyExportContent = async () => {
     if (!exportPayload) return;

@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { describe, expect, it, vi } from "vitest";
 
 import App from "../App";
+import { stageLabel } from "../lib";
 import { MAX_RESPONSE_HISTORY, pushResponseSnapshot } from "../state/workbench";
 import {
   makeCollection,
@@ -11,6 +12,7 @@ import {
   makeRequestItem,
   makeResponse,
   makeResult,
+  makeWebDavConfigDto,
 } from "../test/fixtures";
 import { MemoryBackend } from "../test/memoryBackend";
 import type { RequestTimeline, SyncConflict } from "../types";
@@ -332,10 +334,67 @@ describe("R6 响应深度调试：头体体积细分、JSONPath 实时过滤、�
     expect(JSON.stringify(backend.history)).not.toContain('"ready"');
     expect(JSON.stringify(backend.appPrefs)).not.toContain('"ready"');
   });
+
+  it("全屏专注模式下按 Esc 清空 JSONPath/搜索或关闭弹窗时不会误退出全屏，仅在无遮挡时退出", async () => {
+    const req = makeRequest({ name: "全屏校验", method: "GET", url: "http://127.0.0.1/data" });
+    const col = makeCollection("Demo", [makeRequestItem(req)]);
+    const backend = new MemoryBackend({ collections: [col] });
+    const payload = { user: { name: "alpha" } };
+
+    vi.spyOn(backend, "sendRequest").mockResolvedValueOnce({
+      request_seq: 1,
+      request_id: req.id,
+      accepted: true,
+      result: makeResult({
+        request_id: req.id,
+        response: makeResponse({
+          status: 200,
+          body_text: JSON.stringify(payload),
+          body_json: payload,
+        }),
+      }),
+    });
+
+    await renderApp(backend);
+    fireEvent.click(screen.getByRole("button", { name: /^GET\s+全屏校验$/ }));
+    fireEvent.click(screen.getByRole("button", { name: "发送" }));
+    await screen.findByTestId("response-status");
+
+    const responsePanel = screen.getByTestId("response-panel");
+    fireEvent.click(within(responsePanel).getByRole("button", { name: "全屏查看" }));
+    expect(responsePanel).toHaveClass("expanded");
+
+    // 1. Esc inside non-empty JSONPath clears filter without exiting fullscreen
+    const jsonPathInput = within(responsePanel).getByLabelText("JSONPath 过滤");
+    fireEvent.change(jsonPathInput, { target: { value: "$.user.name" } });
+    expect(jsonPathInput).toHaveValue("$.user.name");
+    fireEvent.keyDown(jsonPathInput, { key: "Escape" });
+    expect(jsonPathInput).toHaveValue("");
+    expect(responsePanel).toHaveClass("expanded");
+
+    // 2. Esc inside non-empty body search clears search without exiting fullscreen
+    const searchInput = within(responsePanel).getByLabelText("查找响应正文");
+    fireEvent.change(searchInput, { target: { value: "alpha" } });
+    expect(searchInput).toHaveValue("alpha");
+    fireEvent.keyDown(searchInput, { key: "Escape" });
+    expect(searchInput).toHaveValue("");
+    expect(responsePanel).toHaveClass("expanded");
+
+    // 3. Esc while a dialog is open does not exit fullscreen
+    fireEvent.click(screen.getByRole("button", { name: "工作区设置" }));
+    const settingsDialog = await screen.findByRole("dialog", { name: "工作区设置与外观偏好" });
+    fireEvent.keyDown(settingsDialog, { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "工作区设置与外观偏好" })).not.toBeInTheDocument();
+    expect(responsePanel).toHaveClass("expanded");
+
+    // 4. Esc with no active filter or dialog exits fullscreen cleanly
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(responsePanel).not.toHaveClass("expanded");
+  });
 });
 
 describe("R7 全链路请求时间线：逐跳重定向、脱敏摘要与中断现场", () => {
-  it("展示前置脚本、多跳 302 重定向链路、脱敏请求头/Cookie 名称与响应脚本阶段，并支持复制脱敏诊断摘要", async () => {
+  it("展示前置脚本、多跳 302 重定向链路（1-based 跳号与最终标记）、脱敏请求头/Cookie 名称与响应脚本阶段，并支持复制脱敏诊断摘要", async () => {
     const req = makeRequest({ name: "跳转接口", method: "GET", url: "http://127.0.0.1/start" });
     const col = makeCollection("Demo", [makeRequestItem(req)]);
     const backend = new MemoryBackend({ collections: [col] });
@@ -352,7 +411,7 @@ describe("R7 全链路请求时间线：逐跳重定向、脱敏摘要与中断�
       },
       hops: [
         {
-          index: 0,
+          index: 1,
           method: "GET",
           url: "http://127.0.0.1/start",
           tls_verification_skipped: false,
@@ -368,7 +427,7 @@ describe("R7 全链路请求时间线：逐跳重定向、脱敏摘要与中断�
           error: null,
         },
         {
-          index: 1,
+          index: 2,
           method: "GET",
           url: "http://127.0.0.1/step2",
           tls_verification_skipped: false,
@@ -384,7 +443,7 @@ describe("R7 全链路请求时间线：逐跳重定向、脱敏摘要与中断�
           error: null,
         },
         {
-          index: 2,
+          index: 3,
           method: "GET",
           url: "http://127.0.0.1/final",
           tls_verification_skipped: false,
@@ -445,7 +504,14 @@ describe("R7 全链路请求时间线：逐跳重定向、脱敏摘要与中断�
 
       fireEvent.click(screen.getByRole("tab", { name: /时间线/ }));
       expect(screen.getByTestId("timeline-pre-script")).toHaveTextContent("nonce");
-      expect(screen.getAllByTestId("timeline-hop")).toHaveLength(3);
+      const hopCards = screen.getAllByTestId("timeline-hop");
+      expect(hopCards).toHaveLength(3);
+      expect(hopCards[0]).toHaveTextContent("第 1 跳");
+      expect(hopCards[0]).not.toHaveTextContent("最终");
+      expect(hopCards[1]).toHaveTextContent("第 2 跳");
+      expect(hopCards[1]).not.toHaveTextContent("最终");
+      expect(hopCards[2]).toHaveTextContent("第 3 跳 · 最终");
+      expect(screen.getByTestId("sent-request-details")).not.toHaveTextContent("第 4 跳");
       expect(screen.getByTestId("timeline-post-script")).toHaveTextContent("断言 2 通过");
       expect(screen.getByTestId("sent-request-details")).toHaveTextContent("***REDACTED***");
       expect(screen.getByTestId("sent-request-details")).not.toHaveTextContent(
@@ -456,7 +522,9 @@ describe("R7 全链路请求时间线：逐跳重定向、脱敏摘要与中断�
       expect(clipboard.writeText).toHaveBeenCalledTimes(1);
       const copied = clipboard.writeText.mock.calls[0][0] as string;
       expect(copied).toContain("[第 1 跳] GET http://127.0.0.1/start");
+      expect(copied).toContain("[第 2 跳] GET http://127.0.0.1/step2");
       expect(copied).toContain("[第 3 跳] GET http://127.0.0.1/final");
+      expect(copied).not.toContain("[第 4 跳]");
       expect(copied).toContain("***REDACTED***");
       expect(copied).not.toContain("SUPER_SECRET_COOKIE_VALUE");
     } finally {
@@ -464,7 +532,12 @@ describe("R7 全链路请求时间线：逐跳重定向、脱敏摘要与中断�
     }
   });
 
-  it("在请求中途超时失败时保留已执行跳与中断阶段定位根因", async () => {
+  it("在请求中途超时失败时保留已执行跳与中文化中断阶段定位根因", async () => {
+    expect(stageLabel("pre_script")).toBe("前置脚本");
+    expect(stageLabel("prepare")).toBe("请求准备");
+    expect(stageLabel("http")).toBe("HTTP 请求");
+    expect(stageLabel("post_script")).toBe("响应脚本");
+
     const req = makeRequest({ name: "超时接口", method: "GET", url: "http://127.0.0.1/hop1" });
     const col = makeCollection("Demo", [makeRequestItem(req)]);
     const backend = new MemoryBackend({ collections: [col] });
@@ -473,7 +546,7 @@ describe("R7 全链路请求时间线：逐跳重定向、脱敏摘要与中断�
       pre_script: null,
       hops: [
         {
-          index: 0,
+          index: 1,
           method: "GET",
           url: "http://127.0.0.1/hop1",
           tls_verification_skipped: false,
@@ -489,7 +562,7 @@ describe("R7 全链路请求时间线：逐跳重定向、脱敏摘要与中断�
           error: null,
         },
         {
-          index: 1,
+          index: 2,
           method: "GET",
           url: "http://127.0.0.1/slow-hop2",
           tls_verification_skipped: false,
@@ -534,10 +607,12 @@ describe("R7 全链路请求时间线：逐跳重定向、脱敏摘要与中断�
     const responsePanel = screen.getByTestId("response-panel");
     fireEvent.click(within(responsePanel).getByRole("tab", { name: /时间线/ }));
 
-    expect(screen.getByTestId("timeline-error-stage")).toBeInTheDocument();
+    expect(screen.getByTestId("timeline-error-stage")).toHaveTextContent("中断阶段：HTTP 请求");
     const hops = screen.getAllByTestId("timeline-hop");
     expect(hops).toHaveLength(2);
+    expect(hops[0]).toHaveTextContent("第 1 跳");
     expect(hops[0]).toHaveTextContent("302 Found");
+    expect(hops[1]).toHaveTextContent("第 2 跳");
     expect(hops[1]).toHaveTextContent("请求超时 (1500ms)");
   });
 });
@@ -658,6 +733,50 @@ describe("R8 Insomnia/HAR 导入、脱敏 Markdown 导出与窗口拖拽文件�
     fireEvent.click(within(harDialog).getByRole("button", { name: "确认导入" }));
     expect(await within(harDialog).findByTestId("drop-import-success")).toBeInTheDocument();
     expect(backend.callsFor("importHarText")).toHaveLength(1);
+  });
+
+  it("侧栏集合与文件夹右键菜单均提供「导出 Markdown 文档」并预选目标自动生成脱敏预览", async () => {
+    const req = makeRequest({ name: "查询订单", method: "GET", url: "{{baseUrl}}/orders" });
+    const folder = makeFolder("订单模块", [makeRequestItem(req)]);
+    const colA = makeCollection("基础服务", []);
+    const colB = makeCollection("电商服务", [folder]);
+    const backend = new MemoryBackend({ collections: [colA, colB] });
+    const mdSpy = vi.spyOn(backend, "exportMarkdown");
+
+    await renderApp(backend);
+
+    // 1. Right-click collection colB -> "导出 Markdown 文档"
+    const colRow = screen.getByTestId(`tree-row-collection-${colB.id}`);
+    fireEvent.contextMenu(colRow, { clientX: 80, clientY: 120 });
+    const colMenu = screen.getByRole("menu", { name: "集合操作" });
+    fireEvent.click(within(colMenu).getByRole("menuitem", { name: /导出集合 电商服务 为 Markdown 文档/ }));
+
+    const dialog1 = await screen.findByRole("dialog", { name: "导入导出" });
+    await waitFor(() => {
+      expect(mdSpy).toHaveBeenCalledWith(
+        colB.id,
+        expect.objectContaining({ include_secrets: false }),
+        null,
+      );
+    });
+    expect(await within(dialog1).findByTestId("export-preview")).toBeInTheDocument();
+    fireEvent.click(within(dialog1).getByRole("button", { name: "关闭" }));
+
+    // 2. Right-click folder -> "导出 Markdown 文档" with folder preselected
+    const folderRow = screen.getByTestId(`tree-row-folder-${folder.id}`);
+    fireEvent.contextMenu(folderRow, { clientX: 100, clientY: 160 });
+    const folderMenu = screen.getByRole("menu", { name: "文件夹操作" });
+    fireEvent.click(within(folderMenu).getByRole("menuitem", { name: /导出文件夹 订单模块 为 Markdown 文档/ }));
+
+    const dialog2 = await screen.findByRole("dialog", { name: "导入导出" });
+    await waitFor(() => {
+      expect(mdSpy).toHaveBeenCalledWith(
+        colB.id,
+        expect.objectContaining({ include_secrets: false }),
+        folder.id,
+      );
+    });
+    expect(await within(dialog2).findByTestId("export-preview")).toBeInTheDocument();
   });
 });
 
@@ -785,5 +904,90 @@ describe("R9 WebDAV 工作区同步、E2EE 与可视化冲突裁决界面", () =
     const densityGroup = within(dialog).getByRole("radiogroup", { name: "界面密度" });
     fireEvent.click(within(densityGroup).getByRole("radio", { name: "紧凑" }));
     expect(document.documentElement.dataset.density).toBe("compact");
+  });
+
+  it("WebDAV 防抖自动同步覆盖 SaveRequestModal/侧栏新建等入口，且切工作区时清理未触发定时器避免跨工作区误同步", async () => {
+    const req = makeRequest({ name: "保存测试", method: "GET", url: "http://127.0.0.1/ping" });
+    const col = makeCollection("WS-A 集合", [makeRequestItem(req)]);
+    const backend = new MemoryBackend({ collections: [col] });
+    backend.dataDir = "/tmp/ws-a";
+    backend.webdavConfig = makeWebDavConfigDto({
+      enabled: true,
+      remote_url: "http://127.0.0.1:9999/dav",
+      auto_sync_on_save: true,
+      auto_sync_on_start: false,
+    });
+    const syncSpy = vi.spyOn(backend, "syncWebDav");
+
+    await renderApp(backend);
+    // Ensure initial webdav config is loaded into App's ref
+    await waitFor(() => {
+      expect(backend.callsFor("getWebDavConfig").length).toBeGreaterThanOrEqual(1);
+    });
+
+    vi.useFakeTimers();
+    try {
+      // 1. Sidebar create collection triggers debounced auto-sync
+      fireEvent.click(screen.getByRole("button", { name: "新建集合" }));
+      fireEvent.change(screen.getByLabelText("名称输入"), { target: { value: "新模块" } });
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "确定" }));
+        await Promise.resolve();
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1300);
+      });
+      expect(syncSpy).toHaveBeenCalledTimes(1);
+
+      // 2. SaveRequestModal triggers debounced auto-sync
+      fireEvent.click(screen.getByRole("button", { name: "新建标签页" }));
+      fireEvent.click(screen.getByRole("button", { name: "保存到集合" }));
+      const saveDialog = screen.getByRole("dialog", { name: "保存请求到集合" });
+      await act(async () => {
+        fireEvent.click(within(saveDialog).getByRole("button", { name: "确认保存" }));
+        await Promise.resolve();
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1300);
+      });
+      expect(syncSpy).toHaveBeenCalledTimes(2);
+
+      // 3. Cross-workspace race: save in WS-A, switch to WS-B (WebDAV disabled) within 1.2s -> must NOT sync WS-B
+      fireEvent.click(screen.getByRole("button", { name: "新建集合" }));
+      fireEvent.change(screen.getByLabelText("名称输入"), { target: { value: "切换前集合" } });
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "确定" }));
+        await Promise.resolve();
+      });
+
+      // Prepare WS-B to have WebDAV disabled when switched
+      backend.webdavConfig = makeWebDavConfigDto({
+        enabled: false,
+        remote_url: "",
+        auto_sync_on_save: false,
+        auto_sync_on_start: false,
+      });
+
+      // Switch workspace via Settings -> 本地工作区 within 1.2s debounce window
+      fireEvent.click(screen.getByRole("button", { name: "工作区设置" }));
+      const settingsDialog = screen.getByRole("dialog", { name: "工作区设置与外观偏好" });
+      fireEvent.click(within(settingsDialog).getByRole("tab", { name: "本地工作区" }));
+      fireEvent.change(within(settingsDialog).getByLabelText("工作区目录路径"), {
+        target: { value: "/tmp/ws-b" },
+      });
+      await act(async () => {
+        fireEvent.click(within(settingsDialog).getByRole("button", { name: "切换工作区" }));
+        await Promise.resolve();
+      });
+      expect(backend.dataDir).toBe("/tmp/ws-b");
+
+      // Advance well past 1.2s debounce -> WS-A's timer must have been cancelled
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2000);
+      });
+      expect(syncSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

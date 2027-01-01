@@ -188,6 +188,7 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
   const [webdavStatus, setWebdavStatus] = useState<WebDavStatusDto | null>(null);
   const webdavConfigRef = useRef<WebDavConfigDto | null>(null);
   const autoSyncTimerRef = useRef<number | null>(null);
+  const workspaceGenRef = useRef(0);
 
   const [appPrefs, setAppPrefs] = useState<AppPreferences>(() => ({
     ...DEFAULT_APP_PREFS,
@@ -216,6 +217,11 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
   const runTriggerCounterRef = useRef(0);
   const [saving, setSaving] = useState(false);
   const [showImportExport, setShowImportExport] = useState(false);
+  const [importExportPreset, setImportExportPreset] = useState<{
+    collectionId: string;
+    folderId: string | null;
+    autoExportMarkdown: boolean;
+  } | null>(null);
   const [showCurlImport, setShowCurlImport] = useState(false);
   const [showCurlExport, setShowCurlExport] = useState(false);
   const [showCommandPalette, setShowCommandPalette] = useState(false);
@@ -242,23 +248,54 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
     setShowSettings(true);
   }, []);
 
+  const openImportExportDialog = useCallback(
+    (preset?: { collectionId: string; folderId: string | null; autoExportMarkdown?: boolean }) => {
+      setImportExportPreset(
+        preset
+          ? {
+              collectionId: preset.collectionId,
+              folderId: preset.folderId,
+              autoExportMarkdown: preset.autoExportMarkdown ?? false,
+            }
+          : null,
+      );
+      setShowImportExport(true);
+    },
+    [],
+  );
+
+  const cancelPendingAutoSync = useCallback(() => {
+    if (autoSyncTimerRef.current !== null) {
+      window.clearTimeout(autoSyncTimerRef.current);
+      autoSyncTimerRef.current = null;
+    }
+  }, []);
+
   const refreshAuxiliaryStatus = useCallback(() => {
+    const gen = workspaceGenRef.current;
     if (typeof backend.listCookies === "function") {
       void backend
         .listCookies()
-        .then((list) => setCookieCount(Array.isArray(list) ? list.length : 0))
+        .then((list) => {
+          if (workspaceGenRef.current !== gen) return;
+          setCookieCount(Array.isArray(list) ? list.length : 0);
+        })
         .catch(() => undefined);
     }
     if (typeof backend.getWebDavStatus === "function") {
       void backend
         .getWebDavStatus()
-        .then((status) => setWebdavStatus(status))
+        .then((status) => {
+          if (workspaceGenRef.current !== gen) return;
+          setWebdavStatus(status);
+        })
         .catch(() => undefined);
     }
     if (typeof backend.getWebDavConfig === "function") {
       void backend
         .getWebDavConfig()
         .then((cfg) => {
+          if (workspaceGenRef.current !== gen) return;
           webdavConfigRef.current = cfg;
         })
         .catch(() => undefined);
@@ -292,44 +329,68 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
     return snapshot;
   }, [backend, applyWorkspace, refreshAuxiliaryStatus]);
 
-  const runAutoWebDavSync = useCallback(async () => {
-    const cfg = webdavConfigRef.current;
-    if (!cfg || !cfg.enabled || !cfg.remote_url.trim()) return;
-    try {
-      const outcome = await backend.syncWebDav("bidirectional");
-      if (outcome.status === "conflict") {
-        pushToast("warning", `WebDAV 检测到 ${outcome.conflicts.length} 项冲突，请在「同步」设置中裁决`);
-      } else if (
-        outcome.downloaded_collections > 0 ||
-        outcome.downloaded_environments > 0 ||
-        outcome.deleted_local > 0
-      ) {
-        await reloadWorkspace();
+  const runAutoWebDavSync = useCallback(
+    async (expectedGen?: number) => {
+      const gen = expectedGen ?? workspaceGenRef.current;
+      if (workspaceGenRef.current !== gen) return;
+      const cfg = webdavConfigRef.current;
+      if (!cfg || !cfg.enabled || !cfg.remote_url.trim()) return;
+      try {
+        const outcome = await backend.syncWebDav("bidirectional");
+        if (workspaceGenRef.current !== gen) return;
+        if (outcome.status === "conflict") {
+          pushToast(
+            "warning",
+            `WebDAV 检测到 ${outcome.conflicts.length} 项冲突，请在「同步」设置中裁决`,
+          );
+        } else if (
+          outcome.downloaded_collections > 0 ||
+          outcome.downloaded_environments > 0 ||
+          outcome.deleted_local > 0
+        ) {
+          await reloadWorkspace();
+          if (workspaceGenRef.current !== gen) return;
+        }
+        if (typeof backend.getWebDavStatus === "function") {
+          const nextStatus = await backend.getWebDavStatus();
+          if (workspaceGenRef.current === gen) {
+            setWebdavStatus(nextStatus);
+          }
+        }
+      } catch {
+        if (workspaceGenRef.current === gen && typeof backend.getWebDavStatus === "function") {
+          void backend
+            .getWebDavStatus()
+            .then((nextStatus) => {
+              if (workspaceGenRef.current === gen) {
+                setWebdavStatus(nextStatus);
+              }
+            })
+            .catch(() => undefined);
+        }
       }
-      if (typeof backend.getWebDavStatus === "function") {
-        const nextStatus = await backend.getWebDavStatus();
-        setWebdavStatus(nextStatus);
-      }
-    } catch {
-      if (typeof backend.getWebDavStatus === "function") {
-        void backend.getWebDavStatus().then(setWebdavStatus).catch(() => undefined);
-      }
-    }
-  }, [backend, pushToast, reloadWorkspace]);
+    },
+    [backend, pushToast, reloadWorkspace],
+  );
 
   const handleWebDavStatusChanged = useCallback(
     (st: WebDavStatusDto) => {
+      const gen = workspaceGenRef.current;
       setWebdavStatus(st);
       if (typeof backend.getWebDavConfig === "function") {
         void backend
           .getWebDavConfig()
           .then((cfg) => {
+            if (workspaceGenRef.current !== gen) return;
             webdavConfigRef.current = cfg;
+            if (!cfg.enabled || !cfg.auto_sync_on_save || !cfg.remote_url.trim()) {
+              cancelPendingAutoSync();
+            }
           })
           .catch(() => undefined);
       }
     },
-    [backend],
+    [backend, cancelPendingAutoSync],
   );
 
   const scheduleAutoSyncOnSave = useCallback(() => {
@@ -337,14 +398,23 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
     if (!cfg || !cfg.enabled || !cfg.auto_sync_on_save || !cfg.remote_url.trim()) {
       return;
     }
-    if (autoSyncTimerRef.current !== null) {
-      window.clearTimeout(autoSyncTimerRef.current);
-    }
+    const scheduledGen = workspaceGenRef.current;
+    cancelPendingAutoSync();
     autoSyncTimerRef.current = window.setTimeout(() => {
       autoSyncTimerRef.current = null;
-      void runAutoWebDavSync();
+      if (workspaceGenRef.current !== scheduledGen) return;
+      const latestCfg = webdavConfigRef.current;
+      if (
+        !latestCfg ||
+        !latestCfg.enabled ||
+        !latestCfg.auto_sync_on_save ||
+        !latestCfg.remote_url.trim()
+      ) {
+        return;
+      }
+      void runAutoWebDavSync(scheduledGen);
     }, 1200);
-  }, [runAutoWebDavSync]);
+  }, [cancelPendingAutoSync, runAutoWebDavSync]);
 
   // Listen to backend WebDAV status push notifications.
   useEffect(() => {
@@ -364,25 +434,23 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
     return () => {
       disposed = true;
       unlisten?.();
-      if (autoSyncTimerRef.current !== null) {
-        window.clearTimeout(autoSyncTimerRef.current);
-        autoSyncTimerRef.current = null;
-      }
+      cancelPendingAutoSync();
     };
-  }, [backend]);
+  }, [backend, cancelPendingAutoSync]);
 
   // Trigger auto-sync on workspace startup/switch ONLY when explicitly enabled.
   useEffect(() => {
     if (!workspaceLoaded || !dataDir || initError) return;
     let cancelled = false;
+    const gen = workspaceGenRef.current;
     if (typeof backend.getWebDavConfig !== "function") return;
     void backend
       .getWebDavConfig()
       .then((cfg) => {
-        if (cancelled) return;
+        if (cancelled || workspaceGenRef.current !== gen) return;
         webdavConfigRef.current = cfg;
         if (cfg.enabled && cfg.auto_sync_on_start && cfg.remote_url.trim()) {
-          void runAutoWebDavSync();
+          void runAutoWebDavSync(gen);
         }
       })
       .catch(() => undefined);
@@ -762,9 +830,10 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
       await runAction(async () => {
         await backend.createCollection(name);
         await reloadWorkspace();
+        scheduleAutoSyncOnSave();
       }, `已创建集合「${name}」`);
     },
-    [backend, reloadWorkspace, runAction],
+    [backend, reloadWorkspace, runAction, scheduleAutoSyncOnSave],
   );
 
   const handleCreateCollectionAndReturn = useCallback(
@@ -772,6 +841,7 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
       try {
         const created = await backend.createCollection(name);
         await reloadWorkspace();
+        scheduleAutoSyncOnSave();
         pushToast("success", `已创建集合「${name}」`);
         return created;
       } catch (error) {
@@ -779,7 +849,7 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
         return null;
       }
     },
-    [backend, pushToast, reloadWorkspace, reportError],
+    [backend, pushToast, reloadWorkspace, reportError, scheduleAutoSyncOnSave],
   );
 
   const handleRenameCollection = useCallback(
@@ -795,9 +865,10 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
               : tab,
           ),
         }));
+        scheduleAutoSyncOnSave();
       });
     },
-    [backend, reloadWorkspace, runAction],
+    [backend, reloadWorkspace, runAction, scheduleAutoSyncOnSave],
   );
 
   const refreshAfterDelete = useCallback(async () => {
@@ -824,9 +895,10 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
       await runAction(async () => {
         await backend.deleteCollection(id);
         await refreshAfterDelete();
+        scheduleAutoSyncOnSave();
       });
     },
-    [backend, refreshAfterDelete, runAction],
+    [backend, refreshAfterDelete, runAction, scheduleAutoSyncOnSave],
   );
 
   const handleCreateFolder = useCallback(
@@ -834,9 +906,10 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
       await runAction(async () => {
         await backend.createFolder(collectionId, parentFolderId, name);
         await reloadWorkspace();
+        scheduleAutoSyncOnSave();
       });
     },
-    [backend, reloadWorkspace, runAction],
+    [backend, reloadWorkspace, runAction, scheduleAutoSyncOnSave],
   );
 
   const handleCreateRequest = useCallback(
@@ -854,9 +927,10 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
         if (collection) {
           openRequest(collection, created);
         }
+        scheduleAutoSyncOnSave();
       });
     },
-    [backend, openRequest, reloadWorkspace, runAction],
+    [backend, openRequest, reloadWorkspace, runAction, scheduleAutoSyncOnSave],
   );
 
   const handleRenameItem = useCallback(
@@ -903,9 +977,10 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
           }));
         }
         await reloadWorkspace();
+        scheduleAutoSyncOnSave();
       });
     },
-    [backend, reloadWorkspace, runAction],
+    [backend, reloadWorkspace, runAction, scheduleAutoSyncOnSave],
   );
 
   const handleDuplicateItem = useCallback(
@@ -913,9 +988,10 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
       await runAction(async () => {
         await backend.duplicateItem(collectionId, itemId);
         await reloadWorkspace();
+        scheduleAutoSyncOnSave();
       });
     },
-    [backend, reloadWorkspace, runAction],
+    [backend, reloadWorkspace, runAction, scheduleAutoSyncOnSave],
   );
 
   const handleMoveItem = useCallback(
@@ -933,9 +1009,10 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
           target_index: targetIndex,
         });
         await reloadWorkspace();
+        scheduleAutoSyncOnSave();
       });
     },
-    [backend, reloadWorkspace, runAction],
+    [backend, reloadWorkspace, runAction, scheduleAutoSyncOnSave],
   );
 
   const handleRunCollectionFromSidebar = useCallback(
@@ -965,6 +1042,10 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
 
   const executeWorkspaceSwitch = useCallback(
     async (targetPath: string | null): Promise<WorkspaceSwitchOutcome> => {
+      cancelPendingAutoSync();
+      const prevWebDavConfig = webdavConfigRef.current;
+      webdavConfigRef.current = null;
+      const switchGen = ++workspaceGenRef.current;
       try {
         const snapshot =
           targetPath === null
@@ -1005,10 +1086,20 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
         );
         return { switched: true, error: null };
       } catch (err) {
+        if (workspaceGenRef.current === switchGen) {
+          webdavConfigRef.current = prevWebDavConfig;
+        }
         return { switched: false, error: normalizeError(err) };
       }
     },
-    [applyWorkspace, backend, cleanupRemovedTabs, pushToast, refreshAuxiliaryStatus],
+    [
+      applyWorkspace,
+      backend,
+      cancelPendingAutoSync,
+      cleanupRemovedTabs,
+      pushToast,
+      refreshAuxiliaryStatus,
+    ],
   );
 
   const requestWorkspaceSwitch = useCallback(
@@ -1059,9 +1150,10 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
           await backend.deleteFolder(collectionId, item.id);
         }
         await refreshAfterDelete();
+        scheduleAutoSyncOnSave();
       });
     },
-    [backend, refreshAfterDelete, runAction],
+    [backend, refreshAfterDelete, runAction, scheduleAutoSyncOnSave],
   );
 
   // ---------------------------------------------------------------------
@@ -1074,9 +1166,10 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
         const created = await backend.createEnvironment(name);
         await reloadWorkspace();
         openEnvironmentTab(created);
+        scheduleAutoSyncOnSave();
       }, `已创建环境「${name}」`);
     },
-    [backend, openEnvironmentTab, reloadWorkspace, runAction],
+    [backend, openEnvironmentTab, reloadWorkspace, runAction, scheduleAutoSyncOnSave],
   );
 
   const handleDuplicateEnvironment = useCallback(
@@ -1096,9 +1189,10 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
         });
         await reloadWorkspace();
         openEnvironmentTab(saved);
+        scheduleAutoSyncOnSave();
       }, `已复制环境「${environment.name}」`);
     },
-    [backend, environments, openEnvironmentTab, reloadWorkspace, runAction],
+    [backend, environments, openEnvironmentTab, reloadWorkspace, runAction, scheduleAutoSyncOnSave],
   );
 
   const handleSaveEnvironment = useCallback(
@@ -1121,9 +1215,10 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
           setSettings(nextSettings);
         }
         await refreshAfterDelete();
+        scheduleAutoSyncOnSave();
       });
     },
-    [activeEnvironmentId, backend, refreshAfterDelete, runAction],
+    [activeEnvironmentId, backend, refreshAfterDelete, runAction, scheduleAutoSyncOnSave],
   );
 
   const changeEnvironment = useCallback(
@@ -1448,9 +1543,10 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
           }),
         );
         await reloadWorkspace();
+        scheduleAutoSyncOnSave();
       }, `已另存请求「${name}」`);
     },
-    [backend, reloadWorkspace, persistRequest],
+    [backend, reloadWorkspace, persistRequest, scheduleAutoSyncOnSave],
   );
 
   const handleConfirmSaveModal = useCallback(
@@ -1487,9 +1583,10 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
         } else if (collection) {
           openRequest(collection, saved);
         }
+        scheduleAutoSyncOnSave();
       }, `已保存请求「${target.name}」`);
     },
-    [backend, openRequest, persistRequest, reloadWorkspace, saveModal],
+    [backend, openRequest, persistRequest, reloadWorkspace, saveModal, scheduleAutoSyncOnSave],
   );
 
   const isActiveSendForTab = useCallback((tabId: string, seq: number, requestId: string) => {
@@ -1766,9 +1863,10 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
           await backend.deleteFolder(current.collectionId, current.folderId);
         }
         await refreshAfterDelete();
+        scheduleAutoSyncOnSave();
       });
     },
-    [backend, refreshAfterDelete, runAction],
+    [backend, refreshAfterDelete, runAction, scheduleAutoSyncOnSave],
   );
 
   const updateEnvironmentTab = useCallback((tabId: string, draft: Environment) => {
@@ -2193,7 +2291,7 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
             onSelectSidebarTab={handleSelectSidebarTab}
             onToggleRunDrawer={() => setRunVisible((visible) => !visible)}
             onOpenCookieManager={() => setShowCookieManager(true)}
-            onOpenImportExport={() => setShowImportExport(true)}
+            onOpenImportExport={() => openImportExportDialog()}
             onOpenCurlImport={() => setShowCurlImport(true)}
             onOpenSync={() => openSettingsModal("sync")}
             onOpenSettings={() => openSettingsModal("network")}
@@ -2226,6 +2324,13 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
                   onMoveItem={handleMoveItem}
                   onDeleteItem={askDeleteItem}
                   onRunCollection={handleRunCollectionFromSidebar}
+                  onExportMarkdown={(collectionId, folderId) =>
+                    openImportExportDialog({
+                      collectionId,
+                      folderId,
+                      autoExportMarkdown: true,
+                    })
+                  }
                   onOpenHistory={openHistoryEntry}
                   onSaveHistoryAsRequest={handleOpenSaveHistoryModal}
                   onClearHistory={askClearHistory}
@@ -2272,7 +2377,7 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
                   disabled={!!initError}
                   onNewRequest={newRequest}
                   onOpenCurlImport={() => setShowCurlImport(true)}
-                  onOpenImportExport={() => setShowImportExport(true)}
+                  onOpenImportExport={() => openImportExportDialog()}
                   onOpenCommandPalette={() => setShowCommandPalette(true)}
                   onOpenHistory={openHistoryEntry}
                 />
@@ -2475,7 +2580,7 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
           onToggleSidebar={toggleSidebarCollapsed}
           onToggleRunDrawer={() => setRunVisible((visible) => !visible)}
           onOpenSettings={() => openSettingsModal("network")}
-          onOpenImportExport={() => setShowImportExport(true)}
+          onOpenImportExport={() => openImportExportDialog()}
           onOpenCurlImport={() => setShowCurlImport(true)}
           onOpenCookieManager={() => setShowCookieManager(true)}
         />
@@ -2520,18 +2625,25 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
 
       {showImportExport && (
         <ImportExportDialog
-          onClose={() => setShowImportExport(false)}
+          onClose={() => {
+            setShowImportExport(false);
+            setImportExportPreset(null);
+          }}
           backend={backend}
           collections={collections}
           environments={environments}
           selectedCollectionId={
-            activeTab && (activeTab.kind === "container" || activeTab.kind === "request")
+            importExportPreset?.collectionId ??
+            (activeTab && (activeTab.kind === "container" || activeTab.kind === "request")
               ? activeTab.collectionId
-              : null
+              : null)
           }
+          selectedFolderId={importExportPreset?.folderId ?? null}
+          autoExportMarkdown={importExportPreset?.autoExportMarkdown ?? false}
           selectedEnvironmentId={activeEnvironmentId}
           onWorkspaceChanged={async () => {
             await reloadWorkspace();
+            scheduleAutoSyncOnSave();
           }}
         />
       )}
@@ -2571,6 +2683,7 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
         disabled={!workspaceLoaded || !!initError}
         onWorkspaceChanged={async () => {
           await reloadWorkspace();
+          scheduleAutoSyncOnSave();
         }}
         onNotify={pushToast}
       />

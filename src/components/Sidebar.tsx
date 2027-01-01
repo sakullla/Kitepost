@@ -6,6 +6,7 @@ import {
   type DragEvent,
   type MouseEvent,
 } from "react";
+import { FileText } from "lucide-react";
 
 import { formatTimestamp, statusCodeClass } from "../lib";
 import {
@@ -173,6 +174,7 @@ interface SidebarProps {
   ) => Promise<void>;
   onDeleteItem: (collectionId: string, item: Item) => Promise<void>;
   onRunCollection?: (collectionId: string, folderPath: string | null) => void;
+  onExportMarkdown?: (collectionId: string, folderId: string | null) => void;
   onOpenHistory: (entry: HistoryEntry) => void;
   onSaveHistoryAsRequest?: (entry: HistoryEntry) => void;
   onClearHistory: () => Promise<void>;
@@ -312,6 +314,7 @@ function buildItemMenuEntries(
   onDuplicateItem: (collectionId: string, itemId: string) => Promise<void>,
   onDeleteItem: (collectionId: string, item: Item) => Promise<void>,
   onRunCollection?: (collectionId: string, folderPath: string | null) => void,
+  onExportMarkdown?: (collectionId: string, folderId: string | null) => void,
 ): PopoverMenuEntry[] {
   const entries: PopoverMenuEntry[] = [];
   if (item.type === "folder") {
@@ -321,6 +324,15 @@ function buildItemMenuEntries(
         label: "运行此文件夹",
         icon: <Play size={13} strokeWidth={1.85} aria-hidden="true" />,
         onSelect: () => onRunCollection(collection.id, folderPath),
+      });
+    }
+    if (onExportMarkdown) {
+      entries.push({
+        id: "export-markdown",
+        label: "导出 Markdown 文档",
+        ariaLabel: `导出文件夹 ${item.name} 为 Markdown 文档`,
+        icon: <FileText size={13} strokeWidth={1.85} aria-hidden="true" />,
+        onSelect: () => onExportMarkdown(collection.id, item.id),
       });
     }
     entries.push(
@@ -421,6 +433,7 @@ interface TreeRowProps {
   onDuplicateItem: (collectionId: string, itemId: string) => Promise<void>;
   onDeleteItem: (collectionId: string, item: Item) => Promise<void>;
   onRunCollection?: (collectionId: string, folderPath: string | null) => void;
+  onExportMarkdown?: (collectionId: string, folderId: string | null) => void;
   onOpenContextMenu: (menu: ContextMenuState) => void;
   onStartDrag: (event: DragEvent<HTMLDivElement>, drag: DragState) => void;
   onEndDrag: () => void;
@@ -458,6 +471,7 @@ function TreeRow({
   onDuplicateItem,
   onDeleteItem,
   onRunCollection,
+  onExportMarkdown,
   onOpenContextMenu,
   onStartDrag,
   onEndDrag,
@@ -498,6 +512,7 @@ function TreeRow({
       onDuplicateItem,
       onDeleteItem,
       onRunCollection,
+      onExportMarkdown,
     );
 
     return (
@@ -602,6 +617,7 @@ function TreeRow({
                 onDuplicateItem={onDuplicateItem}
                 onDeleteItem={onDeleteItem}
                 onRunCollection={onRunCollection}
+                onExportMarkdown={onExportMarkdown}
                 onOpenContextMenu={onOpenContextMenu}
                 onStartDrag={onStartDrag}
                 onEndDrag={onEndDrag}
@@ -624,6 +640,7 @@ function TreeRow({
     onDuplicateItem,
     onDeleteItem,
     onRunCollection,
+    onExportMarkdown,
   );
 
   return (
@@ -697,6 +714,7 @@ export const Sidebar = memo(function Sidebar(props: SidebarProps) {
     onMoveItem,
     onDeleteItem,
     onRunCollection,
+    onExportMarkdown,
     onOpenHistory,
     onSaveHistoryAsRequest,
     onClearHistory,
@@ -1013,6 +1031,15 @@ export const Sidebar = memo(function Sidebar(props: SidebarProps) {
         onSelect: () => onRunCollection(collection.id, null),
       });
     }
+    if (onExportMarkdown) {
+      entries.push({
+        id: "export-markdown",
+        label: "导出 Markdown 文档",
+        ariaLabel: `导出集合 ${collection.name} 为 Markdown 文档`,
+        icon: <FileText size={13} strokeWidth={1.85} aria-hidden="true" />,
+        onSelect: () => onExportMarkdown(collection.id, null),
+      });
+    }
     entries.push(
       {
         id: "new-req",
@@ -1080,6 +1107,7 @@ export const Sidebar = memo(function Sidebar(props: SidebarProps) {
           onDuplicateItem,
           onDeleteItem,
           onRunCollection,
+          onExportMarkdown,
         )
     : [];
 
@@ -1324,6 +1352,7 @@ export const Sidebar = memo(function Sidebar(props: SidebarProps) {
                           onDuplicateItem={onDuplicateItem}
                           onDeleteItem={onDeleteItem}
                           onRunCollection={onRunCollection}
+                          onExportMarkdown={onExportMarkdown}
                           onOpenContextMenu={setContextMenu}
                           onStartDrag={handleStartDrag}
                           onEndDrag={handleEndDrag}

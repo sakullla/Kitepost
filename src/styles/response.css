@@ -475,11 +475,11 @@
 }
 
 .json-val-number {
-  color: var(--method-post, #d97706);
+  color: var(--method-post-fg, #d97706);
 }
 
 .json-val-boolean {
-  color: var(--method-patch, #8b5cf6);
+  color: var(--method-patch-fg, #8b5cf6);
 }
 
 .json-val-null {
@@ -510,7 +510,7 @@
   border: 1px solid var(--border);
   background: var(--bg-surface);
   color: var(--text-secondary);
-  font-family: var(--ui-font);
+  font-family: var(--font-sans);
   font-size: 11px;
   font-weight: 500;
 }
@@ -524,7 +524,7 @@
 .json-tree-empty,
 .json-tree-empty-child {
   padding: 8px 10px;
-  font-family: var(--ui-font);
+  font-family: var(--font-sans);
   font-size: 12px;
   color: var(--text-muted);
 }
@@ -652,7 +652,7 @@
   z-index: 2;
   background: var(--bg-subtle);
   color: var(--text-muted);
-  font-family: var(--ui-font);
+  font-family: var(--font-sans);
   font-size: 11px;
   font-weight: 600;
   text-align: left;

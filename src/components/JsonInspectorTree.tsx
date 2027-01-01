@@ -495,10 +495,13 @@ export function JsonInspectorTree({
                   setExtractDraft((cur) => (cur ? { ...cur, varName: event.target.value } : null))
                 }
                 onKeyDown={(event) => {
+                  if (event.nativeEvent.isComposing) return;
                   if (event.key === "Enter") {
                     event.preventDefault();
                     void handleConfirmExtract();
                   } else if (event.key === "Escape") {
+                    event.preventDefault();
+                    event.stopPropagation();
                     setExtractDraft(null);
                   }
                 }}

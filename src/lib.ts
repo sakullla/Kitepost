@@ -108,9 +108,15 @@ export function stageLabel(stage: string): string {
   switch (stage) {
     case "pre_request":
     case "pre-request":
+    case "pre_script":
       return "前置脚本";
+    case "prepare":
+      return "请求准备";
+    case "http":
+      return "HTTP 请求";
     case "post_response":
     case "post-response":
+    case "post_script":
       return "响应脚本";
     default:
       return stage;

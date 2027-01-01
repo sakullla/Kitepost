@@ -559,8 +559,10 @@ function ResponseBodyView({
                 setIndex(0);
               }}
               onKeyDown={(event) => {
+                if (event.nativeEvent.isComposing) return;
                 if (event.key === "Escape" && jsonPathExpr) {
                   event.preventDefault();
+                  event.stopPropagation();
                   setJsonPathExpr("");
                 }
               }}
@@ -674,7 +676,9 @@ function ResponseBodyView({
                 event.preventDefault();
                 step(event.shiftKey ? -1 : 1);
               }
-              if (event.key === "Escape") {
+              if (event.key === "Escape" && query) {
+                event.preventDefault();
+                event.stopPropagation();
                 setQuery("");
                 setIndex(0);
               }
@@ -810,6 +814,14 @@ function ResponseHeadersView({ headers }: { headers: [string, string][] }) {
           placeholder="按名称或值过滤响应头…"
           value={filter}
           onChange={(event) => setFilter(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.nativeEvent.isComposing) return;
+            if (event.key === "Escape" && filter) {
+              event.preventDefault();
+              event.stopPropagation();
+              setFilter("");
+            }
+          }}
         />
         <span className="hint">
           共 {visible.length} / {headers.length} 项
@@ -1028,10 +1040,18 @@ export function ResponsePanel({
   useEffect(() => {
     if (!expanded) return;
     const handleEsc = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        setExpanded(false);
+      if (
+        event.key !== "Escape" ||
+        event.defaultPrevented ||
+        event.isComposing ||
+        document.querySelector(
+          'dialog[open], [aria-modal="true"], [role="menu"], [role="listbox"]',
+        )
+      ) {
+        return;
       }
+      event.preventDefault();
+      setExpanded(false);
     };
     window.addEventListener("keydown", handleEsc);
     return () => window.removeEventListener("keydown", handleEsc);
