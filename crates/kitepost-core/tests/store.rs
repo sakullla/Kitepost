@@ -149,6 +149,7 @@ fn workspace_layout_atomic_save_and_reload_preserves_order_and_state() {
         .save_settings(Settings {
             active_environment_id: Some(environment_id),
             default_timeout_ms: Some(3000),
+            ..Settings::default()
         })
         .unwrap();
 
@@ -482,6 +483,7 @@ fn duplicate_names_and_validation_failures_do_not_change_files() {
         .save_settings(Settings {
             active_environment_id: None,
             default_timeout_ms: Some(0),
+            ..Settings::default()
         })
         .unwrap_err();
     assert_eq!(err.kind, ErrorKind::Input);

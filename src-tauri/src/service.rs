@@ -1821,6 +1821,13 @@ fn build_request_redactor(
     if let RequestBody::UrlEncoded { params } = &request.body {
         register_params_secret_values(params, &mut redactor);
     }
+    if let Some(proxy) = request
+        .http_options
+        .as_ref()
+        .and_then(|opts| opts.proxy.as_ref())
+    {
+        redactor.register_proxy(proxy);
+    }
     redactor
 }
 
@@ -2442,6 +2449,7 @@ mod tests {
             .save_settings(Settings {
                 active_environment_id: Some(environment.id),
                 default_timeout_ms: Some(1234),
+                ..Settings::default()
             })
             .expect("save settings");
 

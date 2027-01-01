@@ -3,6 +3,7 @@
 //! import/export, batch runs and reports.
 
 pub mod auth;
+pub mod cookies;
 pub mod curl;
 pub mod error;
 pub mod http;

@@ -1191,6 +1191,7 @@ fn report_format_and_exit_code_helpers_are_stable() {
         script_errors: Vec::new(),
         error: None,
         response: None,
+        sent_request: None,
     };
     let make = |requests: Vec<RequestResult>| RunReport {
         run_id: Uuid::new_v4(),
@@ -1206,6 +1207,7 @@ fn report_format_and_exit_code_helpers_are_stable() {
         requests,
         redactor: kitepost_core::Redactor::new(),
         history_entries: Vec::new(),
+        cookie_jar: Default::default(),
     };
 
     let assertion_only = make(vec![base(RequestStatus::Failed)]);

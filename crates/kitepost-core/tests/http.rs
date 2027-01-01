@@ -932,6 +932,7 @@ async fn missing_variables_report_names_and_locations_and_block_sending() {
         },
         scripts: Default::default(),
         timeout_ms: None,
+        http_options: None,
     };
 
     let collection = Collection::new("测试集合");

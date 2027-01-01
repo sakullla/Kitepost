@@ -1078,7 +1078,57 @@ fn parse_body(
             }
             Ok(RequestBody::Multipart { parts })
         }
-        "graphql" | "file" => {
+        "file" => {
+            let mut file_path = String::new();
+            let mut content_type = obj
+                .get("_kitepost_content_type")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            if let Some(file_val) = obj.get("file") {
+                match file_val {
+                    Value::Object(file_obj) => {
+                        file_path = match file_obj.get("src") {
+                            None | Some(Value::Null) => String::new(),
+                            Some(Value::String(text)) => text.clone(),
+                            Some(other) => stringish(
+                                other,
+                                &format!("{path}.file.src"),
+                                warnings,
+                                "文件路径",
+                            ),
+                        };
+                        if content_type.is_none() {
+                            content_type = match file_obj.get("contentType") {
+                                Some(Value::String(text)) if !text.is_empty() => {
+                                    Some(text.clone())
+                                }
+                                Some(Value::Null) | Some(Value::String(_)) | None => None,
+                                Some(other) => Some(stringish(
+                                    other,
+                                    &format!("{path}.file.contentType"),
+                                    warnings,
+                                    "contentType",
+                                )),
+                            };
+                        }
+                    }
+                    Value::String(text) => {
+                        file_path = text.clone();
+                    }
+                    Value::Null => {}
+                    other => {
+                        file_path =
+                            stringish(other, &format!("{path}.file"), warnings, "文件路径");
+                    }
+                }
+            }
+            Ok(RequestBody::Binary {
+                path: file_path,
+                content_type,
+            })
+        }
+        "graphql" => {
             push_warning(
                 warnings,
                 format!("{path}.mode"),
@@ -1273,6 +1323,7 @@ fn parse_request_item(
                 auth: Auth::Inherit,
                 scripts,
                 timeout_ms: None,
+                http_options: None,
             })
         }
         Value::Object(req) => {
@@ -1338,6 +1389,7 @@ fn parse_request_item(
                 auth,
                 scripts,
                 timeout_ms: None,
+                http_options: None,
             })
         }
         _ => Err(corrupt(
@@ -1850,6 +1902,24 @@ fn body_to_value(body: &RequestBody) -> Value {
                 "mode": "formdata",
                 "formdata": items,
             })
+        }
+        RequestBody::Binary { path, content_type } => {
+            let mut file_obj = Map::new();
+            file_obj.insert("src".into(), json!(path));
+            if let Some(ct) = content_type {
+                if !ct.is_empty() {
+                    file_obj.insert("contentType".into(), json!(ct));
+                }
+            }
+            let mut map = Map::new();
+            map.insert("mode".into(), json!("file"));
+            map.insert("file".into(), Value::Object(file_obj));
+            if let Some(ct) = content_type {
+                if !ct.is_empty() {
+                    map.insert("_kitepost_content_type".into(), json!(ct));
+                }
+            }
+            Value::Object(map)
         }
     }
 }

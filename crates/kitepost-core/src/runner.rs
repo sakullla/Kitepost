@@ -26,13 +26,16 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::auth::resolve_auth;
+use crate::cookies::CookieJar;
 use crate::error::{ErrorKind, KitepostError, Result};
-use crate::http::{prepare_request, send_prepared, CancelToken, HttpResponse, SendOptions};
-use crate::model::{
-    Auth, Collection, Environment, Folder, HistoryEntry, HttpMethod, Item, Request, ScriptStage,
-    Variable,
+use crate::http::{
+    prepare_request, send_prepared, CancelToken, HttpResponse, PreparedRequest, SendOptions,
 };
-use crate::redact::{is_variable_reference, Redactor};
+use crate::model::{
+    Auth, Collection, EffectiveHttpOptions, Environment, Folder, HistoryEntry, HttpMethod, Item,
+    Param, Request, RequestBody, ScriptStage, SentRequestSummary, Settings, Variable,
+};
+use crate::redact::{is_variable_reference, Redactor, REDACTED_PLACEHOLDER};
 use crate::script::{
     collect_scripts_for_layers, run_post_response_scripts, run_pre_request_scripts,
     AssertionResult, ScriptConfig, ScriptContext, ScriptFailure, ScriptResponse, ScriptVariables,
@@ -68,6 +71,11 @@ pub struct RunConfig {
     /// with the same name and are registered with the redactor. They are never
     /// written back to the workspace.
     pub runtime_secrets: BTreeMap<String, String>,
+    /// Workspace/CLI default HTTP transport and Cookie options.
+    /// Per-request `request.http_options` overrides these defaults.
+    pub http_options: EffectiveHttpOptions,
+    /// Optional initial Cookie Jar snapshot for the run.
+    pub cookie_jar: Option<CookieJar>,
 }
 
 impl Default for RunConfig {
@@ -77,6 +85,8 @@ impl Default for RunConfig {
             timeout_ms: None,
             extra_root_certs_der: Vec::new(),
             runtime_secrets: BTreeMap::new(),
+            http_options: EffectiveHttpOptions::default(),
+            cookie_jar: None,
         }
     }
 }
@@ -112,6 +122,24 @@ impl RunConfig {
 
     pub fn with_runtime_secrets(mut self, secrets: BTreeMap<String, String>) -> Self {
         self.runtime_secrets = secrets;
+        self
+    }
+
+    pub fn with_http_options(mut self, http_options: EffectiveHttpOptions) -> Self {
+        self.http_options = http_options;
+        self
+    }
+
+    pub fn with_settings(mut self, settings: &Settings) -> Self {
+        if self.timeout_ms.is_none() {
+            self.timeout_ms = settings.default_timeout_ms;
+        }
+        self.http_options = settings.effective_http_options();
+        self
+    }
+
+    pub fn with_cookie_jar(mut self, cookie_jar: CookieJar) -> Self {
+        self.cookie_jar = Some(cookie_jar);
         self
     }
 }
@@ -217,6 +245,11 @@ pub struct RequestResult {
     /// output.
     #[serde(skip)]
     pub response: Option<HttpResponse>,
+    /// Redacted summary of the actual request sent over the wire. Kept in
+    /// memory for the desktop UI inspector; never serialized into CI reports
+    /// or `history/`.
+    #[serde(skip)]
+    pub sent_request: Option<SentRequestSummary>,
 }
 
 impl RequestResult {
@@ -234,6 +267,7 @@ impl RequestResult {
             script_errors: Vec::new(),
             error: None,
             response: None,
+            sent_request: None,
         }
     }
 
@@ -327,6 +361,9 @@ pub struct RunReport {
     /// redaction. Not serialized into the report.
     #[serde(skip)]
     pub history_entries: Vec<HistoryEntry>,
+    /// Final Cookie Jar state at the end of the run. Not serialized.
+    #[serde(skip)]
+    pub cookie_jar: CookieJar,
 }
 
 impl RunReport {
@@ -697,12 +734,15 @@ struct ExecutionState {
     /// soon as scripts assign them (secret-flagged model variables and runtime
     /// secret names).
     secret_names: BTreeSet<String>,
+    /// Session Cookie Jar shared across sequential requests in one run.
+    cookie_jar: CookieJar,
 }
 
 impl ExecutionState {
     fn new(collection: &Collection, environment: Option<&Environment>, config: &RunConfig) -> Self {
         let mut redactor = Redactor::new();
         redactor.register_collection(collection);
+        redactor.register_proxy(&config.http_options.proxy);
         let mut secret_names = BTreeSet::new();
         let mut collection_map = BTreeMap::new();
         for variable in &collection.variables {
@@ -740,12 +780,16 @@ impl ExecutionState {
             redactor.register_value(value);
         }
 
+        let cookie_jar = config.cookie_jar.clone().unwrap_or_default();
+        cookie_jar.register_secrets(&mut redactor);
+
         Self {
             local: BTreeMap::new(),
             environment: environment_map,
             collection: collection_map,
             redactor,
             secret_names,
+            cookie_jar,
         }
     }
 
@@ -861,6 +905,50 @@ fn register_literal_auth_secrets(auth: &Auth, scope: &VariableScope, redactor: &
     }
 }
 
+fn register_secret_params(params: &[Param], scope: &VariableScope, redactor: &mut Redactor) {
+    for param in params.iter().filter(|param| param.secret) {
+        register_auth_secret_value(&param.value, scope, redactor);
+    }
+}
+
+fn redact_sent_header_value(name: &str, value: &str, redactor: &Redactor) -> String {
+    if name.eq_ignore_ascii_case("proxy-authorization") {
+        return REDACTED_PLACEHOLDER.to_string();
+    }
+    if name.eq_ignore_ascii_case("authorization") {
+        let trimmed = value.trim_start();
+        if trimmed.len() > 6 && trimmed[..6].eq_ignore_ascii_case("basic ") {
+            return format!("Basic {REDACTED_PLACEHOLDER}");
+        }
+    }
+    redactor.redact(value)
+}
+
+fn build_sent_request_summary(
+    prepared: &PreparedRequest,
+    final_url: &str,
+    effective_http: &EffectiveHttpOptions,
+    redactor: &Redactor,
+) -> SentRequestSummary {
+    let headers = prepared
+        .headers
+        .iter()
+        .map(|(name, value)| {
+            (
+                redactor.redact(name),
+                redact_sent_header_value(name, value, redactor),
+            )
+        })
+        .collect();
+    SentRequestSummary {
+        method: prepared.method,
+        url: redactor.redact(final_url),
+        headers,
+        tls_verification_skipped: !effective_http.verify_tls,
+        follow_redirects: effective_http.follow_redirects,
+    }
+}
+
 /// Redact every string in an assertion result (used for events and reports).
 pub fn redact_assertion(assertion: &AssertionResult, redactor: &Redactor) -> AssertionResult {
     AssertionResult {
@@ -905,6 +993,11 @@ async fn run_one(
     let mut result = RequestResult::new(planned);
     let folder_refs: Vec<&Folder> = planned.folders.iter().collect();
     let request = &planned.request;
+
+    let effective_http = config
+        .http_options
+        .with_override(request.http_options.as_ref());
+    state.redactor.register_proxy(&effective_http.proxy);
 
     // Per-request collection overlay: collection variables mutated in-run plus
     // folder variables (outermost → innermost, inner overrides outer).
@@ -957,13 +1050,61 @@ async fn run_one(
         // Only literal auth credentials are registered as secrets; template
         // references must stay readable in history and reports.
         register_literal_auth_secrets(&effective_auth, &scope, &mut state.redactor);
-        let prepared = match prepare_request(request, collection, &folder_refs, &scope) {
+        register_secret_params(&request.query, &scope, &mut state.redactor);
+        register_secret_params(&request.headers, &scope, &mut state.redactor);
+        if let RequestBody::UrlEncoded { params } = &request.body {
+            register_secret_params(params, &scope, &mut state.redactor);
+        }
+        let mut prepared = match prepare_request(request, collection, &folder_refs, &scope) {
             Ok(prepared) => prepared,
             Err(error) => {
-                result.error = Some(error);
+                result.error = Some(error.redacted(&state.redactor));
                 break 'flow;
             }
         };
+
+        // Register encoded Basic auth payload so it cannot leak in sent_request or logs.
+        if matches!(effective_auth, Auth::Basic { .. }) {
+            for (name, value) in &prepared.headers {
+                if name.eq_ignore_ascii_case("authorization") {
+                    let trimmed = value.trim_start();
+                    if trimmed.len() > 6 && trimmed[..6].eq_ignore_ascii_case("basic ") {
+                        let encoded = trimmed[6..].trim();
+                        if !encoded.is_empty() {
+                            state.redactor.register_value(encoded);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Attach matching cookies from the session Cookie Jar when enabled.
+        if effective_http.auto_send_cookies {
+            let manual_cookie: Vec<String> = prepared
+                .headers
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case("cookie"))
+                .map(|(_, value)| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+                .collect();
+            let manual_joined = if manual_cookie.is_empty() {
+                None
+            } else {
+                Some(manual_cookie.join("; "))
+            };
+            if let Some(cookie_header) = state
+                .cookie_jar
+                .cookie_header_for_url(&prepared.url, manual_joined.as_deref())
+            {
+                state.cookie_jar.register_secrets(&mut state.redactor);
+                prepared
+                    .headers
+                    .retain(|(name, _)| !name.eq_ignore_ascii_case("cookie"));
+                prepared
+                    .headers
+                    .push(("Cookie".to_string(), cookie_header));
+            }
+        }
 
         // 3. HTTP send with timeout and cooperative cancellation.
         if cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
@@ -971,24 +1112,44 @@ async fn run_one(
             result.error = Some(cancelled_error());
             break 'flow;
         }
-        let options = SendOptions {
-            timeout_ms: config.timeout_ms,
-            cancel: cancel.clone(),
-            extra_root_certs_der: config.extra_root_certs_der.clone(),
-        };
+        let mut options = SendOptions::from_effective(&effective_http);
+        options.timeout_ms = config.timeout_ms;
+        options.cancel = cancel.clone();
+        options.extra_root_certs_der = config.extra_root_certs_der.clone();
+
         result.request_sent = true;
         let response = match send_prepared(&prepared, &options).await {
             Ok(response) => response,
             Err(error) => {
+                result.sent_request = Some(build_sent_request_summary(
+                    &prepared,
+                    &prepared.url,
+                    &effective_http,
+                    &state.redactor,
+                ));
                 result.status = if error.kind == ErrorKind::Cancelled {
                     RequestStatus::Cancelled
                 } else {
                     RequestStatus::Failed
                 };
-                result.error = Some(error);
+                result.error = Some(error.redacted(&state.redactor));
                 break 'flow;
             }
         };
+
+        if effective_http.auto_store_cookies {
+            state
+                .cookie_jar
+                .store_from_headers(&response.url, &response.headers);
+            state.cookie_jar.register_secrets(&mut state.redactor);
+        }
+
+        result.sent_request = Some(build_sent_request_summary(
+            &prepared,
+            &response.url,
+            &effective_http,
+            &state.redactor,
+        ));
         result.http_status = Some(response.status);
         ctx.set_response(ScriptResponse::new(
             response.status,
@@ -1029,15 +1190,14 @@ async fn run_one(
     result
 }
 
-/// Execute one request through the same pipeline used by batch runs:
-/// pre-request scripts → variable resolution → auth inheritance → HTTP →
-/// post-response scripts/assertions. The run-local variable scope is fresh for
-/// this single request.
-pub async fn execute_single_request(
+/// Execute one request through the same pipeline used by batch runs,
+/// optionally seeding and updating a caller-managed [`CookieJar`].
+pub async fn execute_single_request_with_cookies(
     collection: &Collection,
     environment: Option<&Environment>,
     request: &Request,
     config: &RunConfig,
+    cookie_jar: Option<&mut CookieJar>,
     cancel: Option<CancelToken>,
 ) -> RequestResult {
     let (path, folders) = find_request_context(collection, request.id);
@@ -1054,7 +1214,30 @@ pub async fn execute_single_request(
         folders,
     };
     let mut state = ExecutionState::new(collection, environment, config);
-    run_one(collection, &planned, config, &mut state, cancel).await
+    if let Some(jar) = cookie_jar.as_deref() {
+        state.cookie_jar = jar.clone();
+        state.cookie_jar.register_secrets(&mut state.redactor);
+    }
+    let result = run_one(collection, &planned, config, &mut state, cancel).await;
+    if let Some(jar) = cookie_jar {
+        *jar = state.cookie_jar;
+    }
+    result
+}
+
+/// Execute one request through the same pipeline used by batch runs:
+/// pre-request scripts → variable resolution → auth inheritance → HTTP →
+/// post-response scripts/assertions. The run-local variable scope is fresh for
+/// this single request.
+pub async fn execute_single_request(
+    collection: &Collection,
+    environment: Option<&Environment>,
+    request: &Request,
+    config: &RunConfig,
+    cancel: Option<CancelToken>,
+) -> RequestResult {
+    execute_single_request_with_cookies(collection, environment, request, config, None, cancel)
+        .await
 }
 
 /// Blocking wrapper around [`execute_single_request`] that creates its own
@@ -1190,6 +1373,7 @@ pub async fn run_batch(plan: &RunPlan, handle: Option<RunHandle>) -> RunReport {
         requests: results,
         redactor: state.redactor,
         history_entries,
+        cookie_jar: state.cookie_jar,
     }
 }
 

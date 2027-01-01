@@ -21,7 +21,9 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use uuid::Uuid;
 
+use crate::cookies::CookieJar;
 use crate::error::{ErrorKind, KitepostError, Result};
+use crate::http::validate_proxy_config;
 use crate::model::{
     deserialize_with_warnings, scan_collection_unknown_fields, scan_environment_unknown_fields,
     scan_history_unknown_fields, scan_settings_unknown_fields, Collection, Environment, Folder,
@@ -33,6 +35,7 @@ const COLLECTIONS_DIR: &str = "collections";
 const ENVIRONMENTS_DIR: &str = "environments";
 const HISTORY_DIR: &str = "history";
 const SETTINGS_FILE: &str = "settings.json";
+const COOKIES_FILE: &str = "cookies.json";
 
 /// In-memory view of a JSON workspace directory.
 #[derive(Debug, Clone)]
@@ -42,6 +45,7 @@ pub struct Workspace {
     environments: Vec<Environment>,
     history: Vec<HistoryEntry>,
     settings: Settings,
+    cookies: CookieJar,
     warnings: Vec<UnknownFieldWarning>,
 }
 
@@ -182,6 +186,13 @@ impl Workspace {
             Settings::default()
         };
 
+        let cookies_path = root.join(COOKIES_FILE);
+        let cookies = if cookies_path.exists() {
+            CookieJar::load_file(&cookies_path)?
+        } else {
+            CookieJar::new()
+        };
+
         ensure_unique_names(&collections, &environments)?;
 
         // Everything parsed successfully; now it is safe to materialise a new
@@ -201,6 +212,7 @@ impl Workspace {
             environments,
             history,
             settings,
+            cookies,
             warnings,
         })
     }
@@ -281,6 +293,43 @@ impl Workspace {
         atomic_write_json(&self.root.join(SETTINGS_FILE), &settings)?;
         self.settings = settings;
         Ok(())
+    }
+
+    /// Path to the optional persisted cookie file `<root>/cookies.json`.
+    pub fn cookies_path(&self) -> PathBuf {
+        self.root.join(COOKIES_FILE)
+    }
+
+    /// Current workspace Cookie Jar (in-memory session or loaded from
+    /// `cookies.json` if present).
+    pub fn cookies(&self) -> &CookieJar {
+        &self.cookies
+    }
+
+    pub fn cookies_mut(&mut self) -> &mut CookieJar {
+        &mut self.cookies
+    }
+
+    pub fn set_cookies(&mut self, cookies: CookieJar) {
+        self.cookies = cookies;
+    }
+
+    /// Atomically persist the current Cookie Jar to `<root>/cookies.json`.
+    pub fn save_cookies(&self) -> Result<()> {
+        self.cookies.save_file(&self.cookies_path())
+    }
+
+    /// Persist `cookies.json` only when `settings.persist_cookies == Some(true)`.
+    pub fn persist_cookies_if_enabled(&self) -> Result<()> {
+        if self.settings.persist_cookies == Some(true) {
+            self.save_cookies()?;
+        }
+        Ok(())
+    }
+
+    /// Remove `<root>/cookies.json` if it exists.
+    pub fn remove_cookies_file(&self) -> Result<()> {
+        remove_file_if_exists(&self.cookies_path())
     }
 
     /// Validate, check name conflicts, then atomically write a collection file.
@@ -381,8 +430,8 @@ impl Workspace {
         self.history.iter().rev().collect()
     }
 
-    /// Redactor pre-populated with every secret-flagged variable currently in
-    /// the workspace (collections, folders and environments).
+    /// Redactor pre-populated with every secret-flagged variable, proxy
+    /// password and sensitive cookie currently in the workspace.
     pub fn redactor(&self) -> Redactor {
         let mut redactor = Redactor::new();
         for collection in &self.collections {
@@ -391,6 +440,8 @@ impl Workspace {
         for environment in &self.environments {
             redactor.register_environment(environment);
         }
+        redactor.register_settings(&self.settings);
+        self.cookies.register_secrets(&mut redactor);
         redactor
     }
 
@@ -574,6 +625,9 @@ pub fn validate_environment(environment: &Environment) -> Result<()> {
 fn validate_settings(settings: &Settings) -> Result<()> {
     if settings.default_timeout_ms == Some(0) {
         return Err(KitepostError::input("默认超时时间必须大于 0 毫秒"));
+    }
+    if let Some(proxy) = &settings.proxy {
+        validate_proxy_config(proxy)?;
     }
     Ok(())
 }

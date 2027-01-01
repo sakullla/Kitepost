@@ -1246,6 +1246,15 @@ pub fn export_curl_with_options(request: &Request, options: CurlExportOptions) -
                 }
             }
         }
+        RequestBody::Binary { path, content_type } => {
+            if let Some(content_type) = content_type {
+                if !content_type.trim().is_empty() && !has_explicit_content_type {
+                    body_headers.push(("Content-Type".to_string(), content_type.clone()));
+                }
+            }
+            data_args.push("--data-binary".to_string());
+            data_args.push(posix_quote(&format!("@{path}")));
+        }
     }
 
     let full_url = build_full_url(&sanitized.url, &query);

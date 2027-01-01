@@ -6,11 +6,14 @@
 //! references such as `{{token}}` are never secret values themselves and stay
 //! readable so templates can still be edited.
 
+use percent_encoding::percent_decode_str;
 use serde_json::Value;
+use url::Url;
 
+use crate::cookies::{is_sensitive_cookie, StoredCookie};
 use crate::model::{
-    ApiKeyLocation, Auth, Collection, Environment, FormPart, Item, Param, Request, RequestBody,
-    Variable,
+    ApiKeyLocation, Auth, Collection, Environment, FormPart, HttpOptions, Item, Param, ProxyConfig,
+    Request, RequestBody, Settings, Variable,
 };
 
 /// Placeholder substituted for every registered sensitive value.
@@ -110,12 +113,67 @@ impl Redactor {
                     self.register_item(child);
                 }
             }
-            Item::Request(_) => {}
+            Item::Request(request) => {
+                if let Some(proxy) = request
+                    .http_options
+                    .as_ref()
+                    .and_then(|opts| opts.proxy.as_ref())
+                {
+                    self.register_proxy(proxy);
+                }
+            }
         }
     }
 
     pub fn register_environment(&mut self, environment: &Environment) -> &mut Self {
         self.register_variables(&environment.variables)
+    }
+
+    /// Register proxy credentials (both the explicit `password` field and any
+    /// inline password embedded in `proxy.url`).
+    pub fn register_proxy(&mut self, proxy: &ProxyConfig) -> &mut Self {
+        if let Some(password) = &proxy.password {
+            self.register_value(password);
+        }
+        if let Some(raw_url) = &proxy.url {
+            if let Ok(parsed) = Url::parse(raw_url.trim()) {
+                if let Some(password) = parsed.password() {
+                    self.register_value(password);
+                    if let Ok(decoded) = percent_decode_str(password).decode_utf8() {
+                        if decoded != password {
+                            self.register_value(decoded.as_ref());
+                        }
+                    }
+                }
+            }
+        }
+        self
+    }
+
+    /// Register secrets stored in workspace settings (such as custom proxy passwords).
+    pub fn register_settings(&mut self, settings: &Settings) -> &mut Self {
+        if let Some(proxy) = &settings.proxy {
+            self.register_proxy(proxy);
+        }
+        self
+    }
+
+    /// Register a cookie's value when it is considered sensitive.
+    pub fn register_cookie(&mut self, cookie: &StoredCookie) -> &mut Self {
+        if is_sensitive_cookie(cookie) {
+            self.register_value(&cookie.value);
+        }
+        self
+    }
+
+    pub fn register_cookies<'a, I>(&mut self, cookies: I) -> &mut Self
+    where
+        I: IntoIterator<Item = &'a StoredCookie>,
+    {
+        for cookie in cookies {
+            self.register_cookie(cookie);
+        }
+        self
     }
 
     /// True when the input contains any registered sensitive value.
@@ -274,6 +332,49 @@ fn redact_auth(auth: &Auth, redactor: &Redactor) -> Auth {
     }
 }
 
+fn redact_proxy_url(raw: &str, redactor: &Redactor) -> String {
+    let mut url_text = redactor.redact(raw);
+    if let Ok(mut parsed) = Url::parse(url_text.trim()) {
+        if let Some(password) = parsed.password() {
+            if !password.is_empty() && !is_variable_reference(password) {
+                let _ = parsed.set_password(Some(REDACTED_PLACEHOLDER));
+                url_text = parsed.to_string();
+            }
+        }
+    }
+    url_text
+}
+
+fn redact_proxy(proxy: &ProxyConfig, redactor: &Redactor) -> ProxyConfig {
+    ProxyConfig {
+        mode: proxy.mode,
+        url: proxy
+            .url
+            .as_ref()
+            .map(|url| redact_proxy_url(url, redactor)),
+        username: proxy.username.as_ref().map(|u| redactor.redact(u)),
+        password: proxy
+            .password
+            .as_ref()
+            .map(|p| redact_secret_value(p, redactor)),
+        no_proxy: proxy.no_proxy.as_ref().map(|np| redactor.redact(np)),
+    }
+}
+
+fn redact_http_options(options: &HttpOptions, redactor: &Redactor) -> HttpOptions {
+    HttpOptions {
+        follow_redirects: options.follow_redirects,
+        max_redirects: options.max_redirects,
+        verify_tls: options.verify_tls,
+        proxy: options
+            .proxy
+            .as_ref()
+            .map(|proxy| redact_proxy(proxy, redactor)),
+        auto_send_cookies: options.auto_send_cookies,
+        auto_store_cookies: options.auto_store_cookies,
+    }
+}
+
 /// Produce a history/export-safe copy of a request snapshot:
 /// - all registered secret values are replaced;
 /// - secret-flagged parameters and credential literals become placeholders;
@@ -294,6 +395,10 @@ pub fn redact_request_snapshot(request: &Request, redactor: &Redactor) -> Reques
                 .iter()
                 .map(|p| redact_form_part(p, redactor))
                 .collect(),
+        },
+        RequestBody::Binary { path, content_type } => RequestBody::Binary {
+            path: redactor.redact(path),
+            content_type: content_type.as_ref().map(|ct| redactor.redact(ct)),
         },
     };
 
@@ -325,6 +430,10 @@ pub fn redact_request_snapshot(request: &Request, redactor: &Redactor) -> Reques
         auth: redact_auth(&request.auth, redactor),
         scripts,
         timeout_ms: request.timeout_ms,
+        http_options: request
+            .http_options
+            .as_ref()
+            .map(|opts| redact_http_options(opts, redactor)),
     }
 }
 

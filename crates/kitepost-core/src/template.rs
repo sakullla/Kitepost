@@ -558,6 +558,17 @@ pub fn resolve_request(
             }
             RequestBody::Multipart { parts: resolved }
         }
+        RequestBody::Binary { path, content_type } => RequestBody::Binary {
+            path: resolver.field(path, VariableLocation::Body, "body.path")?,
+            content_type: match content_type {
+                Some(ct) => Some(resolver.field(
+                    ct,
+                    VariableLocation::Body,
+                    "body.content_type",
+                )?),
+                None => None,
+            },
+        },
     };
 
     let mut auth = effective_auth.clone();
@@ -601,5 +612,6 @@ pub fn resolve_request(
         auth,
         scripts: request.scripts.clone(),
         timeout_ms: request.timeout_ms,
+        http_options: request.http_options.clone(),
     })
 }

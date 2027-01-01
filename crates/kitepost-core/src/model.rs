@@ -271,6 +271,136 @@ pub enum RequestBody {
         #[serde(default)]
         parts: Vec<FormPart>,
     },
+    Binary {
+        #[serde(default)]
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        content_type: Option<String>,
+    },
+}
+
+/// Default maximum number of HTTP redirects followed automatically.
+pub const DEFAULT_MAX_REDIRECTS: u32 = 10;
+
+/// Proxy routing mode for HTTP requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProxyMode {
+    /// Follow operating-system / environment proxy settings (default).
+    #[default]
+    System,
+    /// Connect directly and bypass any system proxy.
+    Direct,
+    /// Route through an explicit HTTP, HTTPS or SOCKS5 proxy URL.
+    Custom,
+}
+
+/// Proxy configuration shared by workspace defaults and per-request overrides.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ProxyConfig {
+    #[serde(default)]
+    pub mode: ProxyMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_proxy: Option<String>,
+}
+
+/// Optional per-request HTTP transport and Cookie overrides.
+/// Any `None` field inherits the workspace/run default.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct HttpOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow_redirects: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_redirects: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_tls: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<ProxyConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_send_cookies: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_store_cookies: Option<bool>,
+}
+
+impl HttpOptions {
+    pub fn is_empty(&self) -> bool {
+        self.follow_redirects.is_none()
+            && self.max_redirects.is_none()
+            && self.verify_tls.is_none()
+            && self.proxy.is_none()
+            && self.auto_send_cookies.is_none()
+            && self.auto_store_cookies.is_none()
+    }
+}
+
+/// Resolved HTTP transport and Cookie options after merging
+/// per-request override > workspace/run default > built-in default.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectiveHttpOptions {
+    pub follow_redirects: bool,
+    pub max_redirects: u32,
+    pub verify_tls: bool,
+    pub proxy: ProxyConfig,
+    pub auto_send_cookies: bool,
+    pub auto_store_cookies: bool,
+}
+
+impl Default for EffectiveHttpOptions {
+    fn default() -> Self {
+        Self {
+            follow_redirects: true,
+            max_redirects: DEFAULT_MAX_REDIRECTS,
+            verify_tls: true,
+            proxy: ProxyConfig::default(),
+            auto_send_cookies: true,
+            auto_store_cookies: true,
+        }
+    }
+}
+
+impl EffectiveHttpOptions {
+    /// Merge an optional per-request override on top of these defaults.
+    pub fn with_override(&self, overrides: Option<&HttpOptions>) -> Self {
+        let Some(overrides) = overrides else {
+            return self.clone();
+        };
+        Self {
+            follow_redirects: overrides.follow_redirects.unwrap_or(self.follow_redirects),
+            max_redirects: overrides.max_redirects.unwrap_or(self.max_redirects),
+            verify_tls: overrides.verify_tls.unwrap_or(self.verify_tls),
+            proxy: overrides
+                .proxy
+                .clone()
+                .unwrap_or_else(|| self.proxy.clone()),
+            auto_send_cookies: overrides
+                .auto_send_cookies
+                .unwrap_or(self.auto_send_cookies),
+            auto_store_cookies: overrides
+                .auto_store_cookies
+                .unwrap_or(self.auto_store_cookies),
+        }
+    }
+}
+
+/// Redacted summary of the actual HTTP request sent over the wire.
+/// Kept in memory for UI inspection; never persisted into `history/`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SentRequestSummary {
+    pub method: HttpMethod,
+    /// Final resolved URL (after redirects when a response was received), redacted.
+    pub url: String,
+    #[serde(default)]
+    pub headers: Vec<(String, String)>,
+    #[serde(default)]
+    pub tls_verification_skipped: bool,
+    #[serde(default)]
+    pub follow_redirects: bool,
 }
 
 impl Default for RequestBody {
@@ -401,6 +531,9 @@ pub struct Request {
     /// Per-request timeout in milliseconds. `None` uses the environment/default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
+    /// Optional per-request HTTP transport and Cookie overrides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_options: Option<HttpOptions>,
 }
 
 impl Request {
@@ -417,6 +550,7 @@ impl Request {
             auth: Auth::Inherit,
             scripts: Scripts::new(),
             timeout_ms: None,
+            http_options: None,
         }
     }
 }
@@ -703,6 +837,37 @@ pub struct Settings {
     pub active_environment_id: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow_redirects: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_redirects: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_tls: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<ProxyConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_send_cookies: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_store_cookies: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persist_cookies: Option<bool>,
+}
+
+impl Settings {
+    /// Resolve workspace-level HTTP transport and Cookie defaults.
+    pub fn effective_http_options(&self) -> EffectiveHttpOptions {
+        let defaults = EffectiveHttpOptions::default();
+        EffectiveHttpOptions {
+            follow_redirects: self.follow_redirects.unwrap_or(defaults.follow_redirects),
+            max_redirects: self.max_redirects.unwrap_or(defaults.max_redirects),
+            verify_tls: self.verify_tls.unwrap_or(defaults.verify_tls),
+            proxy: self.proxy.clone().unwrap_or(defaults.proxy),
+            auto_send_cookies: self.auto_send_cookies.unwrap_or(defaults.auto_send_cookies),
+            auto_store_cookies: self
+                .auto_store_cookies
+                .unwrap_or(defaults.auto_store_cookies),
+        }
+    }
 }
 
 /// Warning emitted when a workspace JSON file contains fields Kitepost does
@@ -776,6 +941,7 @@ const REQUEST_FIELDS: &[&str] = &[
     "auth",
     "scripts",
     "timeout_ms",
+    "http_options",
 ];
 const PARAM_FIELDS: &[&str] = &["key", "value", "enabled", "secret"];
 const VARIABLE_FIELDS: &[&str] = &["key", "value", "enabled", "secret"];
@@ -790,7 +956,26 @@ const HISTORY_FIELDS: &[&str] = &[
     "status_code",
     "duration_ms",
 ];
-const SETTINGS_FIELDS: &[&str] = &["active_environment_id", "default_timeout_ms"];
+const SETTINGS_FIELDS: &[&str] = &[
+    "active_environment_id",
+    "default_timeout_ms",
+    "follow_redirects",
+    "max_redirects",
+    "verify_tls",
+    "proxy",
+    "auto_send_cookies",
+    "auto_store_cookies",
+    "persist_cookies",
+];
+const HTTP_OPTIONS_FIELDS: &[&str] = &[
+    "follow_redirects",
+    "max_redirects",
+    "verify_tls",
+    "proxy",
+    "auto_send_cookies",
+    "auto_store_cookies",
+];
+const PROXY_CONFIG_FIELDS: &[&str] = &["mode", "url", "username", "password", "no_proxy"];
 const SCRIPT_EVENT_FIELDS: &[&str] = &["stage", "code"];
 
 fn joined_path(base: &str, key: &str) -> String {
@@ -912,6 +1097,7 @@ fn scan_body(value: Option<&Value>, base: &str, source: &str, out: &mut Vec<Unkn
         "raw" => &["type", "content_type", "text"],
         "url_encoded" => &["type", "params"],
         "multipart" => &["type", "parts"],
+        "binary" => &["type", "path", "content_type"],
         _ => &["type"],
     };
     scan_known(object, known, base, source, out);
@@ -946,6 +1132,35 @@ fn scan_body(value: Option<&Value>, base: &str, source: &str, out: &mut Vec<Unkn
     }
 }
 
+fn scan_proxy(
+    value: Option<&Value>,
+    base: &str,
+    source: &str,
+    out: &mut Vec<UnknownFieldWarning>,
+) {
+    if let Some(Value::Object(object)) = value {
+        scan_known(object, PROXY_CONFIG_FIELDS, base, source, out);
+    }
+}
+
+fn scan_http_options(
+    value: Option<&Value>,
+    base: &str,
+    source: &str,
+    out: &mut Vec<UnknownFieldWarning>,
+) {
+    let Some(Value::Object(object)) = value else {
+        return;
+    };
+    scan_known(object, HTTP_OPTIONS_FIELDS, base, source, out);
+    scan_proxy(
+        object.get("proxy"),
+        &joined_path(base, "proxy"),
+        source,
+        out,
+    );
+}
+
 fn scan_request_object(
     object: &serde_json::Map<String, Value>,
     base: &str,
@@ -975,6 +1190,12 @@ fn scan_request_object(
     scan_scripts(
         object.get("scripts"),
         &joined_path(base, "scripts"),
+        source,
+        out,
+    );
+    scan_http_options(
+        object.get("http_options"),
+        &joined_path(base, "http_options"),
         source,
         out,
     );
@@ -1085,6 +1306,7 @@ pub fn scan_settings_unknown_fields(
     let mut out = Vec::new();
     if let Some(object) = value.as_object() {
         scan_known(object, SETTINGS_FIELDS, "", &source, &mut out);
+        scan_proxy(object.get("proxy"), "proxy", &source, &mut out);
     }
     out
 }

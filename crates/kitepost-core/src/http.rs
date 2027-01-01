@@ -27,7 +27,11 @@ use url::Url;
 
 use crate::auth::{apply_auth, resolve_auth};
 use crate::error::{ErrorKind, KitepostError, Result};
-use crate::model::{Auth, Collection, Folder, FormPart, HttpMethod, Param, Request, RequestBody};
+use crate::model::{
+    Auth, Collection, EffectiveHttpOptions, Folder, FormPart, HttpMethod, Param, ProxyConfig,
+    ProxyMode, Request, RequestBody, DEFAULT_MAX_REDIRECTS,
+};
+use crate::redact::{Redactor, REDACTED_PLACEHOLDER};
 use crate::template::{resolve_request, VariableScope};
 
 /// Cooperative cancellation token shared between the caller and an in-flight
@@ -92,9 +96,19 @@ pub enum PreparedFormPart {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PreparedBody {
     None,
-    Raw { text: String },
-    UrlEncoded { encoded: String },
-    Multipart { parts: Vec<PreparedFormPart> },
+    Raw {
+        text: String,
+    },
+    UrlEncoded {
+        encoded: String,
+    },
+    Multipart {
+        parts: Vec<PreparedFormPart>,
+    },
+    Binary {
+        path: String,
+        content_type: Option<String>,
+    },
 }
 
 /// Fully resolved request: templates expanded, auth inherited/applied, URL
@@ -109,7 +123,7 @@ pub struct PreparedRequest {
 }
 
 /// Per-send options.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct SendOptions {
     /// Default timeout in milliseconds, used when the request itself has no
     /// `timeout_ms`. `Some(0)` is treated as "no timeout".
@@ -119,6 +133,42 @@ pub struct SendOptions {
     pub cancel: Option<CancelToken>,
     /// Extra trusted root certificates in DER form (tests / private CAs).
     pub extra_root_certs_der: Vec<Vec<u8>>,
+    /// Whether to automatically follow HTTP 3xx redirects (default: `true`).
+    pub follow_redirects: bool,
+    /// Maximum number of redirects followed when `follow_redirects` is `true`
+    /// (default: `10`).
+    pub max_redirects: u32,
+    /// Whether to verify TLS server certificates strictly (default: `true`).
+    pub verify_tls: bool,
+    /// Proxy routing configuration (default: `ProxyMode::System`).
+    pub proxy: ProxyConfig,
+}
+
+impl Default for SendOptions {
+    fn default() -> Self {
+        Self {
+            timeout_ms: None,
+            cancel: None,
+            extra_root_certs_der: Vec::new(),
+            follow_redirects: true,
+            max_redirects: DEFAULT_MAX_REDIRECTS,
+            verify_tls: true,
+            proxy: ProxyConfig::default(),
+        }
+    }
+}
+
+impl SendOptions {
+    /// Construct send options initialized from resolved HTTP transport options.
+    pub fn from_effective(effective: &EffectiveHttpOptions) -> Self {
+        Self {
+            follow_redirects: effective.follow_redirects,
+            max_redirects: effective.max_redirects,
+            verify_tls: effective.verify_tls,
+            proxy: effective.proxy.clone(),
+            ..Self::default()
+        }
+    }
 }
 
 /// Captured response for UI, scripts, reports and tests.
@@ -212,6 +262,77 @@ fn build_url(resolved_url: &str, query: &[Param]) -> Result<String> {
     Ok(url.to_string())
 }
 
+/// Infer a reasonable default Content-Type for a binary file path based on its
+/// extension, falling back to `application/octet-stream`.
+pub fn infer_binary_content_type(path: &str) -> &'static str {
+    let ext = std::path::Path::new(path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("png") => "image/png",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("svg") => "image/svg+xml",
+        Some("ico") => "image/x-icon",
+        Some("pdf") => "application/pdf",
+        Some("zip") => "application/zip",
+        Some("gz") | Some("gzip") => "application/gzip",
+        Some("tar") => "application/x-tar",
+        Some("json") => "application/json",
+        Some("xml") => "application/xml",
+        Some("html") | Some("htm") => "text/html",
+        Some("css") => "text/css",
+        Some("js") | Some("mjs") => "application/javascript",
+        Some("txt") | Some("log") => "text/plain",
+        Some("csv") => "text/csv",
+        Some("wasm") => "application/wasm",
+        Some("mp3") => "audio/mpeg",
+        Some("mp4") => "video/mp4",
+        _ => "application/octet-stream",
+    }
+}
+
+fn sanitize_proxy_url(raw: &str) -> String {
+    if let Ok(mut parsed) = Url::parse(raw.trim()) {
+        if parsed.password().is_some() {
+            let _ = parsed.set_password(Some(REDACTED_PLACEHOLDER));
+            return parsed.to_string();
+        }
+    }
+    raw.to_string()
+}
+
+/// Validate a [`ProxyConfig`]. Only `ProxyMode::Custom` requires a valid URL
+/// with scheme `http`, `https`, `socks5` or `socks5h` and a host.
+pub fn validate_proxy_config(proxy: &ProxyConfig) -> Result<()> {
+    if proxy.mode != ProxyMode::Custom {
+        return Ok(());
+    }
+    let raw_url = proxy
+        .url
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| KitepostError::input("自定义代理缺少代理地址 URL"))?;
+    let safe_url = sanitize_proxy_url(raw_url);
+    let parsed = Url::parse(raw_url)
+        .map_err(|err| KitepostError::input(format!("代理 URL 无效 {safe_url:?}: {err}")))?;
+    match parsed.scheme() {
+        "http" | "https" | "socks5" | "socks5h" => {}
+        other => {
+            return Err(KitepostError::input(format!(
+                "不支持的代理协议 {other:?}，仅支持 http、https、socks5 与 socks5h"
+            )));
+        }
+    }
+    if parsed.host_str().is_none() {
+        return Err(KitepostError::input(format!("代理 URL 缺少主机: {safe_url}")));
+    }
+    Ok(())
+}
+
 /// Prepare a request using an already-resolved effective auth configuration.
 pub fn prepare_request_with_auth(
     request: &Request,
@@ -296,6 +417,23 @@ pub fn prepare_request_with_auth(
             }
             PreparedBody::Multipart {
                 parts: prepared_parts,
+            }
+        }
+        RequestBody::Binary { path, content_type } => {
+            if path.trim().is_empty() {
+                return Err(KitepostError::input("binary 请求体缺少文件路径"));
+            }
+            if !has_content_type {
+                let resolved_ct = content_type
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|ct| !ct.is_empty())
+                    .unwrap_or_else(|| infer_binary_content_type(path));
+                header_pairs.push(("Content-Type".to_string(), resolved_ct.to_string()));
+            }
+            PreparedBody::Binary {
+                path: path.clone(),
+                content_type: content_type.clone(),
             }
         }
     };
@@ -399,10 +537,57 @@ fn map_transport_error(err: reqwest::Error) -> KitepostError {
 }
 
 fn build_client(options: &SendOptions) -> Result<reqwest::Client> {
+    let redirect_policy = if options.follow_redirects {
+        reqwest::redirect::Policy::limited(options.max_redirects as usize)
+    } else {
+        reqwest::redirect::Policy::none()
+    };
     let mut builder = reqwest::Client::builder()
         .use_rustls_tls()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::limited(10));
+        .redirect(redirect_policy);
+    if !options.verify_tls {
+        builder = builder.danger_accept_invalid_certs(true);
+    }
+    match options.proxy.mode {
+        ProxyMode::System => {
+            // Use reqwest's default system/environment proxy detection.
+        }
+        ProxyMode::Direct => {
+            builder = builder.no_proxy();
+        }
+        ProxyMode::Custom => {
+            validate_proxy_config(&options.proxy)?;
+            let raw_url = options.proxy.url.as_deref().unwrap_or("").trim();
+            let safe_url = sanitize_proxy_url(raw_url);
+            let mut proxy = reqwest::Proxy::all(raw_url)
+                .map_err(|err| KitepostError::input(format!("配置代理失败 {safe_url}: {err}")))?;
+            let has_explicit_auth = options
+                .proxy
+                .username
+                .as_deref()
+                .is_some_and(|u| !u.is_empty())
+                || options
+                    .proxy
+                    .password
+                    .as_deref()
+                    .is_some_and(|p| !p.is_empty());
+            if has_explicit_auth {
+                let username = options.proxy.username.as_deref().unwrap_or("");
+                let password = options.proxy.password.as_deref().unwrap_or("");
+                proxy = proxy.basic_auth(username, password);
+            }
+            if let Some(no_proxy_raw) = options
+                .proxy
+                .no_proxy
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                proxy = proxy.no_proxy(reqwest::NoProxy::from_string(no_proxy_raw));
+            }
+            builder = builder.no_proxy().proxy(proxy);
+        }
+    }
     for der in &options.extra_root_certs_der {
         let certificate = reqwest::Certificate::from_der(der)
             .map_err(|err| KitepostError::input(format!("无效的根证书: {err}")))?;
@@ -480,6 +665,23 @@ async fn build_body(body: &PreparedBody) -> Result<BuiltBody> {
             }
             Ok(BuiltBody::Multipart(built))
         }
+        PreparedBody::Binary { path, .. } => {
+            let path_buf = std::path::Path::new(path);
+            let bytes = tokio::fs::read(path_buf).await.map_err(|err| {
+                let base = KitepostError::from(err);
+                let mut wrapped = KitepostError::new(
+                    base.kind,
+                    format!(
+                        "读取 binary 文件失败 {}: {}",
+                        path_buf.display(),
+                        base.message
+                    ),
+                );
+                wrapped.path = Some(path_buf.display().to_string());
+                wrapped
+            })?;
+            Ok(BuiltBody::Bytes(bytes))
+        }
     }
 }
 
@@ -504,7 +706,10 @@ pub async fn send_prepared(
         return Err(cancelled_error());
     }
 
-    let client = build_client(options)?;
+    let mut proxy_redactor = Redactor::new();
+    proxy_redactor.register_proxy(&options.proxy);
+
+    let client = build_client(options).map_err(|error| error.redacted(&proxy_redactor))?;
     let timeout_ms = prepared
         .timeout_ms
         .or(options.timeout_ms)
@@ -610,7 +815,7 @@ pub async fn send_prepared(
             {
                 Err(cancelled_error())
             } else {
-                Err(error)
+                Err(error.redacted(&proxy_redactor))
             }
         }
     }
