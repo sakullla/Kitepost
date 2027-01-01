@@ -104,11 +104,7 @@ fn stringish(value: &Value, path: &str, warnings: &mut Vec<ImportWarning>, label
         Value::String(text) => text.clone(),
         Value::Null => String::new(),
         other => {
-            push_warning(
-                warnings,
-                path,
-                format!("{label}不是字符串，已转换为字符串"),
-            );
+            push_warning(warnings, path, format!("{label}不是字符串，已转换为字符串"));
             other.to_string()
         }
     }
@@ -225,11 +221,7 @@ fn parse_variables(
         } else {
             true
         };
-        let type_name = obj
-            .get("type")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim();
+        let type_name = obj.get("type").and_then(Value::as_str).unwrap_or("").trim();
         let secret = type_name.eq_ignore_ascii_case("secret")
             || obj.get("secret").and_then(Value::as_bool).unwrap_or(false);
         if !type_name.is_empty()
@@ -485,11 +477,7 @@ fn take_auth_field(
     out
 }
 
-fn parse_auth(
-    value: Option<&Value>,
-    path: &str,
-    warnings: &mut Vec<ImportWarning>,
-) -> Auth {
+fn parse_auth(value: Option<&Value>, path: &str, warnings: &mut Vec<ImportWarning>) -> Auth {
     let Some(value) = value else {
         return Auth::Inherit;
     };
@@ -504,7 +492,11 @@ fn parse_auth(
         return Auth::Inherit;
     }
     let Some(auth_type) = obj.get("type").and_then(Value::as_str) else {
-        push_warning(warnings, format!("{path}.type"), "auth 缺少 type，按继承处理");
+        push_warning(
+            warnings,
+            format!("{path}.type"),
+            "auth 缺少 type，按继承处理",
+        );
         return Auth::Inherit;
     };
     match auth_type.trim().to_ascii_lowercase().as_str() {
@@ -526,8 +518,7 @@ fn parse_auth(
         }
         "bearer" => {
             let mut fields = auth_section_values(obj, "bearer", path, warnings);
-            let mut values =
-                take_auth_field(&mut fields, &["token"], "bearer", path, warnings);
+            let mut values = take_auth_field(&mut fields, &["token"], "bearer", path, warnings);
             Auth::Bearer {
                 token: values.remove("token").unwrap_or_default(),
             }
@@ -866,11 +857,7 @@ fn parse_body(
         return Err(corrupt(path, "body 必须为对象"));
     };
     if obj.get("disabled").and_then(Value::as_bool) == Some(true) {
-        push_warning(
-            warnings,
-            format!("{path}.disabled"),
-            "已禁用的请求体未导入",
-        );
+        push_warning(warnings, format!("{path}.disabled"), "已禁用的请求体未导入");
         return Ok(RequestBody::None);
     }
     let mode = obj.get("mode").and_then(Value::as_str).unwrap_or("");
@@ -950,11 +937,9 @@ fn parse_body(
                         }
                     }
                     None if options.is_null() => {}
-                    None => push_warning(
-                        warnings,
-                        format!("{path}.options"),
-                        "无法转换的请求体选项",
-                    ),
+                    None => {
+                        push_warning(warnings, format!("{path}.options"), "无法转换的请求体选项")
+                    }
                 }
             }
             Ok(RequestBody::Raw { content_type, text })
@@ -970,7 +955,9 @@ fn parse_body(
         }
         "formdata" => {
             let entries = match obj.get("formdata") {
-                None | Some(Value::Null) => return Ok(RequestBody::Multipart { parts: Vec::new() }),
+                None | Some(Value::Null) => {
+                    return Ok(RequestBody::Multipart { parts: Vec::new() })
+                }
                 Some(Value::Array(entries)) => entries,
                 Some(_) => return Err(corrupt(format!("{path}.formdata"), "formdata 必须为数组")),
             };
@@ -999,12 +986,9 @@ fn parse_body(
                         let value = match part.get("value") {
                             None | Some(Value::Null) => String::new(),
                             Some(Value::String(text)) => text.clone(),
-                            Some(other) => stringish(
-                                other,
-                                &format!("{part_path}.value"),
-                                warnings,
-                                "字段值",
-                            ),
+                            Some(other) => {
+                                stringish(other, &format!("{part_path}.value"), warnings, "字段值")
+                            }
                         };
                         if let Some(content_type) = part.get("contentType") {
                             if !content_type.is_null() && content_type.as_str() != Some("") {
@@ -1043,12 +1027,9 @@ fn parse_body(
                                 }
                                 first
                             }
-                            Some(other) => stringish(
-                                other,
-                                &format!("{part_path}.src"),
-                                warnings,
-                                "文件路径",
-                            ),
+                            Some(other) => {
+                                stringish(other, &format!("{part_path}.src"), warnings, "文件路径")
+                            }
                         };
                         let content_type = match part.get("contentType") {
                             Some(Value::String(text)) if !text.is_empty() => Some(text.clone()),
@@ -1091,18 +1072,13 @@ fn parse_body(
                         file_path = match file_obj.get("src") {
                             None | Some(Value::Null) => String::new(),
                             Some(Value::String(text)) => text.clone(),
-                            Some(other) => stringish(
-                                other,
-                                &format!("{path}.file.src"),
-                                warnings,
-                                "文件路径",
-                            ),
+                            Some(other) => {
+                                stringish(other, &format!("{path}.file.src"), warnings, "文件路径")
+                            }
                         };
                         if content_type.is_none() {
                             content_type = match file_obj.get("contentType") {
-                                Some(Value::String(text)) if !text.is_empty() => {
-                                    Some(text.clone())
-                                }
+                                Some(Value::String(text)) if !text.is_empty() => Some(text.clone()),
                                 Some(Value::Null) | Some(Value::String(_)) | None => None,
                                 Some(other) => Some(stringish(
                                     other,
@@ -1118,8 +1094,7 @@ fn parse_body(
                     }
                     Value::Null => {}
                     other => {
-                        file_path =
-                            stringish(other, &format!("{path}.file"), warnings, "文件路径");
+                        file_path = stringish(other, &format!("{path}.file"), warnings, "文件路径");
                     }
                 }
             }
@@ -1147,28 +1122,21 @@ fn parse_body(
     }
 }
 
-fn required_name(
-    obj: &Map<String, Value>,
-    path: &str,
-    label: &str,
-) -> Result<String> {
+fn required_name(obj: &Map<String, Value>, path: &str, label: &str) -> Result<String> {
     let name_path = format!("{path}.name");
     match obj.get("name") {
         Some(Value::String(name)) if !name.trim().is_empty() => Ok(name.clone()),
         Some(Value::String(_)) | None | Some(Value::Null) => {
             Err(corrupt(&name_path, format!("{label}缺少名称")))
         }
-        Some(other) => {
-            Err(corrupt(&name_path, format!("{label}名称不是字符串: {other}")))
-        }
+        Some(other) => Err(corrupt(
+            &name_path,
+            format!("{label}名称不是字符串: {other}"),
+        )),
     }
 }
 
-fn parse_items(
-    value: &Value,
-    path: &str,
-    warnings: &mut Vec<ImportWarning>,
-) -> Result<Vec<Item>> {
+fn parse_items(value: &Value, path: &str, warnings: &mut Vec<ImportWarning>) -> Result<Vec<Item>> {
     let Some(entries) = value.as_array() else {
         return Err(corrupt(path, "item 必须为数组"));
     };
@@ -1291,12 +1259,7 @@ fn parse_request_item(
     for field in obj.keys() {
         if !matches!(
             field.as_str(),
-            "name"
-                | "description"
-                | "event"
-                | "request"
-                | "response"
-                | "protocolProfileBehavior"
+            "name" | "description" | "event" | "request" | "response" | "protocolProfileBehavior"
         ) {
             push_warning(
                 warnings,
@@ -1349,8 +1312,7 @@ fn parse_request_item(
                     HttpMethod::Get
                 }
             };
-            let (url, query) =
-                parse_url(req.get("url"), &format!("{request_path}.url"), warnings)?;
+            let (url, query) = parse_url(req.get("url"), &format!("{request_path}.url"), warnings)?;
             let headers = parse_param_list(
                 req.get("header"),
                 &format!("{request_path}.header"),
@@ -1392,10 +1354,7 @@ fn parse_request_item(
                 http_options: None,
             })
         }
-        _ => Err(corrupt(
-            &request_path,
-            "request 必须为对象或 URL 字符串",
-        )),
+        _ => Err(corrupt(&request_path, "request 必须为对象或 URL 字符串")),
     }
 }
 
@@ -1451,11 +1410,7 @@ fn collection_from_value(value: &Value) -> Result<ImportedCollection> {
             );
         }
     }
-    let description = parse_description(
-        info.get("description"),
-        "info.description",
-        &mut warnings,
-    );
+    let description = parse_description(info.get("description"), "info.description", &mut warnings);
     let Some(items_value) = root.get("item") else {
         return Err(corrupt("item", "缺少 item 数组"));
     };
@@ -1573,10 +1528,7 @@ pub fn import_postman_json(text: &str) -> Result<PostmanImport> {
     let looks_like_collection = root.contains_key("info") || root.contains_key("item");
     let looks_like_environment = root.contains_key("values");
     if looks_like_collection && looks_like_environment {
-        return Err(corrupt(
-            "$",
-            "无法确定文档类型：同时包含集合与环境字段",
-        ));
+        return Err(corrupt("$", "无法确定文档类型：同时包含集合与环境字段"));
     }
     if looks_like_collection {
         collection_from_value(&value).map(PostmanImport::Collection)
@@ -1838,20 +1790,14 @@ fn events_to_value(scripts: &Scripts) -> Vec<Value> {
 fn body_to_value(body: &RequestBody) -> Value {
     match body {
         RequestBody::None => json!({ "mode": "none" }),
-        RequestBody::Raw {
-            content_type,
-            text,
-        } => {
+        RequestBody::Raw { content_type, text } => {
             let mut map = Map::new();
             map.insert("mode".into(), json!("raw"));
             map.insert("raw".into(), json!(text));
             if !content_type.is_empty() {
                 map.insert("_kitepost_content_type".into(), json!(content_type));
                 if let Some(language) = content_type_to_language(content_type) {
-                    map.insert(
-                        "options".into(),
-                        json!({ "raw": { "language": language } }),
-                    );
+                    map.insert("options".into(), json!({ "raw": { "language": language } }));
                 }
             }
             Value::Object(map)
@@ -2093,7 +2039,9 @@ pub fn export_collection_json_with_options(
     options: ExportOptions,
 ) -> Result<String> {
     let sanitized = sanitize_collection_for_export(collection, options);
-    Ok(serde_json::to_string_pretty(&collection_to_value(&sanitized))?)
+    Ok(serde_json::to_string_pretty(&collection_to_value(
+        &sanitized,
+    ))?)
 }
 
 /// Export an environment JSON document with secrets redacted (default).
@@ -2107,7 +2055,7 @@ pub fn export_environment_json_with_options(
     options: ExportOptions,
 ) -> Result<String> {
     let sanitized = sanitize_environment_for_export(environment, options);
-    Ok(serde_json::to_string_pretty(
-        &environment_to_value(&sanitized),
-    )?)
+    Ok(serde_json::to_string_pretty(&environment_to_value(
+        &sanitized,
+    ))?)
 }

@@ -8,9 +8,9 @@ use kitepost_core::curl::{
 use kitepost_core::error::ErrorKind;
 use kitepost_core::import_postman::{
     export_collection_json, export_collection_json_with_options, export_environment_json,
-    export_environment_json_with_options, import_collection_into_workspace,
-    import_collection_json, import_environment_into_workspace, import_environment_json,
-    import_postman_json, ExportOptions, PostmanImport, POSTMAN_COLLECTION_SCHEMA,
+    export_environment_json_with_options, import_collection_into_workspace, import_collection_json,
+    import_environment_into_workspace, import_environment_json, import_postman_json, ExportOptions,
+    PostmanImport, POSTMAN_COLLECTION_SCHEMA,
 };
 use kitepost_core::model::{
     ApiKeyLocation, Auth, Collection, Environment, FormPart, HttpMethod, Item, Param, Request,
@@ -240,7 +240,11 @@ fn sample_collection_json() -> String {
 fn import_collection_preserves_structure_and_does_not_execute_scripts() {
     let text = sample_collection_json();
     let imported = import_collection_json(&text).expect("import");
-    assert!(imported.warnings.is_empty(), "warnings: {:?}", imported.warnings);
+    assert!(
+        imported.warnings.is_empty(),
+        "warnings: {:?}",
+        imported.warnings
+    );
 
     let collection = &imported.collection;
     assert_eq!(collection.name, "Demo API");
@@ -251,7 +255,10 @@ fn import_collection_preserves_structure_and_does_not_execute_scripts() {
     assert!(collection.variables[0].enabled);
     assert_eq!(collection.variables[1].key, "token");
     assert!(collection.variables[1].secret);
-    assert_eq!(collection.variables[1].value, "SUPER_SECRET_TOKEN_VALUE_9f3");
+    assert_eq!(
+        collection.variables[1].value,
+        "SUPER_SECRET_TOKEN_VALUE_9f3"
+    );
     assert_eq!(collection.variables[2].key, "disabledVar");
     assert!(!collection.variables[2].enabled);
     assert_eq!(
@@ -282,7 +289,10 @@ fn import_collection_preserves_structure_and_does_not_execute_scripts() {
         }
     );
     assert_eq!(auth_folder.scripts.events.len(), 1);
-    assert_eq!(auth_folder.scripts.events[0].stage, ScriptStage::PostResponse);
+    assert_eq!(
+        auth_folder.scripts.events[0].stage,
+        ScriptStage::PostResponse
+    );
     assert_eq!(auth_folder.scripts.events[0].code, "// folder post");
 
     let Item::Request(login) = &auth_folder.items[0] else {
@@ -388,10 +398,7 @@ fn import_collection_preserves_structure_and_does_not_execute_scripts() {
     assert_eq!(
         form.body,
         RequestBody::UrlEncoded {
-            params: vec![
-                Param::new("a", "1"),
-                Param::new("b", "x y").disabled(),
-            ]
+            params: vec![Param::new("a", "1"), Param::new("b", "x y").disabled(),]
         }
     );
 
@@ -461,22 +468,69 @@ fn import_collection_reports_unconvertible_fields_with_paths_and_reasons() {
             .iter()
             .any(|w| w.path == path && w.reason.contains(needle))
     };
-    assert!(has_warning("extraTop", "extraTop"), "{:?}", imported.warnings);
-    assert!(has_warning("item[0].response", "响应示例"), "{:?}", imported.warnings);
     assert!(
-        has_warning("item[0].protocolProfileBehavior.disableBodyPruning", "disableBodyPruning"),
+        has_warning("extraTop", "extraTop"),
         "{:?}",
         imported.warnings
     );
-    assert!(has_warning("item[0].request.method", "TRACE"), "{:?}", imported.warnings);
-    assert!(has_warning("item[0].request.url.variable", "路径变量"), "{:?}", imported.warnings);
-    assert!(has_warning("item[0].request.url.hash", "hash"), "{:?}", imported.warnings);
-    assert!(has_warning("item[0].request.cookie", "cookie"), "{:?}", imported.warnings);
-    assert!(has_warning("item[0].request.proxy", "proxy"), "{:?}", imported.warnings);
-    assert!(has_warning("item[0].request.body.mode", "graphql"), "{:?}", imported.warnings);
-    assert!(has_warning("item[0].request.auth.type", "oauth2"), "{:?}", imported.warnings);
-    assert!(has_warning("item[1].event[0].script.src", "src"), "{:?}", imported.warnings);
-    assert!(has_warning("item[1].event[1].listen", "weird"), "{:?}", imported.warnings);
+    assert!(
+        has_warning("item[0].response", "响应示例"),
+        "{:?}",
+        imported.warnings
+    );
+    assert!(
+        has_warning(
+            "item[0].protocolProfileBehavior.disableBodyPruning",
+            "disableBodyPruning"
+        ),
+        "{:?}",
+        imported.warnings
+    );
+    assert!(
+        has_warning("item[0].request.method", "TRACE"),
+        "{:?}",
+        imported.warnings
+    );
+    assert!(
+        has_warning("item[0].request.url.variable", "路径变量"),
+        "{:?}",
+        imported.warnings
+    );
+    assert!(
+        has_warning("item[0].request.url.hash", "hash"),
+        "{:?}",
+        imported.warnings
+    );
+    assert!(
+        has_warning("item[0].request.cookie", "cookie"),
+        "{:?}",
+        imported.warnings
+    );
+    assert!(
+        has_warning("item[0].request.proxy", "proxy"),
+        "{:?}",
+        imported.warnings
+    );
+    assert!(
+        has_warning("item[0].request.body.mode", "graphql"),
+        "{:?}",
+        imported.warnings
+    );
+    assert!(
+        has_warning("item[0].request.auth.type", "oauth2"),
+        "{:?}",
+        imported.warnings
+    );
+    assert!(
+        has_warning("item[1].event[0].script.src", "src"),
+        "{:?}",
+        imported.warnings
+    );
+    assert!(
+        has_warning("item[1].event[1].listen", "weird"),
+        "{:?}",
+        imported.warnings
+    );
     assert!(
         has_warning("item[2].request.body.formdata[0].src", "多文件"),
         "{:?}",
@@ -488,7 +542,10 @@ fn import_collection_reports_unconvertible_fields_with_paths_and_reasons() {
         imported.warnings
     );
     assert!(
-        !imported.warnings.iter().any(|w| w.path == "item[1].event[2].script.exec"),
+        !imported
+            .warnings
+            .iter()
+            .any(|w| w.path == "item[1].event[2].script.exec"),
         "supported script event should not warn: {:?}",
         imported.warnings
     );
@@ -540,13 +597,22 @@ fn import_environment_maps_secret_enabled_and_metadata() {
     let imported = import_environment_json(&value.to_string()).expect("import env");
     assert_eq!(imported.environment.name, "Dev Env");
     assert_eq!(imported.environment.variables.len(), 4);
-    assert_eq!(imported.environment.variables[0], Variable::new("baseUrl", "http://127.0.0.1:8080"));
+    assert_eq!(
+        imported.environment.variables[0],
+        Variable::new("baseUrl", "http://127.0.0.1:8080")
+    );
     assert_eq!(
         imported.environment.variables[1],
         Variable::new("token", "env-secret-value-123").secret()
     );
-    assert_eq!(imported.environment.variables[2], Variable::new("disabled", "off").disabled());
-    assert_eq!(imported.environment.variables[3], Variable::new("num", "42"));
+    assert_eq!(
+        imported.environment.variables[2],
+        Variable::new("disabled", "off").disabled()
+    );
+    assert_eq!(
+        imported.environment.variables[3],
+        Variable::new("num", "42")
+    );
     assert!(imported
         .warnings
         .iter()
@@ -573,7 +639,10 @@ fn import_errors_for_corrupt_or_invalid_documents() {
             r#"{"info":{"name":"X","schema":"https://schema.getpostman.com/json/collection/v2.0.0/collection.json"},"item":[]}"#,
             ErrorKind::Unsupported,
         ),
-        (r#"{"info":{"name":"X"},"item":"nope"}"#, ErrorKind::CorruptData),
+        (
+            r#"{"info":{"name":"X"},"item":"nope"}"#,
+            ErrorKind::CorruptData,
+        ),
         (
             r#"{"info":{"name":"X"},"item":[{"name":"A"}]}"#,
             ErrorKind::CorruptData,
@@ -751,12 +820,12 @@ fn collection_export_redacts_literal_credentials_and_secret_params() {
     collection.auth = Auth::Bearer {
         token: "LITERAL_BEARER_SECRET_abc".to_string(),
     };
-    collection.variables.push(
-        Variable::new("token", "LITERAL_VARIABLE_SECRET_xyz").secret(),
-    );
-    collection.variables.push(
-        Variable::new("ref", "{{token}}").secret(),
-    );
+    collection
+        .variables
+        .push(Variable::new("token", "LITERAL_VARIABLE_SECRET_xyz").secret());
+    collection
+        .variables
+        .push(Variable::new("ref", "{{token}}").secret());
 
     let default_json = export_collection_json(&collection).expect("export default");
     for secret in [
@@ -766,7 +835,10 @@ fn collection_export_redacts_literal_credentials_and_secret_params() {
         "LITERAL_BEARER_SECRET_abc",
         "LITERAL_VARIABLE_SECRET_xyz",
     ] {
-        assert!(!default_json.contains(secret), "leaked {secret}: {default_json}");
+        assert!(
+            !default_json.contains(secret),
+            "leaked {secret}: {default_json}"
+        );
     }
     assert!(default_json.contains("visible"));
     assert!(default_json.contains("{{token}}"));
@@ -1012,8 +1084,8 @@ fn curl_multipart_and_auth_import() {
 
 #[test]
 fn curl_parser_reports_and_blocks_unconvertible_options() {
-    let blocked = parse_curl("curl -k -L --retry 3 -o out.txt https://example.com/a")
-        .expect("parse blocked");
+    let blocked =
+        parse_curl("curl -k -L --retry 3 -o out.txt https://example.com/a").expect("parse blocked");
     assert!(blocked.blocked);
     assert!(!blocked.warnings.is_empty());
     let options: Vec<&str> = blocked.warnings.iter().map(|w| w.option.as_str()).collect();
@@ -1084,10 +1156,8 @@ fn curl_parser_reports_and_blocks_unconvertible_options() {
 
 #[test]
 fn curl_parser_never_runs_shell_commands_and_validates_input() {
-    let marker = std::env::temp_dir().join(format!(
-        "kitepost-curl-marker-{}.txt",
-        uuid::Uuid::new_v4()
-    ));
+    let marker =
+        std::env::temp_dir().join(format!("kitepost-curl-marker-{}.txt", uuid::Uuid::new_v4()));
     let command = format!(
         "curl https://example.com/$(echo injected > \"{}\")",
         marker.display()
@@ -1119,7 +1189,12 @@ fn curl_export_roundtrip_matches_method_url_query_headers_and_body() {
     get.headers = vec![Param::new("X-Test", "a b")];
     let exported = export_curl(&get);
     let parsed = parse_curl(&exported).expect("parse exported get");
-    assert!(parsed.warnings.is_empty(), "{} -> {:?}", exported, parsed.warnings);
+    assert!(
+        parsed.warnings.is_empty(),
+        "{} -> {:?}",
+        exported,
+        parsed.warnings
+    );
     assert_eq!(parsed.request.method, HttpMethod::Get);
     assert_eq!(parsed.request.url, get.url);
     assert_eq!(parsed.request.query, get.query);
@@ -1137,7 +1212,12 @@ fn curl_export_roundtrip_matches_method_url_query_headers_and_body() {
     let exported = export_curl(&post);
     assert!(exported.contains("--data-raw"), "{exported}");
     let parsed = parse_curl(&exported).expect("parse exported post");
-    assert!(parsed.warnings.is_empty(), "{} -> {:?}", exported, parsed.warnings);
+    assert!(
+        parsed.warnings.is_empty(),
+        "{} -> {:?}",
+        exported,
+        parsed.warnings
+    );
     assert_eq!(parsed.request.method, HttpMethod::Post);
     assert_eq!(parsed.request.url, post.url);
     assert_eq!(parsed.request.headers, post.headers);
@@ -1161,7 +1241,12 @@ fn curl_export_roundtrip_matches_method_url_query_headers_and_body() {
     };
     let exported = export_curl(&form);
     let parsed = parse_curl(&exported).expect("parse exported form");
-    assert!(parsed.warnings.is_empty(), "{} -> {:?}", exported, parsed.warnings);
+    assert!(
+        parsed.warnings.is_empty(),
+        "{} -> {:?}",
+        exported,
+        parsed.warnings
+    );
     assert_eq!(parsed.request.method, HttpMethod::Post);
     assert_eq!(parsed.request.url, form.url);
     assert_eq!(parsed.request.body, form.body);
@@ -1183,7 +1268,12 @@ fn curl_export_roundtrip_matches_method_url_query_headers_and_body() {
     let exported = export_curl(&multipart);
     assert!(exported.contains("--form-string"), "{exported}");
     let parsed = parse_curl(&exported).expect("parse exported multipart");
-    assert!(parsed.warnings.is_empty(), "{} -> {:?}", exported, parsed.warnings);
+    assert!(
+        parsed.warnings.is_empty(),
+        "{} -> {:?}",
+        exported,
+        parsed.warnings
+    );
     assert_eq!(parsed.request.method, HttpMethod::Post);
     assert_eq!(parsed.request.url, multipart.url);
     assert_eq!(parsed.request.body, multipart.body);
@@ -1199,7 +1289,11 @@ fn curl_export_roundtrip_matches_method_url_query_headers_and_body() {
         let request = Request::new("M", method, "https://example.com/m");
         let exported = export_curl(&request);
         let parsed = parse_curl(&exported).expect("parse method");
-        assert!(parsed.warnings.is_empty(), "{exported} -> {:?}", parsed.warnings);
+        assert!(
+            parsed.warnings.is_empty(),
+            "{exported} -> {:?}",
+            parsed.warnings
+        );
         assert_eq!(parsed.request.method, method);
         assert_eq!(parsed.request.url, request.url);
     }
@@ -1295,10 +1389,7 @@ fn curl_export_redacts_secrets_and_keeps_variable_references() {
 #[test]
 fn curl_export_skips_disabled_params_and_uses_posix_quoting() {
     let mut request = Request::new("Escape", HttpMethod::Post, "http://127.0.0.1:8080/a'b");
-    request.query = vec![
-        Param::new("keep", "1"),
-        Param::new("skip", "2").disabled(),
-    ];
+    request.query = vec![Param::new("keep", "1"), Param::new("skip", "2").disabled()];
     request.headers = vec![
         Param::new("X-Quote", "O'Reilly"),
         Param::new("X-Disabled", "nope").disabled(),
@@ -1308,11 +1399,19 @@ fn curl_export_skips_disabled_params_and_uses_posix_quoting() {
         text: "line1\nline2 'single' \"double\"\n".to_string(),
     };
     let exported = export_curl(&request);
-    assert!(exported.contains("'\\''"), "expected POSIX single quote escape: {exported}");
+    assert!(
+        exported.contains("'\\''"),
+        "expected POSIX single quote escape: {exported}"
+    );
     assert!(!exported.contains("skip"), "{exported}");
     assert!(!exported.contains("X-Disabled"), "{exported}");
     let parsed = parse_curl(&exported).expect("parse escaped");
-    assert!(parsed.warnings.is_empty(), "{} -> {:?}", exported, parsed.warnings);
+    assert!(
+        parsed.warnings.is_empty(),
+        "{} -> {:?}",
+        exported,
+        parsed.warnings
+    );
     assert_eq!(parsed.request.url, "http://127.0.0.1:8080/a'b");
     assert_eq!(parsed.request.query, vec![Param::new("keep", "1")]);
     // The raw body's content type is represented as an explicit header; the

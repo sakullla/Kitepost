@@ -561,11 +561,9 @@ pub fn resolve_request(
         RequestBody::Binary { path, content_type } => RequestBody::Binary {
             path: resolver.field(path, VariableLocation::Body, "body.path")?,
             content_type: match content_type {
-                Some(ct) => Some(resolver.field(
-                    ct,
-                    VariableLocation::Body,
-                    "body.content_type",
-                )?),
+                Some(ct) => {
+                    Some(resolver.field(ct, VariableLocation::Body, "body.content_type")?)
+                }
                 None => None,
             },
         },

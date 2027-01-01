@@ -339,7 +339,9 @@ pub fn validate_proxy_config(proxy: &ProxyConfig) -> Result<()> {
         }
     }
     if parsed.host_str().is_none() {
-        return Err(KitepostError::input(format!("代理 URL 缺少主机: {safe_url}")));
+        return Err(KitepostError::input(format!(
+            "代理 URL 缺少主机: {safe_url}"
+        )));
     }
     Ok(())
 }
@@ -815,9 +817,8 @@ pub async fn send_prepared_with_cookies(
                 let header_name = HeaderName::from_bytes(name.as_bytes()).map_err(|err| {
                     KitepostError::input(format!("请求头名称无效 {name:?}: {err}"))
                 })?;
-                let header_value = HeaderValue::from_str(value).map_err(|err| {
-                    KitepostError::input(format!("请求头值无效 {name:?}: {err}"))
-                })?;
+                let header_value = HeaderValue::from_str(value)
+                    .map_err(|err| KitepostError::input(format!("请求头值无效 {name:?}: {err}")))?;
                 builder = builder.header(header_name, header_value);
             }
             builder = match &current_body {
@@ -910,8 +911,7 @@ pub async fn send_prepared_with_cookies(
                     }
 
                     if !same_origin(&current_url, &next_url) {
-                        base_headers
-                            .retain(|(name, _)| !is_cross_origin_sensitive_header(name));
+                        base_headers.retain(|(name, _)| !is_cross_origin_sensitive_header(name));
                     }
 
                     match status.as_u16() {

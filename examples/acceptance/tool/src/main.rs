@@ -25,6 +25,7 @@ use kitepost_core::import_postman::{
     import_environment_json, ImportWarning,
 };
 use kitepost_core::model::Variable;
+use kitepost_core::snippets::{generate_snippet_for_collection, SnippetOptions, SnippetTarget};
 use kitepost_core::store::Workspace;
 use serde_json::{json, Value};
 
@@ -173,8 +174,10 @@ fn command_export_defaults(args: &[String]) -> Result<Value, String> {
     let environment_json = export_environment_json(environment)
         .map_err(|error| format!("export environment: {error}"))?;
     let curl_text = export_curl(flat.request);
+    let redactor = workspace.redactor();
 
-    fs::create_dir_all(&out_dir).map_err(|error| format!("create {}: {error}", out_dir.display()))?;
+    fs::create_dir_all(&out_dir)
+        .map_err(|error| format!("create {}: {error}", out_dir.display()))?;
     let collection_file = out_dir.join("collection.default.json");
     let environment_file = out_dir.join("environment.default.json");
     let curl_file = out_dir.join("request.default.curl");
@@ -182,10 +185,29 @@ fn command_export_defaults(args: &[String]) -> Result<Value, String> {
     write_file(&environment_file, &environment_json)?;
     write_file(&curl_file, &curl_text)?;
 
+    let mut snippet_paths = serde_json::Map::new();
+    for target in SnippetTarget::ALL {
+        let snippet_text = generate_snippet_for_collection(
+            collection,
+            &flat.folders,
+            flat.request,
+            &redactor,
+            target,
+            SnippetOptions::default(),
+        );
+        let snippet_file = out_dir.join(format!("request.default.{}.txt", target.as_str()));
+        write_file(&snippet_file, &snippet_text)?;
+        snippet_paths.insert(
+            target.as_str().to_string(),
+            Value::String(snippet_file.display().to_string()),
+        );
+    }
+
     Ok(json!({
         "collection_path": collection_file.display().to_string(),
         "environment_path": environment_file.display().to_string(),
         "curl_path": curl_file.display().to_string(),
+        "snippet_paths": snippet_paths,
         "request_path": flat.path,
     }))
 }
@@ -210,7 +232,10 @@ fn run() -> Result<Value, String> {
 fn main() {
     match run() {
         Ok(value) => {
-            println!("{}", serde_json::to_string(&value).unwrap_or_else(|_| "{}".to_string()));
+            println!(
+                "{}",
+                serde_json::to_string(&value).unwrap_or_else(|_| "{}".to_string())
+            );
         }
         Err(message) => {
             eprintln!("{message}");

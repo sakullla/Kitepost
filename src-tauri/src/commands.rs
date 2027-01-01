@@ -32,9 +32,7 @@
 
 use kitepost_core::cookies::StoredCookie;
 use kitepost_core::error::{KitepostError, Result};
-use kitepost_core::model::{
-    Collection, Environment, Folder, HistoryEntry, Request, Settings,
-};
+use kitepost_core::model::{Collection, Environment, Folder, HistoryEntry, Request, Settings};
 use kitepost_core::runner::RunProgress;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, State};
@@ -48,10 +46,10 @@ use crate::service::{
     ExportRunReportArgs, GenerateSnippetArgs, GetByIdArgs, ImportCurlArgs, ImportOpenApiFileArgs,
     ImportOpenApiTextArgs, ImportResultDto, ItemMutation, LogEntry, MoveItemArgs, PathArgs,
     RenameCollectionArgs, ResponseIdArgs, RunIdArgs, RunResultDto, SaveAppPrefsArgs,
-    SaveCollectionArgs, SaveEnvironmentArgs, SaveFolderArgs, SaveRequestArgs,
-    SaveResponseBodyArgs, SaveSettingsArgs, SendRequestArgs, SendResponse,
-    SetActiveEnvironmentArgs, StartRunArgs, StartRunResponse, SwitchWorkspaceArgs, TextArgs,
-    UpsertCookieArgs, WorkspaceSnapshot, WriteTextFileArgs,
+    SaveCollectionArgs, SaveEnvironmentArgs, SaveFolderArgs, SaveRequestArgs, SaveResponseBodyArgs,
+    SaveSettingsArgs, SendRequestArgs, SendResponse, SetActiveEnvironmentArgs, StartRunArgs,
+    StartRunResponse, SwitchWorkspaceArgs, TextArgs, UpsertCookieArgs, WorkspaceSnapshot,
+    WriteTextFileArgs,
 };
 
 // ---------------------------------------------------------------------------
@@ -205,10 +203,7 @@ pub fn list_environments(service: State<'_, AppService>) -> Vec<Environment> {
 }
 
 #[tauri::command]
-pub fn get_environment(
-    service: State<'_, AppService>,
-    args: GetByIdArgs,
-) -> Result<Environment> {
+pub fn get_environment(service: State<'_, AppService>, args: GetByIdArgs) -> Result<Environment> {
     service.get_environment(args.id)
 }
 
@@ -239,10 +234,7 @@ pub fn get_settings(service: State<'_, AppService>) -> Settings {
 }
 
 #[tauri::command]
-pub fn save_settings(
-    service: State<'_, AppService>,
-    args: SaveSettingsArgs,
-) -> Result<Settings> {
+pub fn save_settings(service: State<'_, AppService>, args: SaveSettingsArgs) -> Result<Settings> {
     service.save_settings(args.settings)
 }
 
@@ -349,18 +341,12 @@ pub fn stop_run(service: State<'_, AppService>, args: RunIdArgs) -> Result<bool>
 }
 
 #[tauri::command]
-pub fn get_run_progress(
-    service: State<'_, AppService>,
-    args: RunIdArgs,
-) -> Result<RunProgress> {
+pub fn get_run_progress(service: State<'_, AppService>, args: RunIdArgs) -> Result<RunProgress> {
     service.run_progress(args.run_id)
 }
 
 #[tauri::command]
-pub fn get_run_result(
-    service: State<'_, AppService>,
-    args: RunIdArgs,
-) -> Result<RunResultDto> {
+pub fn get_run_result(service: State<'_, AppService>, args: RunIdArgs) -> Result<RunResultDto> {
     service.run_result(args.run_id)
 }
 
@@ -430,10 +416,7 @@ pub fn export_environment(
 }
 
 #[tauri::command]
-pub fn write_text_file(
-    service: State<'_, AppService>,
-    args: WriteTextFileArgs,
-) -> Result<String> {
+pub fn write_text_file(service: State<'_, AppService>, args: WriteTextFileArgs) -> Result<String> {
     service.write_text_file(&args.path, &args.content)
 }
 

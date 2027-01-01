@@ -250,7 +250,8 @@ impl AppPreferences {
         if trimmed.is_empty() {
             return;
         }
-        self.recent_workspaces.retain(|existing| existing != &trimmed);
+        self.recent_workspaces
+            .retain(|existing| existing != &trimmed);
         self.recent_workspaces.insert(0, trimmed);
         self.recent_workspaces.truncate(MAX_RECENT_WORKSPACES);
     }
@@ -345,8 +346,7 @@ impl ResponsePayload {
     pub fn from_response_with_id(response: &HttpResponse, response_id: Uuid) -> Self {
         let content_type = extract_content_type(&response.headers);
         let body_is_utf8 = std::str::from_utf8(&response.body).is_ok();
-        let (body_text, body_truncated) =
-            utf8_truncated_preview(&response.body, MAX_PREVIEW_BYTES);
+        let (body_text, body_truncated) = utf8_truncated_preview(&response.body, MAX_PREVIEW_BYTES);
         let body_json = if !body_truncated {
             serde_json::from_slice::<Value>(&response.body).ok()
         } else {
@@ -478,10 +478,7 @@ impl RequestResultDto {
                 .as_ref()
                 .map(|summary| redact_sent_request_summary(summary, redactor)),
             response: if include_response {
-                result
-                    .response
-                    .as_ref()
-                    .map(ResponsePayload::from_response)
+                result.response.as_ref().map(ResponsePayload::from_response)
             } else {
                 None
             },
@@ -1108,10 +1105,7 @@ impl AppService {
                         Err(error) => {
                             startup_logs.push((
                                 "warn",
-                                format!(
-                                    "上次工作区不可用，已回退默认工作区: {}",
-                                    error.message
-                                ),
+                                format!("上次工作区不可用，已回退默认工作区: {}", error.message),
                             ));
                             prefs.active_workspace_dir = None;
                             let _ = save_preferences(&config_dir_path, &prefs);
@@ -1592,9 +1586,7 @@ impl AppService {
 
     pub fn save_environment(&self, environment: Environment) -> Result<Environment> {
         let mut state = self.lock();
-        state
-            .workspace
-            .save_environment(environment.clone())?;
+        state.workspace.save_environment(environment.clone())?;
         state.push_log("info", format!("保存环境 {}", environment.id));
         Ok(environment)
     }
@@ -1624,10 +1616,7 @@ impl AppService {
         Ok(settings)
     }
 
-    pub fn set_active_environment(
-        &self,
-        environment_id: Option<Uuid>,
-    ) -> Result<Settings> {
+    pub fn set_active_environment(&self, environment_id: Option<Uuid>) -> Result<Settings> {
         let mut state = self.lock();
         if let Some(id) = environment_id {
             if state.workspace.environment(id).is_none() {
@@ -1717,7 +1706,10 @@ impl AppService {
         };
         state.workspace.persist_cookies_if_enabled()?;
         if let Some(domain) = domain {
-            state.push_log("info", format!("清空域名 {domain} 的 Cookie，共 {removed} 条"));
+            state.push_log(
+                "info",
+                format!("清空域名 {domain} 的 Cookie，共 {removed} 条"),
+            );
         } else {
             state.push_log("info", format!("清空全部 Cookie，共 {removed} 条"));
         }
@@ -1788,8 +1780,12 @@ impl AppService {
             if let Some(timeout_ms) = args.timeout_ms {
                 config.timeout_ms = Some(timeout_ms);
             }
-            let pre_redactor =
-                build_request_redactor(&state.workspace, &collection, environment.as_ref(), &request);
+            let pre_redactor = build_request_redactor(
+                &state.workspace,
+                &collection,
+                environment.as_ref(),
+                &request,
+            );
             let path = request_display_path(&collection, &request);
             let safe_path = pre_redactor.redact(&path);
             let original_path = collection
@@ -2128,7 +2124,9 @@ impl AppService {
                 .get(&active_id)
                 .is_some_and(|record| !record.finished)
             {
-                return Err(KitepostError::conflict("已有批量运行正在进行，请先停止或等待完成"));
+                return Err(KitepostError::conflict(
+                    "已有批量运行正在进行，请先停止或等待完成",
+                ));
             }
         }
         let collection = state
@@ -2156,7 +2154,12 @@ impl AppService {
         if let Some(timeout_ms) = args.timeout_ms {
             config.timeout_ms = Some(timeout_ms);
         }
-        let plan = plan_run(&collection, args.folder.as_deref(), environment.as_ref(), config)?;
+        let plan = plan_run(
+            &collection,
+            args.folder.as_deref(),
+            environment.as_ref(),
+            config,
+        )?;
         let run_id = plan.run_id;
         let total = plan.request_count();
 
@@ -2203,10 +2206,8 @@ impl AppService {
                     .build();
                 match runtime {
                     Ok(runtime) => {
-                        let report = runtime.block_on(kitepost_core::runner::run_batch(
-                            &plan,
-                            Some(handle),
-                        ));
+                        let report =
+                            runtime.block_on(kitepost_core::runner::run_batch(&plan, Some(handle)));
                         worker.complete_run(
                             report,
                             pending_finished,
@@ -2225,7 +2226,9 @@ impl AppService {
             if state.active_run == Some(run_id) {
                 state.active_run = None;
             }
-            return Err(KitepostError::internal(format!("启动运行线程失败: {error}")));
+            return Err(KitepostError::internal(format!(
+                "启动运行线程失败: {error}"
+            )));
         }
         Ok(StartRunResponse { run_id, total })
     }
@@ -2349,7 +2352,10 @@ impl AppService {
                 );
                 if let Err(error) = state.workspace.persist_cookies_if_enabled() {
                     let safe = error.redacted(&report.redactor);
-                    state.push_log("warn", format!("批量运行保存 Cookie 失败: {}", safe.message));
+                    state.push_log(
+                        "warn",
+                        format!("批量运行保存 Cookie 失败: {}", safe.message),
+                    );
                 }
                 if let Err(error) = record_run_history(&mut state.workspace, &report) {
                     let safe = error.redacted(&report.redactor);
@@ -2401,11 +2407,8 @@ impl AppService {
             state.finish_run(run_id);
             state.push_log("error", message);
         }
-        let payload = serde_json::to_value(RunEvent::RunFinished {
-            run_id,
-            progress,
-        })
-        .unwrap_or(Value::Null);
+        let payload =
+            serde_json::to_value(RunEvent::RunFinished { run_id, progress }).unwrap_or(Value::Null);
         self.emit(EVENT_RUN_FINISHED, payload);
     }
 
@@ -2520,7 +2523,10 @@ impl AppService {
                 include_secrets: args.include_secrets,
             },
         )?;
-        let file_name = format!("{}.postman_collection.json", safe_file_stem(&collection.name));
+        let file_name = format!(
+            "{}.postman_collection.json",
+            safe_file_stem(&collection.name)
+        );
         Ok(ExportPayload {
             file_name,
             content,
@@ -2803,7 +2809,8 @@ fn utf8_truncated_preview(bytes: &[u8], max_bytes: usize) -> (String, bool) {
     }
     // Back off up to 3 bytes to avoid splitting a multi-byte UTF-8 sequence.
     let mut end = max_bytes;
-    while end > 0 && end > max_bytes.saturating_sub(4) && (bytes[end] & 0b1100_0000) == 0b1000_0000 {
+    while end > 0 && end > max_bytes.saturating_sub(4) && (bytes[end] & 0b1100_0000) == 0b1000_0000
+    {
         end -= 1;
     }
     (String::from_utf8_lossy(&bytes[..end]).into_owned(), true)
@@ -2877,9 +2884,7 @@ fn build_run_result(report: &RunReport) -> RunResultDto {
         requests: report
             .requests
             .iter()
-            .map(|result| {
-                RequestResultDto::from_result_with_options(result, redactor, false, true)
-            })
+            .map(|result| RequestResultDto::from_result_with_options(result, redactor, false, true))
             .collect(),
         exit_code: exit.as_i32(),
         exit_reason: exit.reason().to_string(),
@@ -3023,7 +3028,9 @@ fn safe_file_stem(name: &str) -> String {
             }
         })
         .collect();
-    let stem = stem.trim_matches(|ch: char| ch == '.' || ch == ' ').to_string();
+    let stem = stem
+        .trim_matches(|ch: char| ch == '.' || ch == ' ')
+        .to_string();
     if stem.is_empty() {
         "kitepost".to_string()
     } else {
@@ -3217,11 +3224,7 @@ fn clone_item_with_new_ids(item: &Item) -> Item {
         Item::Folder(folder) => {
             let mut copy = folder.clone();
             copy.id = Uuid::new_v4();
-            copy.items = folder
-                .items
-                .iter()
-                .map(clone_item_with_new_ids)
-                .collect();
+            copy.items = folder.items.iter().map(clone_item_with_new_ids).collect();
             Item::Folder(copy)
         }
     }
@@ -3268,10 +3271,7 @@ mod tests {
         }
 
         fn names(&self) -> Vec<String> {
-            self.events()
-                .into_iter()
-                .map(|(name, _)| name)
-                .collect()
+            self.events().into_iter().map(|(name, _)| name).collect()
         }
 
         fn serialized(&self) -> String {
@@ -3401,7 +3401,10 @@ mod tests {
         let payload = "A".repeat(2 * 1024 * 1024 + 512 * 1024);
         (
             StatusCode::OK,
-            [(axum::http::header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            [(
+                axum::http::header::CONTENT_TYPE,
+                "text/plain; charset=utf-8",
+            )],
             payload,
         )
             .into_response()
@@ -3409,7 +3412,9 @@ mod tests {
 
     async fn image_handler() -> Response {
         // Minimal valid PNG header + non-UTF8 binary payload.
-        let bytes: Vec<u8> = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0xFF, 0x00, 0xAB];
+        let bytes: Vec<u8> = vec![
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0xFF, 0x00, 0xAB,
+        ];
         (
             StatusCode::OK,
             [(axum::http::header::CONTENT_TYPE, "image/png")],
@@ -3501,22 +3506,23 @@ mod tests {
     ) -> (Collection, Environment) {
         let mut collection = Collection::new("Demo");
         let mut environment = Environment::new("Dev");
-        environment.variables.push(
-            kitepost_core::model::Variable::new("baseUrl", "http://invalid.local")
-                .secret(),
-        );
-        environment.variables.push(
-            kitepost_core::model::Variable::new("token", secret).secret(),
-        );
-        environment.variables.push(kitepost_core::model::Variable::new(
-            "baseUrl",
-            "http://127.0.0.1",
-        ));
+        environment
+            .variables
+            .push(kitepost_core::model::Variable::new("baseUrl", "http://invalid.local").secret());
+        environment
+            .variables
+            .push(kitepost_core::model::Variable::new("token", secret).secret());
+        environment
+            .variables
+            .push(kitepost_core::model::Variable::new(
+                "baseUrl",
+                "http://127.0.0.1",
+            ));
         let mut request = Request::new("Me", HttpMethod::Get, url);
         request.id = request_id;
-        request.headers.push(
-            kitepost_core::model::Param::new("Authorization", "Bearer {{token}}").secret(),
-        );
+        request
+            .headers
+            .push(kitepost_core::model::Param::new("Authorization", "Bearer {{token}}").secret());
         collection.items.push(Item::Request(request));
         (collection, environment)
     }
@@ -3587,7 +3593,9 @@ mod tests {
         assert_eq!(request.method, HttpMethod::Post);
 
         let mut edited = request.clone();
-        edited.headers.push(kitepost_core::model::Param::new("X-Test", "1"));
+        edited
+            .headers
+            .push(kitepost_core::model::Param::new("X-Test", "1"));
         service
             .save_request(SaveRequestArgs {
                 collection_id: collection.id,
@@ -3601,10 +3609,13 @@ mod tests {
             })
             .expect("create env");
         let mut env_edit = environment.clone();
-        env_edit
-            .variables
-            .push(kitepost_core::model::Variable::new("base", "http://127.0.0.1"));
-        service.save_environment(env_edit.clone()).expect("save env");
+        env_edit.variables.push(kitepost_core::model::Variable::new(
+            "base",
+            "http://127.0.0.1",
+        ));
+        service
+            .save_environment(env_edit.clone())
+            .expect("save env");
         let settings = service
             .set_active_environment(Some(environment.id))
             .expect("set active env");
@@ -3667,15 +3678,24 @@ mod tests {
         assert_eq!(environments.len(), 1);
         assert_eq!(environments[0].variables.len(), 1);
         assert_eq!(reopened.settings().default_timeout_ms, Some(1234));
-        assert_eq!(reopened.settings().active_environment_id, Some(environment.id));
+        assert_eq!(
+            reopened.settings().active_environment_id,
+            Some(environment.id)
+        );
 
         let cli_workspace = Workspace::open(&info.workspace_dir).expect("core workspace open");
         assert_eq!(
-            cli_workspace.resolve_collection("Persisted").expect("by name").id,
+            cli_workspace
+                .resolve_collection("Persisted")
+                .expect("by name")
+                .id,
             collection.id
         );
         assert_eq!(
-            cli_workspace.resolve_environment("Env A").expect("by name").id,
+            cli_workspace
+                .resolve_environment("Env A")
+                .expect("by name")
+                .id,
             environment.id
         );
 
@@ -3764,7 +3784,9 @@ mod tests {
             .unwrap();
 
         let mut request = simple_request("Scripted", HttpMethod::Get, &server.url("/ok"));
-        request.scripts.push_pre_request("pm.variables.set('client', 'desktop');");
+        request
+            .scripts
+            .push_pre_request("pm.variables.set('client', 'desktop');");
         request
             .headers
             .push(kitepost_core::model::Param::new("X-Client", "{{client}}"));
@@ -3829,9 +3851,7 @@ mod tests {
             })
             .unwrap();
         let mut request = simple_request("Blocked", HttpMethod::Get, &server.url("/ok"));
-        request
-            .scripts
-            .push_pre_request("pm.unsupportedExample();");
+        request.scripts.push_pre_request("pm.unsupportedExample();");
 
         let response = service
             .send_request(SendRequestArgs {
@@ -3858,8 +3878,7 @@ mod tests {
             Some("pm.unsupportedExample")
         );
         assert_eq!(result.script_errors[0].stage.as_str(), "pre-request");
-        assert!(result
-            .script_errors[0]
+        assert!(result.script_errors[0]
             .path
             .starts_with("Blocked / Blocked"));
         assert_eq!(server.state.count("GET /ok"), 0);
@@ -4124,9 +4143,12 @@ mod tests {
             .unwrap();
         let result = response.result.expect("result");
         assert_eq!(result.status, RequestStatus::Passed);
-        assert_eq!(server.state.hits()[0].2.iter().any(|(k, v)| {
-            k.eq_ignore_ascii_case("authorization") && v == &format!("Bearer {SECRET}")
-        }), true);
+        assert_eq!(
+            server.state.hits()[0].2.iter().any(|(k, v)| {
+                k.eq_ignore_ascii_case("authorization") && v == &format!("Bearer {SECRET}")
+            }),
+            true
+        );
         // Response body naturally reflects the request header (raw response is
         // user-visible), but logs/events/errors must never contain the secret.
         let event_json = sink.serialized();
@@ -4142,7 +4164,10 @@ mod tests {
             assert!(!text.contains(SECRET), "history leaked secret: {text}");
             // The secret header value is a literal secret parameter, so the
             // snapshot stores the redaction placeholder rather than the value.
-            assert!(text.contains("REDACTED"), "history snapshot not redacted: {text}");
+            assert!(
+                text.contains("REDACTED"),
+                "history snapshot not redacted: {text}"
+            );
             found_history = true;
         }
         assert!(found_history);
@@ -4153,9 +4178,9 @@ mod tests {
         drop(listener);
         let mut error_request = simple_request("Bad", HttpMethod::Get, "http://127.0.0.1/{{bad}}");
         error_request.url = format!("http://127.0.0.1:{closed_port}/?token={SECRET}");
-        error_request.query.push(
-            kitepost_core::model::Param::new("token", SECRET).secret(),
-        );
+        error_request
+            .query
+            .push(kitepost_core::model::Param::new("token", SECRET).secret());
         let response = service
             .send_request(SendRequestArgs {
                 tab_id: None,
@@ -4169,7 +4194,10 @@ mod tests {
             .await
             .unwrap();
         let result_json = serde_json::to_string(&response).unwrap();
-        assert!(!result_json.contains(SECRET), "result leaked secret: {result_json}");
+        assert!(
+            !result_json.contains(SECRET),
+            "result leaked secret: {result_json}"
+        );
         assert!(!sink.serialized().contains(SECRET));
         assert!(!serde_json::to_string(&service.logs())
             .unwrap()
@@ -4177,7 +4205,8 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn script_assigned_secret_values_are_redacted_in_errors_assertions_events_logs_and_history() {
+    async fn script_assigned_secret_values_are_redacted_in_errors_assertions_events_logs_and_history(
+    ) {
         let server = TestServer::start().await;
         let (dir, sink, service) = new_service();
         const OLD: &str = "OLD-TOKEN-0001";
@@ -4193,7 +4222,8 @@ mod tests {
         // Scenario 1: a pre-request script assigns a new value to a
         // secret-flagged variable; template resolution puts that value into
         // the URL and the resulting validation error contains it.
-        let mut invalid = simple_request("InvalidUrl", HttpMethod::Get, "http://bad host/{{token}}");
+        let mut invalid =
+            simple_request("InvalidUrl", HttpMethod::Get, "http://bad host/{{token}}");
         invalid
             .scripts
             .push_pre_request(format!("pm.environment.set('token', '{ERR_SECRET}');"));
@@ -4209,12 +4239,8 @@ mod tests {
         );
 
         let mut collection = Collection::new("LeakCheck");
-        collection
-            .items
-            .push(Item::Request(invalid.clone()));
-        collection
-            .items
-            .push(Item::Request(assertion.clone()));
+        collection.items.push(Item::Request(invalid.clone()));
+        collection.items.push(Item::Request(assertion.clone()));
         service.save_collection(collection.clone()).unwrap();
 
         // --- Scenario 1 assertions ---
@@ -4253,8 +4279,7 @@ mod tests {
         assert!(!serde_json::to_string(&service.logs())
             .unwrap()
             .contains(ERR_SECRET));
-        let current_json =
-            serde_json::to_string(&service.current_result().unwrap()).unwrap();
+        let current_json = serde_json::to_string(&service.current_result().unwrap()).unwrap();
         assert!(!current_json.contains(ERR_SECRET));
 
         // --- Scenario 2 assertions ---
@@ -4297,8 +4322,7 @@ mod tests {
         assert!(!serde_json::to_string(&service.logs())
             .unwrap()
             .contains(AST_SECRET));
-        let current_json =
-            serde_json::to_string(&service.current_result().unwrap()).unwrap();
+        let current_json = serde_json::to_string(&service.current_result().unwrap()).unwrap();
         assert!(!current_json.contains(AST_SECRET));
 
         // Neither old nor runtime-assigned secret values appear in any
@@ -4331,18 +4355,24 @@ mod tests {
         for _ in 0..=MAX_COMPLETED_RUNS {
             let id = Uuid::new_v4();
             ids.push(id);
-            service.lock().runs.insert(id, RunRecord {
-                handle: RunHandle::new(),
-                finished: false,
-                result: None,
-                report: None,
-                final_progress: None,
-                error_message: None,
-            });
+            service.lock().runs.insert(
+                id,
+                RunRecord {
+                    handle: RunHandle::new(),
+                    finished: false,
+                    result: None,
+                    report: None,
+                    final_progress: None,
+                    error_message: None,
+                },
+            );
             service.fail_run(id, "test".into());
         }
         assert_eq!(service.lock().runs.len(), MAX_COMPLETED_RUNS);
-        assert_eq!(service.run_progress(ids[0]).unwrap_err().kind, ErrorKind::NotFound);
+        assert_eq!(
+            service.run_progress(ids[0]).unwrap_err().kind,
+            ErrorKind::NotFound
+        );
         for id in &ids[1..] {
             assert!(service.run_progress(*id).unwrap().finished);
         }
@@ -4382,9 +4412,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(started.total, 2);
-        assert!(sink.wait_for(|events| events
-            .iter()
-            .any(|(name, _)| name == EVENT_RUN_FINISHED)));
+        assert!(sink.wait_for(|events| events.iter().any(|(name, _)| name == EVENT_RUN_FINISHED)));
         // The result must already be stored when run_finished is emitted.
         let result = service.run_result(started.run_id).expect("result ready");
         assert_eq!(result.requests.len(), 2);
@@ -4406,10 +4434,7 @@ mod tests {
         assert!(index(EVENT_RUN_PROGRESS).is_some());
         assert!(index(EVENT_ASSERTION_RESULT).is_some());
         assert!(index(EVENT_RUN_FINISHED).is_some());
-        assert_eq!(
-            names.last().map(String::as_str),
-            Some(EVENT_RUN_FINISHED)
-        );
+        assert_eq!(names.last().map(String::as_str), Some(EVENT_RUN_FINISHED));
         // Progress is queryable after completion.
         let progress = service.run_progress(started.run_id).unwrap();
         assert!(progress.finished);
@@ -4472,9 +4497,7 @@ mod tests {
         })));
         assert!(server.state.wait_hits(2));
         assert!(service.stop_run(started.run_id).unwrap());
-        assert!(sink.wait_for(|events| events
-            .iter()
-            .any(|(name, _)| name == EVENT_RUN_FINISHED)));
+        assert!(sink.wait_for(|events| events.iter().any(|(name, _)| name == EVENT_RUN_FINISHED)));
         let result = service.run_result(started.run_id).expect("run result");
         assert!(result.stopped);
         assert_eq!(result.requests[0].status, RequestStatus::Passed);
@@ -4622,7 +4645,9 @@ mod tests {
         let (_dir, _sink, service) = new_service();
 
         let ok = service
-            .import_curl("curl -X POST 'http://127.0.0.1/echo?x=1&y=2' -H 'X-Test: a b' -d '{\"a\":1}'")
+            .import_curl(
+                "curl -X POST 'http://127.0.0.1/echo?x=1&y=2' -H 'X-Test: a b' -d '{\"a\":1}'",
+            )
             .expect("parse curl");
         assert_eq!(ok.request.method, HttpMethod::Post);
         assert!(ok.warnings.is_empty());
@@ -4645,12 +4670,12 @@ mod tests {
 
         let mut request = simple_request("Curl", HttpMethod::Get, "http://127.0.0.1/echo");
         request.url = "http://127.0.0.1/echo/{{path}}".into();
-        request.headers.push(
-            kitepost_core::model::Param::new("Authorization", "Bearer {{token}}").secret(),
-        );
-        request.headers.push(
-            kitepost_core::model::Param::new("X-Api-Key", "LITERAL-CURL-SECRET").secret(),
-        );
+        request
+            .headers
+            .push(kitepost_core::model::Param::new("Authorization", "Bearer {{token}}").secret());
+        request
+            .headers
+            .push(kitepost_core::model::Param::new("X-Api-Key", "LITERAL-CURL-SECRET").secret());
         let exported = service.export_curl(ExportCurlArgs {
             request: request.clone(),
             redact_secrets: true,
@@ -4758,12 +4783,18 @@ mod tests {
             .expect("tab-b send");
         assert!(resp_b.accepted);
         assert_eq!(resp_b.tab_id, "tab-b");
-        assert_eq!(resp_b.result.as_ref().unwrap().status, RequestStatus::Passed);
+        assert_eq!(
+            resp_b.result.as_ref().unwrap().status,
+            RequestStatus::Passed
+        );
 
         let resp_a = handle_a.await.expect("join a").expect("tab-a send");
         assert!(resp_a.accepted);
         assert_eq!(resp_a.tab_id, "tab-a");
-        assert_eq!(resp_a.result.as_ref().unwrap().status, RequestStatus::Passed);
+        assert_eq!(
+            resp_a.result.as_ref().unwrap().status,
+            RequestStatus::Passed
+        );
 
         // Each tab keeps its own independent result.
         assert_eq!(
@@ -4817,7 +4848,8 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn large_response_truncates_preview_and_binary_image_saves_exact_bytes_without_history_leak() {
+    async fn large_response_truncates_preview_and_binary_image_saves_exact_bytes_without_history_leak(
+    ) {
         let server = TestServer::start().await;
         let (dir, _sink, service) = new_service();
 
@@ -4845,7 +4877,10 @@ mod tests {
         assert_eq!(full.len(), payload.body_len);
         assert!(service.release_response(payload.response_id));
         assert_eq!(
-            service.get_response_full_text(payload.response_id).unwrap_err().kind,
+            service
+                .get_response_full_text(payload.response_id)
+                .unwrap_err()
+                .kind,
             ErrorKind::NotFound
         );
 
@@ -4867,7 +4902,10 @@ mod tests {
         assert!(!img_payload.body_is_utf8);
         assert!(!img_payload.body_truncated);
         assert_eq!(img_payload.content_type.as_deref(), Some("image/png"));
-        let data_url = img_payload.image_data_url.as_deref().expect("image preview");
+        let data_url = img_payload
+            .image_data_url
+            .as_deref()
+            .expect("image preview");
         assert!(data_url.starts_with("data:image/png;base64,"));
 
         let out_file = dir.path().join("saved.png");
@@ -5019,10 +5057,9 @@ mod tests {
         assert_eq!(reopened.list_collections().len(), 1);
         assert_eq!(reopened.list_collections()[0].name, "DefaultSaved");
         assert!(
-            reopened
-                .logs()
-                .iter()
-                .any(|entry| entry.level == "warn" && entry.message.contains("上次工作区目录不存在")),
+            reopened.logs().iter().any(
+                |entry| entry.level == "warn" && entry.message.contains("上次工作区目录不存在")
+            ),
             "expected startup warning log, got: {:?}",
             reopened.logs()
         );
@@ -5072,7 +5109,13 @@ mod tests {
             .unwrap();
         let check_result = check_resp.result.unwrap();
         assert_eq!(
-            check_result.response.as_ref().unwrap().body_json.as_ref().unwrap()["cookie"],
+            check_result
+                .response
+                .as_ref()
+                .unwrap()
+                .body_json
+                .as_ref()
+                .unwrap()["cookie"],
             "session_id=SUPER-SECRET-COOKIE-9988"
         );
         let sent_json = serde_json::to_string(&check_result.sent_request).unwrap();
@@ -5223,9 +5266,7 @@ paths:
                 timeout_ms: Some(5000),
             })
             .unwrap();
-        assert!(sink.wait_for(|events| events
-            .iter()
-            .any(|(name, _)| name == EVENT_RUN_FINISHED)));
+        assert!(sink.wait_for(|events| events.iter().any(|(name, _)| name == EVENT_RUN_FINISHED)));
 
         let run_result = service.run_result(started.run_id).unwrap();
         let summary = run_result.requests[0]
@@ -5272,14 +5313,21 @@ paths:
         for i in 0..=MAX_CACHED_RESPONSES {
             let id = Uuid::new_v4();
             ids.push(id);
-            assert!(cache.insert(id, vec![i as u8; 16], Some("application/octet-stream".into())));
+            assert!(cache.insert(
+                id,
+                vec![i as u8; 16],
+                Some("application/octet-stream".into())
+            ));
             if i == 0 {
                 // Touch ids[0] won't protect it once 32 newer inserts arrive.
             }
         }
         assert_eq!(cache.entries.len(), MAX_CACHED_RESPONSES);
         assert!(cache.get(ids[0]).is_none(), "oldest entry evicted");
-        assert!(cache.get(ids[1]).is_some(), "second entry retained and bumped");
+        assert!(
+            cache.get(ids[1]).is_some(),
+            "second entry retained and bumped"
+        );
         let extra = Uuid::new_v4();
         assert!(cache.insert(extra, vec![1; 16], None));
         assert!(cache.get(ids[1]).is_some(), "recently accessed entry kept");

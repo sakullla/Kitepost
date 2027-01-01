@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// End-to-end acceptance script for Kitepost (task T8).
+// End-to-end acceptance script for Kitepost.
 //
 // It builds the real `kitepost` CLI and a tiny fixture helper that links the
 // real `kitepost-core` importer/exporter, starts the loopback-only test server
@@ -11,13 +11,24 @@
 //   3. unsupported login pre-request call: login request never reaches the
 //      server, report contains stage + call name, exit code non-zero;
 //   4. secret variable: runtime `--secret` injection reaches the server, while
-//      history / terminal logs / report / default cURL export / default
-//      collection export contain no secret plaintext.
+//      history / terminal logs / report / default cURL & 6-language snippet
+//      exports / default collection & environment exports contain no secret
+//      plaintext;
+//   5. HTTP redirects: default follow-redirects reaches final 200 endpoint,
+//      while `--no-follow-redirects` returns 302 with Location header;
+//   6. Cookie jar & redaction: `Set-Cookie` from login is automatically sent
+//      to subsequent requests in batch run, per-request `auto_send_cookies`
+//      override disables it, default memory-only policy does not write
+//      `cookies.json`, and cookie plaintext never leaks to history/logs/report;
+//   7. Binary request body & proxy password redaction: non-UTF-8 binary file
+//      uploads echo exact bytes and Content-Type; custom proxy password never
+//      leaks in error output, report, or history on transport failure.
 //
 // Only Node.js standard library modules are used. No external network access
 // happens: the test server binds to 127.0.0.1.
 
 import { spawn, spawnSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
@@ -39,6 +50,8 @@ const SECRET_ENVIRONMENT = "Kitepost Acceptance Secret";
 const COLLECTION_SECRET = "COLL_SECRET_PLAINTEXT_a1b2c3";
 const ENV_SECRET = "ENV_SECRET_PLAINTEXT_d4e5f6";
 const RUNTIME_SECRET = "RUNTIME_SECRET_7f8e9d";
+const SESSION_COOKIE_SECRET = "SESSION_COOKIE_SECRET_9c8b7a";
+const PROXY_PASSWORD_SECRET = "PROXY_SECRET_PASS_p9q8r7";
 const REDACTED = "***REDACTED***";
 
 let passedCases = 0;
@@ -128,11 +141,21 @@ function runProcess(executable, args, options = {}) {
   };
 }
 
-function startTestServer(expectedSecret) {
+function startTestServer(expectedSecret, expectedCookie) {
   return new Promise((resolve, reject) => {
     const child = spawn(
       process.execPath,
-      [SERVER_SCRIPT, "--host", "127.0.0.1", "--port", "0", "--expected-secret", expectedSecret],
+      [
+        SERVER_SCRIPT,
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "0",
+        "--expected-secret",
+        expectedSecret,
+        "--expected-cookie",
+        expectedCookie,
+      ],
       { cwd: REPO_ROOT, stdio: ["ignore", "pipe", "pipe"] },
     );
     serverChild = child;
@@ -286,6 +309,74 @@ function runHelper(helperExe, args) {
     throw new Error(`acceptance helper ${args.join(" ")} failed (exit ${result.status}):\n${result.stderr}\n${result.stdout}`);
   }
   return parseJson(result.stdout, `helper output for ${args[0]}`);
+}
+
+async function seedCustomWorkspace(label, { collection, environment, settings = {} }) {
+  const workspace = await makeTempDir(label);
+  const collectionsDir = path.join(workspace, "collections");
+  const environmentsDir = path.join(workspace, "environments");
+  await fs.mkdir(collectionsDir, { recursive: true });
+  await fs.mkdir(environmentsDir, { recursive: true });
+  await fs.writeFile(
+    path.join(collectionsDir, `${collection.id}.json`),
+    `${JSON.stringify(collection, null, 2)}\n`,
+    "utf8",
+  );
+  await fs.writeFile(
+    path.join(environmentsDir, `${environment.id}.json`),
+    `${JSON.stringify(environment, null, 2)}\n`,
+    "utf8",
+  );
+  await fs.writeFile(
+    path.join(workspace, "settings.json"),
+    `${JSON.stringify(settings, null, 2)}\n`,
+    "utf8",
+  );
+  return { workspace };
+}
+
+function makeEnv(name, baseUrl) {
+  return {
+    id: crypto.randomUUID(),
+    name,
+    variables: [{ key: "baseUrl", value: baseUrl, enabled: true, secret: false }],
+  };
+}
+
+function makeRequest(overrides) {
+  return {
+    type: "request",
+    id: crypto.randomUUID(),
+    name: "Request",
+    method: "GET",
+    url: "{{baseUrl}}/health",
+    query: [],
+    headers: [],
+    body: { type: "none" },
+    auth: { type: "inherit" },
+    scripts: { events: [] },
+    ...overrides,
+  };
+}
+
+function makeCollection(name, items) {
+  return {
+    id: crypto.randomUUID(),
+    name,
+    variables: [],
+    auth: { type: "none" },
+    scripts: { events: [] },
+    items,
+  };
+}
+
+async function pathExists(targetPath) {
+  try {
+    await fs.access(targetPath);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 async function seedWorkspace(helperExe, label, collectionFile, environmentFile) {
@@ -583,6 +674,20 @@ async function caseSecrets(cliExe, helperExe) {
     }
   }
 
+  const snippetEntries = Object.entries(exported.snippet_paths ?? {});
+  assertEqual(snippetEntries.length, 6, "default export generates all 6 language snippets");
+  for (const [lang, snippetPath] of snippetEntries) {
+    const text = await fs.readFile(snippetPath, "utf8");
+    assert(text.trim().length > 0, `default ${lang} snippet is not empty`);
+    assertNoPlaintext(
+      text,
+      [COLLECTION_SECRET, ENV_SECRET, RUNTIME_SECRET],
+      `default ${lang} snippet`,
+    );
+    assert(text.includes("{{apiKey}}"), `default ${lang} snippet keeps {{apiKey}} reference`);
+    assert(text.includes("X-Api-Key"), `default ${lang} snippet keeps X-Api-Key header`);
+  }
+
   await resetServerRequests();
   const reportFile = path.join(workspace, "reports", "secret.json");
   const result = runProcess(cliExe, cliRunArgs(workspace, SECRET_COLLECTION, SECRET_ENVIRONMENT, [
@@ -628,7 +733,315 @@ async function caseSecrets(cliExe, helperExe) {
   }
 
   passedCases += 1;
-  log("[PASS] secret redaction: runtime injection works; history/logs/report/default cURL/collection export clean");
+  log("[PASS] secret redaction: runtime injection works; history/logs/report/default cURL & 6 snippets/collection export clean");
+}
+
+async function caseRedirects(cliExe) {
+  const env = makeEnv("Redirect Env", server.url);
+  const followCollection = makeCollection("Redirect Follow", [
+    makeRequest({
+      name: "FollowRedirect",
+      method: "GET",
+      url: "{{baseUrl}}/redirect/1",
+      scripts: {
+        events: [
+          {
+            stage: "post_response",
+            code: [
+              'pm.test("status 200 after redirect", function () {',
+              "  pm.expect(pm.response.code).to.eql(200);",
+              "});",
+              'pm.test("reached final payload", function () {',
+              '  pm.expect(pm.response.json().reached).to.eql("final");',
+              "});",
+            ].join("\n"),
+          },
+        ],
+      },
+    }),
+  ]);
+  const { workspace: wsFollow } = await seedCustomWorkspace("redirect-follow", {
+    collection: followCollection,
+    environment: env,
+  });
+
+  await resetServerRequests();
+  const followRes = runProcess(
+    cliExe,
+    cliRunArgs(wsFollow, followCollection.name, env.name, ["--report", "json"]),
+  );
+  assertEqual(followRes.status, 0, `follow-redirects CLI exit code (stderr: ${followRes.stderr})`);
+  const followReport = parseJson(followRes.stdout, "follow-redirects JSON report");
+  assertEqual(followReport.exit_code, 0, "follow-redirects report.exit_code");
+  assertEqual(followReport.requests[0].http_status, 200, "follow-redirects final status");
+  assertEqual(followReport.summary.assertions_passed, 2, "follow-redirects assertions passed");
+  const followRecorded = await serverRequests();
+  assertEqual(followRecorded.length, 2, "follow-redirects hits both /redirect/1 and /redirect/final");
+  assertEqual(followRecorded[0].path, "/redirect/1", "first redirect hop");
+  assertEqual(followRecorded[1].path, "/redirect/final", "final redirect target");
+
+  const noFollowCollection = makeCollection("Redirect NoFollow", [
+    makeRequest({
+      name: "StopAtRedirect",
+      method: "GET",
+      url: "{{baseUrl}}/redirect/1",
+      scripts: {
+        events: [
+          {
+            stage: "post_response",
+            code: [
+              'pm.test("status 302 without redirect", function () {',
+              "  pm.expect(pm.response.code).to.eql(302);",
+              "});",
+              'pm.test("location header present", function () {',
+              '  pm.expect(pm.response.headers.get("location")).to.eql("/redirect/final");',
+              "});",
+            ].join("\n"),
+          },
+        ],
+      },
+    }),
+  ]);
+  const { workspace: wsNoFollow } = await seedCustomWorkspace("redirect-nofollow", {
+    collection: noFollowCollection,
+    environment: env,
+  });
+
+  await resetServerRequests();
+  const noFollowRes = runProcess(
+    cliExe,
+    cliRunArgs(wsNoFollow, noFollowCollection.name, env.name, [
+      "--no-follow-redirects",
+      "--report",
+      "json",
+    ]),
+  );
+  assertEqual(noFollowRes.status, 0, `no-follow-redirects CLI exit code (stderr: ${noFollowRes.stderr})`);
+  const noFollowReport = parseJson(noFollowRes.stdout, "no-follow-redirects JSON report");
+  assertEqual(noFollowReport.exit_code, 0, "no-follow-redirects report.exit_code");
+  assertEqual(noFollowReport.requests[0].http_status, 302, "no-follow-redirects HTTP 302");
+  assertEqual(noFollowReport.summary.assertions_passed, 2, "no-follow-redirects assertions passed");
+  const noFollowRecorded = await serverRequests();
+  assertEqual(noFollowRecorded.length, 1, "no-follow-redirects only hits /redirect/1");
+  assertEqual(noFollowRecorded[0].path, "/redirect/1", "no-follow-redirects path");
+
+  passedCases += 1;
+  log("[PASS] redirects: default follow reaches 200 final; --no-follow-redirects returns 302 + Location");
+}
+
+async function caseCookiesAndRedaction(cliExe) {
+  const env = makeEnv("Cookie Env", server.url);
+  const collection = makeCollection("Cookie Flow", [
+    makeRequest({
+      name: "CookieLogin",
+      method: "POST",
+      url: "{{baseUrl}}/cookie/login",
+      scripts: {
+        events: [
+          {
+            stage: "post_response",
+            code: [
+              'pm.test("cookie login 200", function () {',
+              "  pm.expect(pm.response.code).to.eql(200);",
+              "});",
+            ].join("\n"),
+          },
+        ],
+      },
+    }),
+    makeRequest({
+      name: "CookieWhoami",
+      method: "GET",
+      url: "{{baseUrl}}/cookie/whoami",
+      scripts: {
+        events: [
+          {
+            stage: "post_response",
+            code: [
+              'pm.test("cookie whoami 200", function () {',
+              "  pm.expect(pm.response.code).to.eql(200);",
+              "});",
+              'pm.test("authenticated via cookie", function () {',
+              "  pm.expect(pm.response.json().authenticated).to.eql(true);",
+              "});",
+            ].join("\n"),
+          },
+        ],
+      },
+    }),
+  ]);
+  const { workspace } = await seedCustomWorkspace("cookie-flow", {
+    collection,
+    environment: env,
+  });
+
+  await resetServerRequests();
+  const reportFile = path.join(workspace, "reports", "cookie.json");
+  const result = runProcess(
+    cliExe,
+    cliRunArgs(workspace, collection.name, env.name, [
+      "--report",
+      "json",
+      "--report-file",
+      reportFile,
+    ]),
+  );
+  assertEqual(result.status, 0, `cookie flow CLI exit code (stderr: ${result.stderr})`);
+  const report = parseJson(result.stdout, "cookie flow JSON report");
+  assertEqual(report.exit_code, 0, "cookie flow report.exit_code");
+  assertEqual(report.summary.passed, 2, "cookie flow both requests passed");
+  assertEqual(report.summary.assertions_passed, 3, "cookie flow all assertions passed");
+
+  const recorded = await serverRequests();
+  assertEqual(recorded.length, 2, "cookie flow sent 2 requests");
+  assertEqual(recorded[0].path, "/cookie/login", "first request is cookie login");
+  assertEqual(recorded[1].path, "/cookie/whoami", "second request is cookie whoami");
+  const sentCookie = findHeaderFromPairs(recorded[1].headers, "cookie");
+  assert(
+    sentCookie && sentCookie.includes(`sid=${SESSION_COOKIE_SECRET}`),
+    `CookieWhoami must send sid cookie, got ${JSON.stringify(sentCookie)}`,
+  );
+
+  // Default memory-only cookie policy must not write cookies.json to disk.
+  assert(
+    !(await pathExists(path.join(workspace, "cookies.json"))),
+    "cookies.json must not be created when persist_cookies is not enabled",
+  );
+
+  // Cookie plaintext must never appear in stdout, stderr, report, or history.
+  const reportText = await fs.readFile(reportFile, "utf8");
+  for (const [label, text] of [
+    ["cookie stdout", result.stdout],
+    ["cookie stderr", result.stderr],
+    ["cookie report file", reportText],
+  ]) {
+    assertNoPlaintext(text, [SESSION_COOKIE_SECRET], label);
+  }
+  const historyHits = await scanDirFor(path.join(workspace, "history"), SESSION_COOKIE_SECRET);
+  assertEqual(historyHits.length, 0, "history must not contain plaintext session cookie");
+
+  // Disable auto_send_cookies on CookieWhoami and verify cookie is not sent.
+  await patchCollection(workspace, collection.id, (col) => {
+    const whoami = findRequestItem(col, "CookieWhoami");
+    assert(whoami, "CookieWhoami exists");
+    whoami.http_options = { auto_send_cookies: false };
+  });
+  await resetServerRequests();
+  const disabledResult = runProcess(
+    cliExe,
+    cliRunArgs(workspace, collection.name, env.name, ["--report", "json"]),
+  );
+  assertEqual(disabledResult.status, 1, "auto_send_cookies=false causes whoami assertion failure");
+  const disabledReport = parseJson(disabledResult.stdout, "cookie disabled JSON report");
+  assertEqual(disabledReport.requests[0].http_status, 200, "CookieLogin still returns 200");
+  assertEqual(disabledReport.requests[1].http_status, 401, "CookieWhoami returns 401 without cookie");
+  const disabledRecorded = await serverRequests();
+  assertEqual(
+    findHeaderFromPairs(disabledRecorded[1].headers, "cookie"),
+    undefined,
+    "CookieWhoami with auto_send_cookies=false must not send Cookie header",
+  );
+
+  passedCases += 1;
+  log("[PASS] cookies & redaction: session Set-Cookie -> Cookie works, override disables send, no plaintext leak");
+}
+
+async function caseBinaryBodyAndProxyRedaction(cliExe) {
+  const env = makeEnv("Binary Proxy Env", server.url);
+  const rawBytes = Buffer.from([
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+    0x00, 0xff, 0xfe, 0x01, 0x80, 0x7f, 0x4b, 0x50,
+  ]);
+  const expectedSha256 = crypto.createHash("sha256").update(rawBytes).digest("hex");
+  const expectedBase64 = rawBytes.toString("base64");
+
+  const tempFixtureDir = await makeTempDir("binary-fixture");
+  const binaryPath = path.join(tempFixtureDir, "payload.bin");
+  await fs.writeFile(binaryPath, rawBytes);
+
+  const collection = makeCollection("Binary And Proxy", [
+    makeRequest({
+      name: "UploadBinary",
+      method: "POST",
+      url: "{{baseUrl}}/binary-echo",
+      body: {
+        type: "binary",
+        path: binaryPath,
+        content_type: "application/octet-stream",
+      },
+      scripts: {
+        events: [
+          {
+            stage: "post_response",
+            code: [
+              'pm.test("binary upload 200", function () {',
+              "  pm.expect(pm.response.code).to.eql(200);",
+              "});",
+              'pm.test("binary length matches", function () {',
+              `  pm.expect(pm.response.json().byte_length).to.eql(${rawBytes.length});`,
+              "});",
+              'pm.test("binary sha256 matches", function () {',
+              `  pm.expect(pm.response.json().sha256).to.eql("${expectedSha256}");`,
+              "});",
+            ].join("\n"),
+          },
+        ],
+      },
+    }),
+  ]);
+  const { workspace } = await seedCustomWorkspace("binary-proxy", {
+    collection,
+    environment: env,
+  });
+
+  await resetServerRequests();
+  const binResult = runProcess(
+    cliExe,
+    cliRunArgs(workspace, collection.name, env.name, ["--report", "json"]),
+  );
+  assertEqual(binResult.status, 0, `binary upload CLI exit code (stderr: ${binResult.stderr})`);
+  const binReport = parseJson(binResult.stdout, "binary upload JSON report");
+  assertEqual(binReport.exit_code, 0, "binary upload report.exit_code");
+  assertEqual(binReport.summary.assertions_passed, 3, "binary upload assertions passed");
+
+  const recorded = await serverRequests();
+  assertEqual(recorded.length, 1, "binary upload sent 1 request");
+  assertEqual(recorded[0].path, "/binary-echo", "binary upload path");
+  assertEqual(recorded[0].body_bytes, rawBytes.length, "binary upload byte length on server");
+  assertEqual(recorded[0].body_base64, expectedBase64, "binary upload exact bytes on server");
+  assertEqual(
+    findHeaderFromPairs(recorded[0].headers, "content-type"),
+    "application/octet-stream",
+    "binary upload Content-Type header",
+  );
+
+  // Verify custom proxy password redaction on local loopback connection failure (zero external traffic).
+  const proxyReportFile = path.join(workspace, "reports", "proxy-fail.json");
+  const proxyResult = runProcess(
+    cliExe,
+    cliRunArgs(workspace, collection.name, env.name, [
+      "--proxy",
+      `http://alice:${PROXY_PASSWORD_SECRET}@127.0.0.1:1`,
+      "--report",
+      "json",
+      "--report-file",
+      proxyReportFile,
+    ]),
+  );
+  assertEqual(proxyResult.status, 3, `unreachable loopback proxy exit code 3 (stderr: ${proxyResult.stderr})`);
+  const proxyReportText = await fs.readFile(proxyReportFile, "utf8");
+  for (const [label, text] of [
+    ["proxy fail stdout", proxyResult.stdout],
+    ["proxy fail stderr", proxyResult.stderr],
+    ["proxy fail report file", proxyReportText],
+  ]) {
+    assertNoPlaintext(text, [PROXY_PASSWORD_SECRET], label);
+  }
+  const proxyHistoryHits = await scanDirFor(path.join(workspace, "history"), PROXY_PASSWORD_SECRET);
+  assertEqual(proxyHistoryHits.length, 0, "history must not contain plaintext proxy password");
+
+  passedCases += 1;
+  log("[PASS] binary body & proxy redaction: raw non-UTF-8 bytes echoed verbatim; proxy password redacted on failure");
 }
 
 let helperExeGlobal = null;
@@ -647,8 +1060,8 @@ async function main() {
   log(`  Helper: ${helperExe}`);
 
   log("Starting loopback acceptance server ...");
-  server = await startTestServer(RUNTIME_SECRET);
-  log(`  Server: ${server.url} (expected secret supplied at runtime)`);
+  server = await startTestServer(RUNTIME_SECRET, SESSION_COOKIE_SECRET);
+  log(`  Server: ${server.url} (expected secret & cookie supplied at runtime)`);
   const health = await httpRequest("GET", "/health");
   assertEqual(health.status, 200, "server health check");
 
@@ -656,6 +1069,9 @@ async function main() {
   await caseWrongExpectedId(cliExe);
   await caseUnsupportedPreScript(cliExe);
   await caseSecrets(cliExe, helperExe);
+  await caseRedirects(cliExe);
+  await caseCookiesAndRedaction(cliExe);
+  await caseBinaryBodyAndProxyRedaction(cliExe);
 
   log(`== Acceptance passed: ${passedCases} scenarios ==`);
 }

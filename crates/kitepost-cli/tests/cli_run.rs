@@ -161,15 +161,12 @@ fn handle_connection(mut stream: TcpStream, requests: &Arc<Mutex<Vec<RecordedReq
         None => (target.clone(), String::new()),
     };
 
-    requests
-        .lock()
-        .unwrap()
-        .push(RecordedRequest {
-            method: method.clone(),
-            path: path.clone(),
-            headers: headers.clone(),
-            body: body_text.clone(),
-        });
+    requests.lock().unwrap().push(RecordedRequest {
+        method: method.clone(),
+        path: path.clone(),
+        headers: headers.clone(),
+        body: body_text.clone(),
+    });
 
     let header_value = |name: &str| -> String {
         headers
@@ -318,10 +315,7 @@ fn new_workspace() -> TestWorkspace {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let dir = std::env::temp_dir().join(format!(
-        "kitepost-cli-it-{}-{nanos}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("kitepost-cli-it-{}-{nanos}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
     let workspace = Workspace::open(&dir).unwrap();
     TestWorkspace { dir, workspace }
@@ -342,9 +336,7 @@ fn demo_collection(expected_id: i64) -> Collection {
     let mut collection = Collection::new("Demo API");
 
     let mut login = Request::new("Login", HttpMethod::Post, "{{baseUrl}}/login");
-    login
-        .headers
-        .push(Param::new("X-Client", "{{client}}"));
+    login.headers.push(Param::new("X-Client", "{{client}}"));
     login
         .headers
         .push(Param::new("Content-Type", "application/json"));
@@ -388,12 +380,7 @@ fn run_cli(args: &[String]) -> Output {
         .expect("spawn kitepost binary")
 }
 
-fn run_args(
-    workspace: &Path,
-    collection: &str,
-    environment: &str,
-    extra: &[&str],
-) -> Vec<String> {
+fn run_args(workspace: &Path, collection: &str, environment: &str, extra: &[&str]) -> Vec<String> {
     let mut args = vec![
         "run".to_string(),
         "--workspace".to_string(),
@@ -488,14 +475,22 @@ fn cli_run_acceptance_text_json_and_report_file() {
     // Text report (default).
     let output = run_cli(&run_args(&workspace.dir, "Demo API", "Dev", &[]));
     let stdout = stdout_text(&output);
-    assert_eq!(exit_code(&output), 0, "stdout:\n{stdout}\nstderr:\n{}", stderr_text(&output));
-    assert!(stdout.contains("请求: 共 2（通过 2，失败 0，取消 0，未执行 0；已发送 2）"), "{stdout}");
+    assert_eq!(
+        exit_code(&output),
+        0,
+        "stdout:\n{stdout}\nstderr:\n{}",
+        stderr_text(&output)
+    );
+    assert!(
+        stdout.contains("请求: 共 2（通过 2，失败 0，取消 0，未执行 0；已发送 2）"),
+        "{stdout}"
+    );
     assert!(stdout.contains("断言: 共 2（通过 2，失败 0）"), "{stdout}");
     assert!(stdout.contains("退出码: 0（全部通过）"), "{stdout}");
     assert!(stdout.contains("Demo API / Login"), "{stdout}");
     assert!(stdout.contains("Demo API / Me"), "{stdout}");
     assert!(stdout.contains("id matches expected"), "{stdout}");
-    assert!(stdout.contains("[通过]") , "{stdout}");
+    assert!(stdout.contains("[通过]"), "{stdout}");
     assert_eq!(server.recorded().len(), 2);
     assert_eq!(server.recorded()[0].method, "POST");
     assert_eq!(server.recorded()[0].path, "/login");
@@ -518,7 +513,12 @@ fn cli_run_acceptance_text_json_and_report_file() {
     ];
     let output = run_cli(&run_args(&workspace.dir, "Demo API", "Dev", &extra));
     let stdout = stdout_text(&output);
-    assert_eq!(exit_code(&output), 0, "stdout:\n{stdout}\nstderr:\n{}", stderr_text(&output));
+    assert_eq!(
+        exit_code(&output),
+        0,
+        "stdout:\n{stdout}\nstderr:\n{}",
+        stderr_text(&output)
+    );
     let value = parse_json_stdout(&output);
     assert_eq!(value["exit_code"], 0);
     assert_eq!(value["exit_reason"], "全部通过");
@@ -555,9 +555,18 @@ fn cli_run_acceptance_text_json_and_report_file() {
     assert_eq!(env.variables[1].value, "");
 
     // Collection/environment can also be resolved by UUID.
-    let collection_id = reopened.collection_by_name("Demo API").unwrap().id.to_string();
+    let collection_id = reopened
+        .collection_by_name("Demo API")
+        .unwrap()
+        .id
+        .to_string();
     let env_id = reopened.environment_by_name("Dev").unwrap().id.to_string();
-    let output = run_cli(&run_args(&workspace.dir, &collection_id, &env_id, &["--report", "text"]));
+    let output = run_cli(&run_args(
+        &workspace.dir,
+        &collection_id,
+        &env_id,
+        &["--report", "text"],
+    ));
     assert_eq!(exit_code(&output), 0, "{}", stderr_text(&output));
 }
 
@@ -606,7 +615,12 @@ fn cli_wrong_id_exits_1_and_only_id_assertion_fails() {
     assert_eq!(server.recorded().len(), 2);
 
     // Text report locates the failing assertion and its values.
-    let output = run_cli(&run_args(&workspace.dir, "Demo API", "Dev", &["--report", "text"]));
+    let output = run_cli(&run_args(
+        &workspace.dir,
+        "Demo API",
+        "Dev",
+        &["--report", "text"],
+    ));
     let stdout = stdout_text(&output);
     assert_eq!(exit_code(&output), 1);
     assert!(stdout.contains("[失败] id matches expected"), "{stdout}");
@@ -621,9 +635,7 @@ fn cli_unsupported_login_pre_script_exits_2_without_sending_login() {
     let server = StdServer::start();
     let mut collection = demo_collection(7);
     if let Item::Request(login) = &mut collection.items[0] {
-        login
-            .scripts
-            .set_pre_request("pm.unsupportedExample();");
+        login.scripts.set_pre_request("pm.unsupportedExample();");
     }
     let mut workspace = new_workspace();
     workspace.workspace.save_collection(collection).unwrap();
@@ -660,7 +672,12 @@ fn cli_unsupported_login_pre_script_exits_2_without_sending_login() {
     // Server must not have received the login request (or anything else).
     assert!(server.recorded().is_empty(), "{:?}", server.recorded());
 
-    let output = run_cli(&run_args(&workspace.dir, "Demo API", "Dev", &["--report", "text"]));
+    let output = run_cli(&run_args(
+        &workspace.dir,
+        "Demo API",
+        "Dev",
+        &["--report", "text"],
+    ));
     let stdout = stdout_text(&output);
     assert_eq!(exit_code(&output), 2);
     assert!(stdout.contains("Demo API / Login"), "{stdout}");
@@ -708,7 +725,12 @@ fn cli_missing_variable_exits_5_and_blocks_send() {
     assert!(message.contains("headers[0].value"), "{message}");
     assert!(server.recorded().is_empty());
 
-    let output = run_cli(&run_args(&workspace.dir, "Missing CLI", "Dev", &["--report", "text"]));
+    let output = run_cli(&run_args(
+        &workspace.dir,
+        "Missing CLI",
+        "Dev",
+        &["--report", "text"],
+    ));
     let stdout = stdout_text(&output);
     assert_eq!(exit_code(&output), 5);
     assert!(stdout.contains("missingToken"), "{stdout}");
@@ -727,7 +749,10 @@ fn cli_invalid_inputs_exit_4_and_help_version_work() {
     assert!(help.contains("退出码:"), "{help}");
     let output = run_cli(&["--version".to_string()]);
     assert_eq!(exit_code(&output), 0);
-    assert_eq!(stdout_text(&output).trim(), concat!("kitepost ", env!("CARGO_PKG_VERSION")));
+    assert_eq!(
+        stdout_text(&output).trim(),
+        concat!("kitepost ", env!("CARGO_PKG_VERSION"))
+    );
 
     // No subcommand / unknown subcommand / unknown option.
     let output = run_cli(&[]);
@@ -784,11 +809,21 @@ fn cli_invalid_inputs_exit_4_and_help_version_work() {
     assert_eq!(exit_code(&output), 4);
     assert!(stderr_text(&output).contains("环境不存在"));
 
-    let output = run_cli(&run_args(&workspace.dir, "Demo API", "Dev", &["--folder", "No/Such"]));
+    let output = run_cli(&run_args(
+        &workspace.dir,
+        "Demo API",
+        "Dev",
+        &["--folder", "No/Such"],
+    ));
     assert_eq!(exit_code(&output), 4);
     assert!(stderr_text(&output).contains("文件夹不存在"));
 
-    let output = run_cli(&run_args(&workspace.dir, "Demo API", "Dev", &["--report", "xml"]));
+    let output = run_cli(&run_args(
+        &workspace.dir,
+        "Demo API",
+        "Dev",
+        &["--report", "xml"],
+    ));
     assert_eq!(exit_code(&output), 4);
     assert!(stderr_text(&output).contains("不支持的报告格式"));
 
@@ -855,7 +890,13 @@ fn cli_connection_failure_exits_3() {
         "Dev",
         &["--report", "json"],
     ));
-    assert_eq!(exit_code(&output), 3, "stdout:\n{}\nstderr:\n{}", stdout_text(&output), stderr_text(&output));
+    assert_eq!(
+        exit_code(&output),
+        3,
+        "stdout:\n{}\nstderr:\n{}",
+        stdout_text(&output),
+        stderr_text(&output)
+    );
     let value = parse_json_stdout(&output);
     assert_eq!(value["exit_code"], 3);
     assert_eq!(value["exit_reason"], "请求发送失败或运行被取消");
@@ -910,7 +951,10 @@ fn cli_folder_filter_runs_only_selected_subtree() {
     assert_eq!(value["exit_code"], 0);
     assert_eq!(value["summary"]["total"], 1);
     assert_eq!(value["summary"]["passed"], 1);
-    assert_eq!(value["requests"][0]["path"], "Folder CLI / Group / GroupReq");
+    assert_eq!(
+        value["requests"][0]["path"],
+        "Folder CLI / Group / GroupReq"
+    );
     assert_eq!(value["requests"][0]["status"], "passed");
     assert_eq!(value["requests"][0]["method"], "POST");
     assert_eq!(value["folder"], "Group");
@@ -944,10 +988,7 @@ fn cli_script_written_secret_with_braces_is_redacted_in_report() {
 
     let mut workspace = new_workspace();
     workspace.workspace.save_collection(collection).unwrap();
-    workspace
-        .workspace
-        .save_environment(environment)
-        .unwrap();
+    workspace.workspace.save_environment(environment).unwrap();
 
     let output = run_cli(&run_args(
         &workspace.dir,
@@ -962,7 +1003,10 @@ fn cli_script_written_secret_with_braces_is_redacted_in_report() {
         !stdout.contains(secret_value),
         "report leaked brace secret:\n{stdout}"
     );
-    assert!(!stderr.contains(secret_value), "stderr leaked brace secret:\n{stderr}");
+    assert!(
+        !stderr.contains(secret_value),
+        "stderr leaked brace secret:\n{stderr}"
+    );
     let value = parse_json_stdout(&output);
     assert_eq!(value["exit_code"], 1);
     let assertions = value["requests"][0]["assertions"].as_array().unwrap();
@@ -974,7 +1018,10 @@ fn cli_script_written_secret_with_braces_is_redacted_in_report() {
             assert!(!text.contains(secret_value), "{field} leaked: {text}");
         }
     }
-    assert!(stdout.contains(kitepost_core::REDACTED_PLACEHOLDER), "{stdout}");
+    assert!(
+        stdout.contains(kitepost_core::REDACTED_PLACEHOLDER),
+        "{stdout}"
+    );
     assert!(scan_dir_for(&workspace.dir.join("history"), secret_value).is_empty());
 
     // Text report is redacted as well.
@@ -986,8 +1033,14 @@ fn cli_script_written_secret_with_braces_is_redacted_in_report() {
     ));
     let stdout = stdout_text(&output);
     assert_eq!(exit_code(&output), 1);
-    assert!(!stdout.contains(secret_value), "text report leaked:\n{stdout}");
-    assert!(stdout.contains(kitepost_core::REDACTED_PLACEHOLDER), "{stdout}");
+    assert!(
+        !stdout.contains(secret_value),
+        "text report leaked:\n{stdout}"
+    );
+    assert!(
+        stdout.contains(kitepost_core::REDACTED_PLACEHOLDER),
+        "{stdout}"
+    );
 }
 
 #[test]
@@ -1023,10 +1076,7 @@ fn cli_secret_variable_with_template_reference_keeps_history_references() {
 
     let mut workspace = new_workspace();
     workspace.workspace.save_collection(collection).unwrap();
-    workspace
-        .workspace
-        .save_environment(environment)
-        .unwrap();
+    workspace.workspace.save_environment(environment).unwrap();
 
     let output = run_cli(&run_args(
         &workspace.dir,
@@ -1036,7 +1086,10 @@ fn cli_secret_variable_with_template_reference_keeps_history_references() {
     ));
     assert_eq!(exit_code(&output), 0, "stderr:\n{}", stderr_text(&output));
     let stdout = stdout_text(&output);
-    assert!(!stdout.contains(kitepost_core::REDACTED_PLACEHOLDER), "{stdout}");
+    assert!(
+        !stdout.contains(kitepost_core::REDACTED_PLACEHOLDER),
+        "{stdout}"
+    );
     let value = parse_json_stdout(&output);
     assert_eq!(value["exit_code"], 0);
     assert_eq!(value["summary"]["passed"], 1);
@@ -1090,9 +1143,7 @@ fn cli_runtime_secret_is_injected_and_redacted_everywhere() {
 
     let mut collection = Collection::new("Secure API");
     let mut request = Request::new("Secure", HttpMethod::Get, "{{baseUrl}}/secure");
-    request
-        .headers
-        .push(Param::new("X-Api-Key", "{{apiKey}}"));
+    request.headers.push(Param::new("X-Api-Key", "{{apiKey}}"));
     request.scripts.push_post_response(
         "pm.test('status 200', function () { pm.response.to.have.status(200); });\npm.test('secret mismatch', function () { pm.expect(pm.environment.get('apiKey')).to.eql('expected-other'); });",
     );
@@ -1108,19 +1159,12 @@ fn cli_runtime_secret_is_injected_and_redacted_everywhere() {
 
     let mut workspace = new_workspace();
     workspace.workspace.save_collection(collection).unwrap();
-    workspace
-        .workspace
-        .save_environment(environment)
-        .unwrap();
+    workspace.workspace.save_environment(environment).unwrap();
 
     // Secret file supplies a default; --secret later overrides it. Both
     // values must be redacted from every output channel.
     let secret_file = workspace.dir.join("secrets.env");
-    fs::write(
-        &secret_file,
-        "# comment\napiKey=file-secret-value-999\n",
-    )
-    .unwrap();
+    fs::write(&secret_file, "# comment\napiKey=file-secret-value-999\n").unwrap();
     let report_file = workspace.dir.join("secure-report.json");
     let output = run_cli(&run_args(
         &workspace.dir,
@@ -1137,7 +1181,13 @@ fn cli_runtime_secret_is_injected_and_redacted_everywhere() {
             report_file.to_str().unwrap(),
         ],
     ));
-    assert_eq!(exit_code(&output), 1, "stdout:\n{}\nstderr:\n{}", stdout_text(&output), stderr_text(&output));
+    assert_eq!(
+        exit_code(&output),
+        1,
+        "stdout:\n{}\nstderr:\n{}",
+        stdout_text(&output),
+        stderr_text(&output)
+    );
 
     // The runtime-injected secret (not the file default or placeholder) was
     // actually sent to the server and accepted.
@@ -1156,21 +1206,30 @@ fn cli_runtime_secret_is_injected_and_redacted_everywhere() {
     assert_eq!(assertions.len(), 2);
     assert_eq!(assertions[0]["passed"], true);
     assert_eq!(assertions[1]["passed"], false);
-    assert_eq!(
-        assertions[1]["actual"],
-        kitepost_core::REDACTED_PLACEHOLDER
-    );
+    assert_eq!(assertions[1]["actual"], kitepost_core::REDACTED_PLACEHOLDER);
     for forbidden in [injected_secret, old_secret, "file-secret-value-999"] {
-        assert!(!stdout.contains(forbidden), "stdout leaked {forbidden}:\n{stdout}");
-        assert!(!stderr.contains(forbidden), "stderr leaked {forbidden}:\n{stderr}");
+        assert!(
+            !stdout.contains(forbidden),
+            "stdout leaked {forbidden}:\n{stdout}"
+        );
+        assert!(
+            !stderr.contains(forbidden),
+            "stderr leaked {forbidden}:\n{stderr}"
+        );
         let report_text = fs::read_to_string(&report_file).unwrap();
-        assert!(!report_text.contains(forbidden), "report file leaked {forbidden}");
+        assert!(
+            !report_text.contains(forbidden),
+            "report file leaked {forbidden}"
+        );
         assert!(
             scan_dir_for(&workspace.dir.join("history"), forbidden).is_empty(),
             "history leaked {forbidden}"
         );
     }
-    assert!(stdout.contains(kitepost_core::REDACTED_PLACEHOLDER), "{stdout}");
+    assert!(
+        stdout.contains(kitepost_core::REDACTED_PLACEHOLDER),
+        "{stdout}"
+    );
 
     // History was written for the sent request (one sanitized file) and the
     // persisted environment still has its original placeholder value.
@@ -1196,7 +1255,10 @@ fn cli_runtime_secret_is_injected_and_redacted_everywhere() {
     assert_eq!(exit_code(&output), 1);
     assert!(!stdout.contains(injected_secret), "{stdout}");
     assert!(!stdout.contains(old_secret), "{stdout}");
-    assert!(stdout.contains(kitepost_core::REDACTED_PLACEHOLDER), "{stdout}");
+    assert!(
+        stdout.contains(kitepost_core::REDACTED_PLACEHOLDER),
+        "{stdout}"
+    );
     assert_eq!(
         server.recorded()[0].header("x-api-key"),
         Some(injected_secret)
@@ -1276,10 +1338,7 @@ fn cli_auth_template_reference_is_not_redacted_in_history_or_report() {
 
     let mut workspace = new_workspace();
     workspace.workspace.save_collection(collection).unwrap();
-    workspace
-        .workspace
-        .save_environment(environment)
-        .unwrap();
+    workspace.workspace.save_environment(environment).unwrap();
 
     let output = run_cli(&run_args(
         &workspace.dir,
@@ -1289,7 +1348,10 @@ fn cli_auth_template_reference_is_not_redacted_in_history_or_report() {
     ));
     assert_eq!(exit_code(&output), 0, "stderr:\n{}", stderr_text(&output));
     let stdout = stdout_text(&output);
-    assert!(!stdout.contains(kitepost_core::REDACTED_PLACEHOLDER), "{stdout}");
+    assert!(
+        !stdout.contains(kitepost_core::REDACTED_PLACEHOLDER),
+        "{stdout}"
+    );
     let value = parse_json_stdout(&output);
     assert_eq!(value["exit_code"], 0);
     assert_eq!(value["summary"]["passed"], 2);
@@ -1309,7 +1371,11 @@ fn cli_auth_template_reference_is_not_redacted_in_history_or_report() {
     let mut found_header = false;
     for path in &history {
         let text = fs::read_to_string(path).unwrap();
-        assert!(text.contains("{{token}}"), "history lost template reference in {}: {text}", path.display());
+        assert!(
+            text.contains("{{token}}"),
+            "history lost template reference in {}: {text}",
+            path.display()
+        );
         assert!(
             !text.contains(kitepost_core::REDACTED_PLACEHOLDER),
             "history was wrongly redacted in {}: {text}",
@@ -1357,13 +1423,7 @@ fn core_and_cli_agree_on_same_input_and_wrong_id_only_fails_id_assertion() {
         let ws = Workspace::open(dir).unwrap();
         let collection = ws.collection_by_name("Demo API").unwrap().clone();
         let environment = ws.environment_by_name("Dev").unwrap().clone();
-        let plan = plan_run(
-            &collection,
-            None,
-            Some(&environment),
-            RunConfig::default(),
-        )
-        .unwrap();
+        let plan = plan_run(&collection, None, Some(&environment), RunConfig::default()).unwrap();
         run_batch_blocking(&plan).expect("core run")
     };
 
@@ -1481,7 +1541,10 @@ fn core_and_cli_agree_on_same_input_and_wrong_id_only_fails_id_assertion() {
         cli_value["requests"][1]["assertions"][1]["expected"],
         json!(8)
     );
-    assert_eq!(cli_value["requests"][1]["assertions"][1]["actual"], json!(7));
+    assert_eq!(
+        cli_value["requests"][1]["assertions"][1]["actual"],
+        json!(7)
+    );
     assert_eq!(cli_value["summary"]["assertions_passed"], 1);
     assert_eq!(cli_value["summary"]["assertions_failed"], 1);
 
@@ -1612,18 +1675,18 @@ fn cli_reads_workspace_redirect_settings_and_no_follow_redirects_override() {
     // Collection expecting 200 after following redirect.
     let mut follow_col = Collection::new("Redirect Follow");
     let mut req_follow = Request::new("Redirect", HttpMethod::Get, "{{baseUrl}}/redirect");
-    req_follow
-        .scripts
-        .push_post_response("pm.test('followed to 200', () => pm.expect(pm.response.code).to.eql(200));");
+    req_follow.scripts.push_post_response(
+        "pm.test('followed to 200', () => pm.expect(pm.response.code).to.eql(200));",
+    );
     follow_col.items.push(Item::Request(req_follow));
     workspace.workspace.save_collection(follow_col).unwrap();
 
     // Collection expecting raw 302 when redirects are disabled.
     let mut no_follow_col = Collection::new("Redirect Stop");
     let mut req_stop = Request::new("Redirect", HttpMethod::Get, "{{baseUrl}}/redirect");
-    req_stop
-        .scripts
-        .push_post_response("pm.test('stopped at 302', () => pm.expect(pm.response.code).to.eql(302));");
+    req_stop.scripts.push_post_response(
+        "pm.test('stopped at 302', () => pm.expect(pm.response.code).to.eql(302));",
+    );
     no_follow_col.items.push(Item::Request(req_stop));
     workspace.workspace.save_collection(no_follow_col).unwrap();
 
@@ -1679,9 +1742,9 @@ fn cli_reads_workspace_cookie_settings_persists_when_opted_in_and_redacts() {
     let mut session_col = Collection::new("Cookie Flow");
     let login = Request::new("Cookie Login", HttpMethod::Post, "{{baseUrl}}/cookie-login");
     let mut check = Request::new("Cookie Me", HttpMethod::Get, "{{baseUrl}}/cookie-me");
-    check
-        .scripts
-        .push_post_response("pm.test('cookie auth 200', () => pm.expect(pm.response.code).to.eql(200));");
+    check.scripts.push_post_response(
+        "pm.test('cookie auth 200', () => pm.expect(pm.response.code).to.eql(200));",
+    );
     session_col.items.push(Item::Request(login));
     session_col.items.push(Item::Request(check.clone()));
     workspace.workspace.save_collection(session_col).unwrap();
@@ -1750,7 +1813,12 @@ fn cli_reads_workspace_cookie_settings_persists_when_opted_in_and_redacts() {
         "Dev",
         &["--report", "json"],
     ));
-    assert_eq!(exit_code(&followup), 0, "stderr:\n{}", stderr_text(&followup));
+    assert_eq!(
+        exit_code(&followup),
+        0,
+        "stderr:\n{}",
+        stderr_text(&followup)
+    );
     let json = parse_json_stdout(&followup);
     assert_eq!(json["requests"][0]["http_status"], 200);
 }
@@ -1770,8 +1838,9 @@ fn cli_proxy_override_workspace_proxy_and_password_redaction() {
 
     let mut col = Collection::new("Proxy Test");
     let mut req = Request::new("Via Proxy", HttpMethod::Get, "{{baseUrl}}/via-proxy");
-    req.scripts
-        .push_post_response("pm.test('proxied ok', () => pm.expect(pm.response.json().proxied).to.eql(true));");
+    req.scripts.push_post_response(
+        "pm.test('proxied ok', () => pm.expect(pm.response.json().proxied).to.eql(true));",
+    );
     col.items.push(Item::Request(req));
     workspace.workspace.save_collection(col).unwrap();
 
@@ -1793,8 +1862,14 @@ fn cli_proxy_override_workspace_proxy_and_password_redaction() {
     );
     let stdout = stdout_text(&output);
     let stderr = stderr_text(&output);
-    assert!(!stdout.contains("CLI_PROXY_SECRET_777"), "stdout:\n{stdout}");
-    assert!(!stderr.contains("CLI_PROXY_SECRET_777"), "stderr:\n{stderr}");
+    assert!(
+        !stdout.contains("CLI_PROXY_SECRET_777"),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        !stderr.contains("CLI_PROXY_SECRET_777"),
+        "stderr:\n{stderr}"
+    );
     for entry in fs::read_dir(workspace.dir.join("history")).unwrap() {
         let content = fs::read_to_string(entry.unwrap().path()).unwrap();
         assert!(

@@ -74,7 +74,10 @@ impl Default for CurlExportOptions {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum DataPiece {
     Raw(String),
-    UrlEncoded { name: Option<String>, content: String },
+    UrlEncoded {
+        name: Option<String>,
+        content: String,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -285,7 +288,10 @@ fn lex(input: &str, warnings: &mut Vec<CurlWarning>) -> Vec<String> {
                 if chars.peek() == Some(&'&') {
                     chars.next();
                     flush(&mut tokens, &mut current, &mut in_token);
-                    warnings.push(CurlWarning::new("&&", "包含 Shell 命令连接符 &&，无法等价表示"));
+                    warnings.push(CurlWarning::new(
+                        "&&",
+                        "包含 Shell 命令连接符 &&，无法等价表示",
+                    ));
                 } else {
                     // Keep a single `&` inside the current token: unquoted URLs
                     // with query strings are common in pasted cURL commands.
@@ -472,12 +478,12 @@ impl Parser {
             }
             None => {
                 if raw.ends_with(';') {
+                    self.warn("-H/--header", format!("无法等价表示的空请求头语法: {raw}"));
+                } else {
                     self.warn(
                         "-H/--header",
-                        format!("无法等价表示的空请求头语法: {raw}"),
+                        format!("无法解析的请求头（缺少冒号）: {raw}"),
                     );
-                } else {
-                    self.warn("-H/--header", format!("无法解析的请求头（缺少冒号）: {raw}"));
                 }
             }
         }
@@ -664,8 +670,14 @@ impl Parser {
             "--get" => self.get = true,
             "--head" => self.head = true,
             // Response-display-only flags: they never change the outgoing request.
-            "--silent" | "--show-error" | "--verbose" | "--include"
-            | "--no-progress-meter" | "--progress-bar" | "--fail" | "--fail-with-body"
+            "--silent"
+            | "--show-error"
+            | "--verbose"
+            | "--include"
+            | "--no-progress-meter"
+            | "--progress-bar"
+            | "--fail"
+            | "--fail-with-body"
             | "--globoff" => {}
             other => self.warn(
                 other,
@@ -798,10 +810,7 @@ impl Parser {
             HttpMethod::Head
         } else if self.get && !self.saw_form {
             HttpMethod::Get
-        } else if !self.forms.is_empty()
-            || !self.data.is_empty()
-            || self.saw_form
-            || self.saw_data
+        } else if !self.forms.is_empty() || !self.data.is_empty() || self.saw_form || self.saw_data
         {
             HttpMethod::Post
         } else {
@@ -1029,9 +1038,7 @@ pub fn parse_curl(command: &str) -> Result<CurlImport> {
                         Some(rest)
                     } else {
                         let Some(next) = tokens.get(index) else {
-                            return Err(KitepostError::input(format!(
-                                "选项 -{c} 缺少参数值"
-                            )));
+                            return Err(KitepostError::input(format!("选项 -{c} 缺少参数值")));
                         };
                         index += 1;
                         Some(next.clone())
@@ -1233,10 +1240,7 @@ pub fn export_curl_with_context(
 
     match &sanitized.body {
         RequestBody::None => {}
-        RequestBody::Raw {
-            content_type,
-            text,
-        } => {
+        RequestBody::Raw { content_type, text } => {
             // curl's own default for data flags is
             // application/x-www-form-urlencoded; only emit an explicit header
             // for non-default content types.

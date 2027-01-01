@@ -43,11 +43,11 @@ use std::path::Path;
 use serde_json::Value;
 
 use crate::error::{ErrorKind, KitepostError, Result};
-use crate::script::ScriptFailure;
 use crate::redact::Redactor;
 use crate::runner::{
-    redact_assertion, classify_failure_kinds, RequestResult, RequestStatus, RunReport, RunSummary,
+    classify_failure_kinds, redact_assertion, RequestResult, RequestStatus, RunReport, RunSummary,
 };
+use crate::script::ScriptFailure;
 
 /// Output format of a report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -217,10 +217,7 @@ fn value_to_text(value: &Value, redactor: &Redactor) -> String {
     serde_json::to_string(&redacted).unwrap_or_else(|_| redacted.to_string())
 }
 
-fn assertion_to_line(
-    assertion: &crate::script::AssertionResult,
-    redactor: &Redactor,
-) -> String {
+fn assertion_to_line(assertion: &crate::script::AssertionResult, redactor: &Redactor) -> String {
     let assertion = redact_assertion(assertion, redactor);
     if assertion.passed {
         format!("[通过] {}", assertion.name)

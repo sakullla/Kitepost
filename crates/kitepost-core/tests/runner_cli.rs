@@ -276,9 +276,7 @@ fn demo_collection(expected_id: i64) -> Collection {
     let mut collection = Collection::new("Demo API");
 
     let mut login = Request::new("Login", HttpMethod::Post, "{{baseUrl}}/login");
-    login
-        .headers
-        .push(Param::new("X-Client", "{{client}}"));
+    login.headers.push(Param::new("X-Client", "{{client}}"));
     login
         .headers
         .push(Param::new("Content-Type", "application/json"));
@@ -348,13 +346,8 @@ async fn acceptance_login_then_me_passes_with_run_scoped_variables() {
     let collection = demo_collection(7);
     let environment = demo_environment(&server.base_url());
 
-    let plan = plan_run(
-        &collection,
-        None,
-        Some(&environment),
-        RunConfig::default(),
-    )
-    .expect("plan run");
+    let plan =
+        plan_run(&collection, None, Some(&environment), RunConfig::default()).expect("plan run");
     assert_eq!(plan.request_count(), 2);
     let report = run_batch(&plan, None).await;
 
@@ -379,7 +372,10 @@ async fn acceptance_login_then_me_passes_with_run_scoped_variables() {
     assert_eq!(requests[1].status, RequestStatus::Passed);
     assert_eq!(requests[1].http_status, Some(200));
     assert_eq!(requests[1].assertions.len(), 2);
-    assert!(requests[1].assertions.iter().all(|assertion| assertion.passed));
+    assert!(requests[1]
+        .assertions
+        .iter()
+        .all(|assertion| assertion.passed));
     assert_eq!(requests[1].assertions[0].name, "status 200");
     assert_eq!(requests[1].assertions[1].name, "id matches expected");
     assert!(requests[1].response.is_some());
@@ -404,7 +400,10 @@ async fn acceptance_login_then_me_passes_with_run_scoped_variables() {
     // Reports: text and JSON include the stats and can locate each request and
     // assertion. Response bodies are not serialized into the report.
     let text = render_text(&report);
-    assert!(text.contains("请求: 共 2（通过 2，失败 0，取消 0，未执行 0；已发送 2）"), "{text}");
+    assert!(
+        text.contains("请求: 共 2（通过 2，失败 0，取消 0，未执行 0；已发送 2）"),
+        "{text}"
+    );
     assert!(text.contains("断言: 共 2（通过 2，失败 0）"), "{text}");
     assert!(text.contains("退出码: 0（全部通过）"), "{text}");
     assert!(text.contains("Demo API / Login"), "{text}");
@@ -432,10 +431,7 @@ async fn acceptance_login_then_me_passes_with_run_scoped_variables() {
     let temp = TempDir::new().unwrap();
     let report_path = temp.path().join("reports/run.json");
     write_report_file(&report_path, &json_text).expect("write report file");
-    assert_eq!(
-        std::fs::read_to_string(&report_path).unwrap(),
-        json_text
-    );
+    assert_eq!(std::fs::read_to_string(&report_path).unwrap(), json_text);
 
     // Run-local variables / environment mutations do not leak out of the run:
     // a fresh single request using `{{client}}` fails with a missing variable.
@@ -469,9 +465,7 @@ async fn acceptance_login_then_me_passes_with_run_scoped_variables() {
     assert_eq!(recorded_count, 2);
     let reopened = all_tests_workspace(workspace_dir.path());
     assert_eq!(reopened.history().len(), 2);
-    let persisted_env = reopened
-        .environment_by_name("Dev")
-        .expect("persisted env");
+    let persisted_env = reopened.environment_by_name("Dev").expect("persisted env");
     assert_eq!(persisted_env.variables[1].value, "");
     // Response tokens / sensitive values never reach history files.
     assert!(scan_dir_for(workspace_dir.path(), "demo-token").is_empty());
@@ -533,9 +527,7 @@ async fn unsupported_pre_request_script_blocks_login_and_maps_to_exit_2() {
     let server = TestServer::start().await;
     let mut collection = demo_collection(7);
     if let Item::Request(login) = &mut collection.items[0] {
-        login
-            .scripts
-            .set_pre_request("pm.unsupportedExample();");
+        login.scripts.set_pre_request("pm.unsupportedExample();");
     }
     let environment = demo_environment(&server.base_url());
     let plan = plan_run(&collection, None, Some(&environment), RunConfig::default()).unwrap();
@@ -691,7 +683,11 @@ async fn stop_cancels_inflight_request_and_marks_remaining_not_executed() {
     while std::time::Instant::now() < deadline && server.recorded().is_empty() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert_eq!(server.recorded().len(), 1, "slow request should be in flight");
+    assert_eq!(
+        server.recorded().len(),
+        1,
+        "slow request should be in flight"
+    );
     assert_eq!(event_handle.progress().processed, 0);
 
     event_handle.stop();
@@ -766,14 +762,22 @@ async fn curl_import_runs_against_echo_and_export_reimport_reruns_equivalently()
     let environment = Environment::new("None");
     let plan = plan_run(&collection, None, Some(&environment), RunConfig::default()).unwrap();
     let report = run_batch(&plan, None).await;
-    assert_eq!(report.requests[0].status, RequestStatus::Passed, "{:?}", report.requests[0]);
+    assert_eq!(
+        report.requests[0].status,
+        RequestStatus::Passed,
+        "{:?}",
+        report.requests[0]
+    );
     assert_eq!(report.summary.assertions_total, 0);
     let response = report.requests[0].response.as_ref().expect("echo response");
     let echo: Value = response.json().expect("echo json");
 
     assert_eq!(echo["method"], "POST");
     assert_eq!(echo["path"], "/echo");
-    assert_eq!(query_param(echo["query"].as_str().unwrap(), "a").as_deref(), Some("1"));
+    assert_eq!(
+        query_param(echo["query"].as_str().unwrap(), "a").as_deref(),
+        Some("1")
+    );
     assert_eq!(
         query_param(echo["query"].as_str().unwrap(), "b").as_deref(),
         Some("two words")
@@ -876,9 +880,7 @@ async fn runtime_secret_is_injected_and_redacted_from_reports_and_history() {
 
     let mut collection = Collection::new("Secret Demo");
     let mut request = Request::new("Secure", HttpMethod::Get, "{{baseUrl}}/secure");
-    request
-        .headers
-        .push(Param::new("X-Api-Key", "{{apiKey}}"));
+    request.headers.push(Param::new("X-Api-Key", "{{apiKey}}"));
     request.scripts.push_post_response(
         "pm.test('uses injected secret', function () { pm.response.to.have.status(200); });\npm.test('secret mismatch', function () { pm.expect(pm.environment.get('apiKey')).to.eql('expected-other'); });",
     );
@@ -895,9 +897,7 @@ async fn runtime_secret_is_injected_and_redacted_from_reports_and_history() {
     let workspace_dir = TempDir::new().unwrap();
     let mut workspace = all_tests_workspace(workspace_dir.path());
     workspace.save_collection(collection.clone()).unwrap();
-    workspace
-        .save_environment(environment.clone())
-        .unwrap();
+    workspace.save_environment(environment.clone()).unwrap();
 
     let config = RunConfig::default().with_runtime_secret("apiKey", secret_value);
     let plan = plan_run(&collection, None, Some(&environment), config).unwrap();
@@ -930,7 +930,10 @@ async fn runtime_secret_is_injected_and_redacted_from_reports_and_history() {
     let json_text = render_json(&report).unwrap();
     assert!(!json_text.contains(secret_value), "{json_text}");
     assert!(!json_text.contains(old_secret), "{json_text}");
-    assert!(json_text.contains(kitepost_core::REDACTED_PLACEHOLDER), "{json_text}");
+    assert!(
+        json_text.contains(kitepost_core::REDACTED_PLACEHOLDER),
+        "{json_text}"
+    );
     let json_value: Value = serde_json::from_str(&json_text).unwrap();
     assert_eq!(
         json_value["requests"][0]["assertions"][1]["actual"],
@@ -954,7 +957,10 @@ async fn runtime_secret_is_injected_and_redacted_from_reports_and_history() {
     assert_eq!(reopened.history().len(), 1);
     // Environment file still holds the original saved value (runner never
     // persists runtime-injected secrets or script environment mutations).
-    assert_eq!(reopened.environment_by_name("Dev").unwrap().variables[1].value, old_secret);
+    assert_eq!(
+        reopened.environment_by_name("Dev").unwrap().variables[1].value,
+        old_secret
+    );
 }
 
 #[tokio::test]
@@ -987,7 +993,13 @@ async fn folder_filter_selects_saved_order_and_single_pipeline_helpers() {
         .collect();
     assert_eq!(all_names, vec!["Root", "A1", "B1", "C1"]);
 
-    let auth = plan_run(&collection, Some("Auth"), Some(&environment), RunConfig::default()).unwrap();
+    let auth = plan_run(
+        &collection,
+        Some("Auth"),
+        Some(&environment),
+        RunConfig::default(),
+    )
+    .unwrap();
     let auth_names: Vec<&str> = auth
         .requests
         .iter()
@@ -1037,7 +1049,9 @@ async fn folder_filter_selects_saved_order_and_single_pipeline_helpers() {
     // An empty folder is rejected as invalid input rather than silently
     // reporting success for zero requests.
     let mut empty_collection = Collection::new("Empty");
-    empty_collection.items.push(Item::Folder(Folder::new("Nothing")));
+    empty_collection
+        .items
+        .push(Item::Folder(Folder::new("Nothing")));
     let empty_err = plan_run(
         &empty_collection,
         Some("Nothing"),
@@ -1055,13 +1069,12 @@ async fn environment_switch_uses_only_selected_environment_and_keeps_templates()
 
     let mut collection = Collection::new("Env Demo");
     let mut request = Request::new("Whoami", HttpMethod::Get, "{{baseUrl}}/echo");
-    request
-        .headers
-        .push(Param::new("X-Token", "{{apiKey}}"));
+    request.headers.push(Param::new("X-Token", "{{apiKey}}"));
     collection.items.push(Item::Request(request));
 
     let mut dev = Environment::new("Dev");
-    dev.variables.push(Variable::new("baseUrl", dev_server.base_url()));
+    dev.variables
+        .push(Variable::new("baseUrl", dev_server.base_url()));
     dev.variables
         .push(Variable::new("apiKey", "dev-secret-A").secret());
     let mut test = Environment::new("Test");
@@ -1113,9 +1126,9 @@ async fn post_response_script_failure_keeps_response_and_assertions_but_fails_re
     request.auth = Auth::Bearer {
         token: "demo-token".to_string(),
     };
-    request
-        .scripts
-        .push_post_response("pm.test('kept assertion', function () { pm.response.to.have.status(200); });");
+    request.scripts.push_post_response(
+        "pm.test('kept assertion', function () { pm.response.to.have.status(200); });",
+    );
     request
         .scripts
         .push_post_response("throw new Error('post-boom');");
@@ -1131,7 +1144,10 @@ async fn post_response_script_failure_keeps_response_and_assertions_but_fails_re
     assert_eq!(result.status, RequestStatus::Failed);
     assert_eq!(result.http_status, Some(200));
     assert!(result.request_sent);
-    let response = result.response.as_ref().expect("response kept on post failure");
+    let response = result
+        .response
+        .as_ref()
+        .expect("response kept on post failure");
     assert!(response.text().contains("\"id\":7"), "{}", response.text());
     assert_eq!(result.assertions.len(), 1);
     assert!(result.assertions[0].passed);
@@ -1152,10 +1168,7 @@ async fn post_response_script_failure_keeps_response_and_assertions_but_fails_re
     assert_eq!(json_value["exit_code"], 2);
     assert_eq!(json_value["requests"][0]["status"], "failed");
     assert_eq!(json_value["requests"][0]["http_status"], 200);
-    assert_eq!(
-        json_value["requests"][0]["assertions"][0]["passed"],
-        true
-    );
+    assert_eq!(json_value["requests"][0]["assertions"][0]["passed"], true);
     assert_eq!(
         json_value["requests"][0]["script_errors"][0]["stage"],
         "post-response"
@@ -1167,7 +1180,10 @@ async fn post_response_script_failure_keeps_response_and_assertions_but_fails_re
 fn report_format_and_exit_code_helpers_are_stable() {
     assert_eq!(ReportFormat::parse("text").unwrap(), ReportFormat::Text);
     assert_eq!(ReportFormat::parse(" JSON ").unwrap(), ReportFormat::Json);
-    assert_eq!(ReportFormat::parse("xml").unwrap_err().kind, ErrorKind::Input);
+    assert_eq!(
+        ReportFormat::parse("xml").unwrap_err().kind,
+        ErrorKind::Input
+    );
 
     assert_eq!(ExitCode::from_i32(0), Some(ExitCode::Success));
     assert_eq!(ExitCode::from_i32(5), Some(ExitCode::MissingVariable));
@@ -1221,7 +1237,10 @@ fn report_format_and_exit_code_helpers_are_stable() {
     let mut assertion_fail = base(RequestStatus::Failed);
     assertion_fail.assertions = vec![kitepost_core::script::AssertionResult::failed("a", "m")];
     let missing_and_assert = make(vec![missing.clone(), assertion_fail.clone()]);
-    assert_eq!(classify_exit(&missing_and_assert), ExitCode::MissingVariable);
+    assert_eq!(
+        classify_exit(&missing_and_assert),
+        ExitCode::MissingVariable
+    );
 
     let mut send_fail = base(RequestStatus::Failed);
     send_fail.error = Some(kitepost_core::KitepostError::new(
@@ -1232,15 +1251,17 @@ fn report_format_and_exit_code_helpers_are_stable() {
     assert_eq!(classify_exit(&send_and_missing), ExitCode::RequestFailed);
 
     let mut script_fail = base(RequestStatus::Failed);
-    script_fail.script_errors.push(kitepost_core::script::ScriptFailure {
-        kind: ScriptFailureKind::Exception,
-        message: "boom".into(),
-        path: "C / r".into(),
-        stage: ScriptStage::PostResponse,
-        call: None,
-        script_index: 0,
-        script_label: None,
-    });
+    script_fail
+        .script_errors
+        .push(kitepost_core::script::ScriptFailure {
+            kind: ScriptFailureKind::Exception,
+            message: "boom".into(),
+            path: "C / r".into(),
+            stage: ScriptStage::PostResponse,
+            call: None,
+            script_index: 0,
+            script_label: None,
+        });
     let script_and_send = make(vec![send_fail, script_fail]);
     assert_eq!(classify_exit(&script_and_send), ExitCode::ScriptFailure);
 }

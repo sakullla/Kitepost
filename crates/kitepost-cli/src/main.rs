@@ -15,7 +15,9 @@ use kitepost_core::http::validate_proxy_config;
 use kitepost_core::model::{ProxyConfig, ProxyMode, Settings};
 use kitepost_core::redact::Redactor;
 use kitepost_core::report::{classify_exit, render, write_report_file, ExitCode, ReportFormat};
-use kitepost_core::runner::{plan_run, record_run_history, run_batch_blocking_interruptible, RunConfig};
+use kitepost_core::runner::{
+    plan_run, record_run_history, run_batch_blocking_interruptible, RunConfig,
+};
 use kitepost_core::store::Workspace;
 use kitepost_core::{KitepostError, VERSION};
 
@@ -246,8 +248,13 @@ fn load_secret_file(path: &PathBuf) -> std::result::Result<Vec<(String, String)>
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let (name, value) = parse_secret_assignment(line)
-            .map_err(|error| format!("secret 文件 {} 第 {} 行: {error}", path.display(), line_index + 1))?;
+        let (name, value) = parse_secret_assignment(line).map_err(|error| {
+            format!(
+                "secret 文件 {} 第 {} 行: {error}",
+                path.display(),
+                line_index + 1
+            )
+        })?;
         entries.push((name, value));
     }
     Ok(entries)
@@ -459,11 +466,11 @@ fn print_usage() {
 }
 
 fn print_help() {
-    println!(
-        "kitepost {VERSION} — 免登录、本地优先的 HTTP 测试 CLI\n"
-    );
+    println!("kitepost {VERSION} — 免登录、本地优先的 HTTP 测试 CLI\n");
     println!("用法:");
-    println!("  kitepost run --workspace <dir> --collection <id|name> --environment <id|name> [选项]");
+    println!(
+        "  kitepost run --workspace <dir> --collection <id|name> --environment <id|name> [选项]"
+    );
     println!("  kitepost --help | --version");
     println!();
     println!("选项:");
@@ -489,7 +496,9 @@ fn print_help() {
     println!("  4  输入无效（参数/工作区/集合/环境/报告写入）");
     println!("  5  缺少必需变量或请求前置校验阻止发送");
     println!();
-    println!("运行时注入的 --secret 值与代理密码不会写入工作区文件；报告、终端输出与历史均经过脱敏。");
+    println!(
+        "运行时注入的 --secret 值与代理密码不会写入工作区文件；报告、终端输出与历史均经过脱敏。"
+    );
 }
 
 #[cfg(test)]

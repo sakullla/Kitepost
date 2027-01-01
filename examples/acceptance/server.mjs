@@ -8,6 +8,12 @@
 //   POST /login              -> requires `X-Client: web`, returns {"token":...}
 //   GET  /me                 -> requires `Authorization: Bearer <token>`, returns {"id":7,...}
 //   GET  /secure             -> requires matching `X-Api-Key`, returns {"ok":true}
+//   GET  /redirect/1         -> 302 with Location: /redirect/final
+//   GET  /redirect/final     -> 200 {"reached":"final","ok":true}
+//   POST /cookie/login       -> 200 with Set-Cookie: sid=<expectedCookie>; Path=/; HttpOnly
+//   GET  /cookie/whoami      -> requires `Cookie` containing sid=<expectedCookie>, returns 200 or 401
+//   POST /binary-echo        -> echoes content_type, byte_length, sha256, and base64 of raw bytes
+//   GET  /binary-sample      -> 200 raw 1x1 PNG bytes (`image/png`)
 //   ANY  /echo               -> echoes method, path, query, headers and body
 //   GET  /error/401          -> 401 JSON error body
 //   GET  /error/500          -> 500 JSON error body
@@ -22,15 +28,22 @@
 //
 // The first stdout line is `KITEPOST_ACCEPTANCE_SERVER_READY {json}`.
 
+import crypto from "node:crypto";
 import http from "node:http";
 import process from "node:process";
 import { URL } from "node:url";
 
 const DEFAULT_TOKEN = "demo-token";
 const DEFAULT_SECRET = "acceptance-runtime-secret-7f8e9d";
+const DEFAULT_COOKIE = "acceptance-session-cookie-9c8b7a";
 const DEFAULT_HOST = "127.0.0.1";
 const DEFAULT_PORT = 8787;
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
+// Valid 1x1 transparent PNG bytes for binary preview/download acceptance checks.
+const SAMPLE_PNG_BYTES = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+  "base64",
+);
 
 function headerValue(rawHeaders, name) {
   const wanted = name.toLowerCase();
@@ -62,7 +75,7 @@ function sendJson(res, status, payload, extraHeaders = {}) {
   res.end(body);
 }
 
-function readBody(req) {
+function readBodyBuffer(req) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let total = 0;
@@ -75,14 +88,29 @@ function readBody(req) {
       }
       chunks.push(chunk);
     });
-    req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+    req.on("end", () => resolve(Buffer.concat(chunks)));
     req.on("error", reject);
   });
+}
+
+function parseCookies(cookieHeader) {
+  const cookies = new Map();
+  for (const part of String(cookieHeader || "").split(";")) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const eq = trimmed.indexOf("=");
+    if (eq <= 0) continue;
+    const key = trimmed.slice(0, eq).trim();
+    const value = trimmed.slice(eq + 1).trim();
+    cookies.set(key, value);
+  }
+  return cookies;
 }
 
 export function createAcceptanceServer(options = {}) {
   const expectedToken = options.expectedToken ?? DEFAULT_TOKEN;
   const expectedSecret = options.expectedSecret ?? DEFAULT_SECRET;
+  const expectedCookie = options.expectedCookie ?? DEFAULT_COOKIE;
   const recorded = [];
   let closing = null;
 
@@ -104,7 +132,8 @@ export function createAcceptanceServer(options = {}) {
     const query = parsed.search ? parsed.search.slice(1) : "";
     const rawHeaders = req.rawHeaders ?? [];
     const headers = headerPairs(rawHeaders);
-    const body = await readBody(req);
+    const bodyBuffer = await readBodyBuffer(req);
+    const body = bodyBuffer.toString("utf8");
 
     // Internal helpers are not part of the recorded application traffic.
     if (path === "/health" && method === "GET") {
@@ -133,6 +162,8 @@ export function createAcceptanceServer(options = {}) {
       query,
       headers,
       body,
+      body_base64: bodyBuffer.toString("base64"),
+      body_bytes: bodyBuffer.length,
       received_at_ms: Date.now(),
     };
     recorded.push(record);
@@ -161,6 +192,58 @@ export function createAcceptanceServer(options = {}) {
       } else {
         sendJson(res, 403, { error: "forbidden" });
       }
+      return;
+    }
+
+    if (path === "/redirect/1" && method === "GET") {
+      sendJson(res, 302, { redirected: true, to: "/redirect/final" }, { Location: "/redirect/final" });
+      return;
+    }
+
+    if (path === "/redirect/final" && method === "GET") {
+      sendJson(res, 200, { reached: "final", ok: true });
+      return;
+    }
+
+    if (path === "/cookie/login" && method === "POST") {
+      sendJson(
+        res,
+        200,
+        { logged_in: true },
+        { "Set-Cookie": `sid=${expectedCookie}; Path=/; HttpOnly` },
+      );
+      return;
+    }
+
+    if (path === "/cookie/whoami" && method === "GET") {
+      const cookies = parseCookies(headerValue(rawHeaders, "cookie"));
+      if (cookies.get("sid") === expectedCookie) {
+        sendJson(res, 200, { authenticated: true, via: "cookie" });
+      } else {
+        sendJson(res, 401, { error: "missing or invalid session cookie" });
+      }
+      return;
+    }
+
+    if (path === "/binary-echo" && method === "POST") {
+      const sha256 = crypto.createHash("sha256").update(bodyBuffer).digest("hex");
+      sendJson(res, 200, {
+        method,
+        content_type: headerValue(rawHeaders, "content-type"),
+        byte_length: bodyBuffer.length,
+        sha256,
+        base64: bodyBuffer.toString("base64"),
+      });
+      return;
+    }
+
+    if (path === "/binary-sample" && method === "GET") {
+      res.writeHead(200, {
+        "Content-Type": "image/png",
+        "Content-Length": SAMPLE_PNG_BYTES.length,
+        Connection: "close",
+      });
+      res.end(SAMPLE_PNG_BYTES);
       return;
     }
 
@@ -219,6 +302,7 @@ export function createAcceptanceServer(options = {}) {
     recorded,
     expectedToken,
     expectedSecret,
+    expectedCookie,
     reset() {
       recorded.length = 0;
     },
@@ -258,6 +342,7 @@ function parseCliArgs(argv) {
     port: DEFAULT_PORT,
     expectedToken: DEFAULT_TOKEN,
     expectedSecret: process.env.KITEPOST_ACCEPTANCE_SECRET || DEFAULT_SECRET,
+    expectedCookie: process.env.KITEPOST_ACCEPTANCE_COOKIE || DEFAULT_COOKIE,
   };
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
@@ -279,10 +364,12 @@ function parseCliArgs(argv) {
       options.expectedToken = readValue();
     } else if (arg === "--expected-secret") {
       options.expectedSecret = readValue();
+    } else if (arg === "--expected-cookie") {
+      options.expectedCookie = readValue();
     } else if (arg === "--help" || arg === "-h") {
       process.stdout.write(
         "usage: node examples/acceptance/server.mjs [--host 127.0.0.1] [--port 8787] " +
-          "[--expected-token demo-token] [--expected-secret <value>]\n",
+          "[--expected-token demo-token] [--expected-secret <value>] [--expected-cookie <value>]\n",
       );
       process.exit(0);
     } else {

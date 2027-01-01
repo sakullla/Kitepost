@@ -1132,12 +1132,7 @@ fn scan_body(value: Option<&Value>, base: &str, source: &str, out: &mut Vec<Unkn
     }
 }
 
-fn scan_proxy(
-    value: Option<&Value>,
-    base: &str,
-    source: &str,
-    out: &mut Vec<UnknownFieldWarning>,
-) {
+fn scan_proxy(value: Option<&Value>, base: &str, source: &str, out: &mut Vec<UnknownFieldWarning>) {
     if let Some(Value::Object(object)) = value {
         scan_known(object, PROXY_CONFIG_FIELDS, base, source, out);
     }

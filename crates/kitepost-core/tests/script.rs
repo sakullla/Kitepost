@@ -3,9 +3,7 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use kitepost_core::model::{
-    Collection, Folder, HttpMethod, Item, Request, ScriptStage, Variable,
-};
+use kitepost_core::model::{Collection, Folder, HttpMethod, Item, Request, ScriptStage, Variable};
 use kitepost_core::script::{
     collect_scripts_in_order, run_post_response_scripts, run_pre_request_scripts, run_script,
     run_scripts, ScriptConfig, ScriptContext, ScriptFailureKind, ScriptResponse, ScriptVariables,
@@ -110,7 +108,11 @@ fn sandbox_exposes_only_ecmascript_and_pm_and_blocks_host_access() {
     let failure = result.failure.expect("require 必须失败");
     assert_eq!(failure.kind, ScriptFailureKind::Exception);
     assert!(failure.message.to_ascii_lowercase().contains("require"));
-    assert!(!failure.message.contains(&cwd), "leaked cwd: {}", failure.message);
+    assert!(
+        !failure.message.contains(&cwd),
+        "leaked cwd: {}",
+        failure.message
+    );
     assert_eq!(failure.path, "Collection / Sandbox / Require");
     assert_eq!(failure.stage, ScriptStage::PreRequest);
     assert!(!context.request_should_send);
@@ -135,11 +137,7 @@ fn pm_variable_scopes_support_get_set_unset_and_precedence() {
     let config = ScriptConfig::default();
     let mut context = ScriptContext::with_variables(
         maps(&[("name", "local"), ("localOnly", "L")]),
-        maps(&[
-            ("name", "env"),
-            ("envOnly", "E"),
-            ("token", "old-token"),
-        ]),
+        maps(&[("name", "env"), ("envOnly", "E"), ("token", "old-token")]),
         maps(&[("name", "coll"), ("collOnly", "C")]),
     );
 
@@ -182,7 +180,11 @@ fn pm_variable_scopes_support_get_set_unset_and_precedence() {
     );
     assert_eq!(context.get_variable("name"), Some("local"));
     assert_eq!(
-        context.variables.environment.get("token").map(String::as_str),
+        context
+            .variables
+            .environment
+            .get("token")
+            .map(String::as_str),
         Some("new-token")
     );
 
@@ -190,11 +192,7 @@ fn pm_variable_scopes_support_get_set_unset_and_precedence() {
     // a fresh run that only inherits environment/collection values.
     let env_after = context.variables.environment.clone();
     let coll_after = context.variables.collection_variables.clone();
-    let mut next_round = ScriptContext::with_variables(
-        BTreeMap::new(),
-        env_after,
-        coll_after,
-    );
+    let mut next_round = ScriptContext::with_variables(BTreeMap::new(), env_after, coll_after);
     let check = r#"
         pm.test("next round isolation", () => {
             pm.expect(pm.variables.get("localKey")).to.eql(undefined);
@@ -211,7 +209,11 @@ fn pm_variable_scopes_support_get_set_unset_and_precedence() {
         Some("new-token")
     );
     assert_eq!(
-        next_round.variables.environment.get("token").map(String::as_str),
+        next_round
+            .variables
+            .environment
+            .get("token")
+            .map(String::as_str),
         Some("new-token")
     );
 }
@@ -244,7 +246,11 @@ fn local_variables_persist_across_same_round_requests_but_not_next_round() {
     assert!(second.failure.is_none(), "failure: {:?}", second.failure);
     assert!(second.passed, "assertions: {:?}", second.assertions);
     assert_eq!(
-        run_context.variables.local.get("client").map(String::as_str),
+        run_context
+            .variables
+            .local
+            .get("client")
+            .map(String::as_str),
         Some("acme-client")
     );
 
@@ -285,7 +291,8 @@ fn model_variable_loading_skips_disabled_and_respects_secret_flag() {
             pm.expect(pm.collectionVariables.get("api")).to.eql("v1");
         });
     "#;
-    let result = run_pre_request_scripts(&[script], &mut context, "C / R", &ScriptConfig::default());
+    let result =
+        run_pre_request_scripts(&[script], &mut context, "C / R", &ScriptConfig::default());
     assert!(result.failure.is_none(), "failure: {:?}", result.failure);
     assert!(result.passed, "assertions: {:?}", result.assertions);
 }
@@ -293,8 +300,10 @@ fn model_variable_loading_skips_disabled_and_respects_secret_flag() {
 #[test]
 fn pm_response_api_reads_status_json_text_and_headers() {
     let config = ScriptConfig::default();
-    let mut context = ScriptContext::new()
-        .with_response(json_response(201, r#"{"id":7,"token":"demo-token","user":{"name":"Ada"}}"#));
+    let mut context = ScriptContext::new().with_response(json_response(
+        201,
+        r#"{"id":7,"token":"demo-token","user":{"name":"Ada"}}"#,
+    ));
 
     let script = r#"
         pm.test("response", () => {
@@ -314,7 +323,11 @@ fn pm_response_api_reads_status_json_text_and_headers() {
     assert!(result.failure.is_none(), "failure: {:?}", result.failure);
     assert!(result.passed, "assertions: {:?}", result.assertions);
     assert_eq!(
-        context.variables.environment.get("token").map(String::as_str),
+        context
+            .variables
+            .environment
+            .get("token")
+            .map(String::as_str),
         Some("demo-token")
     );
     assert!(context.response.is_some());
@@ -323,8 +336,7 @@ fn pm_response_api_reads_status_json_text_and_headers() {
 #[test]
 fn assertions_record_pass_fail_with_expected_actual_diff_and_continue() {
     let config = ScriptConfig::default();
-    let mut context = ScriptContext::new()
-        .with_response(json_response(200, r#"{"id":7}"#));
+    let mut context = ScriptContext::new().with_response(json_response(200, r#"{"id":7}"#));
 
     let script = r#"
         pm.test("状态码", () => {
@@ -368,11 +380,17 @@ fn assertions_record_pass_fail_with_expected_actual_diff_and_continue() {
     let failed = assertion(&result, "ID 错误");
     assert_eq!(failed.expected, Some(serde_json::json!(8)));
     assert_eq!(failed.actual, Some(serde_json::json!(7)));
-    let diff = failed.diff.as_deref().expect("eql failure must include diff");
+    let diff = failed
+        .diff
+        .as_deref()
+        .expect("eql failure must include diff");
     assert!(diff.contains("expected 8"), "diff: {diff}");
     assert!(diff.contains("actual 7"), "diff: {diff}");
     let message = failed.message.as_deref().unwrap_or("");
-    assert!(message.contains("8") && message.contains("7"), "message: {message}");
+    assert!(
+        message.contains("8") && message.contains("7"),
+        "message: {message}"
+    );
 
     let nested = assertion(&result, "嵌套差异");
     assert_eq!(
@@ -409,7 +427,10 @@ fn status_assertion_failure_reports_expected_and_actual() {
     assert!(diff.contains("expected 200"), "diff: {diff}");
     assert!(diff.contains("actual 500"), "diff: {diff}");
     let message = item.message.as_deref().unwrap_or("");
-    assert!(message.contains("200") && message.contains("500"), "message: {message}");
+    assert!(
+        message.contains("200") && message.contains("500"),
+        "message: {message}"
+    );
 }
 
 #[test]
@@ -444,10 +465,16 @@ fn unsupported_pm_access_returns_structured_error_with_path_stage_and_call() {
 
     // Nested pm members/chains report their full call name too.
     for (script, expected_call) in [
-        ("pm.environment.missingMethod();", "pm.environment.missingMethod"),
+        (
+            "pm.environment.missingMethod();",
+            "pm.environment.missingMethod",
+        ),
         ("pm.unsupportedMember;", "pm.unsupportedMember"),
         ("pm.expect(1).to.equal(1);", "pm.expect.to.equal"),
-        ("pm.response.to.have.header('x');", "pm.response.to.have.header"),
+        (
+            "pm.response.to.have.header('x');",
+            "pm.response.to.have.header",
+        ),
         ("pm.sendRequest('http://localhost');", "pm.sendRequest"),
     ] {
         let mut ctx = ScriptContext::new().with_response(json_response(200, "{}"));
@@ -472,7 +499,9 @@ fn unsupported_call_inside_pm_test_is_a_script_failure_not_assertion() {
         });
     "#;
     let result = run_pre_request_scripts(&[script], &mut context, "Collection / Login", &config);
-    let failure = result.failure.expect("pm.test 内的不支持调用也必须作为脚本失败");
+    let failure = result
+        .failure
+        .expect("pm.test 内的不支持调用也必须作为脚本失败");
     assert_eq!(failure.kind, ScriptFailureKind::Unsupported);
     assert_eq!(failure.call.as_deref(), Some("pm.unsupportedExample"));
     assert!(result.assertions.is_empty());
@@ -493,7 +522,11 @@ fn script_exception_reports_stage_and_reason_and_pre_blocks_send() {
     );
     let failure = result.failure.expect("脚本异常必须报告");
     assert_eq!(failure.kind, ScriptFailureKind::Exception);
-    assert!(failure.message.contains("boom-reason"), "message: {}", failure.message);
+    assert!(
+        failure.message.contains("boom-reason"),
+        "message: {}",
+        failure.message
+    );
     assert_eq!(failure.stage, ScriptStage::PreRequest);
     assert_eq!(failure.path, "Collection / Login");
     assert_eq!(failure.call, None);
@@ -546,7 +579,11 @@ fn response_script_failure_keeps_response_and_collected_assertions_but_fails_req
     assert!(result.assertions[0].passed);
     assert_eq!(result.assertions[0].name, "先通过的断言");
     assert_eq!(
-        context.variables.environment.get("beforeFailure").map(String::as_str),
+        context
+            .variables
+            .environment
+            .get("beforeFailure")
+            .map(String::as_str),
         Some("set")
     );
 }
@@ -556,9 +593,9 @@ fn sequences_execute_in_collection_folder_request_order_and_isolate_globals() {
     let config = ScriptConfig::default();
 
     let mut collection = Collection::new("Acceptance");
-    collection
-        .scripts
-        .push_pre_request(r#"pm.variables.set("order", (pm.variables.get("order") || "") + "collection,");"#);
+    collection.scripts.push_pre_request(
+        r#"pm.variables.set("order", (pm.variables.get("order") || "") + "collection,");"#,
+    );
     collection.scripts.push_pre_request(
         r#"pm.variables.set("order", (pm.variables.get("order") || "") + "collection2,");"#,
     );
@@ -567,25 +604,25 @@ fn sequences_execute_in_collection_folder_request_order_and_isolate_globals() {
     );
 
     let mut inner = Folder::new("Inner");
-    inner
-        .scripts
-        .push_pre_request(r#"pm.variables.set("order", (pm.variables.get("order") || "") + "inner,");"#);
+    inner.scripts.push_pre_request(
+        r#"pm.variables.set("order", (pm.variables.get("order") || "") + "inner,");"#,
+    );
     inner.scripts.push_post_response(
         r#"pm.environment.set("postOrder", (pm.environment.get("postOrder") || "") + "inner,");"#,
     );
     let mut request = Request::new("Me", HttpMethod::Get, "{{baseUrl}}/me");
-    request
-        .scripts
-        .push_pre_request(r#"pm.variables.set("order", (pm.variables.get("order") || "") + "request,");"#);
+    request.scripts.push_pre_request(
+        r#"pm.variables.set("order", (pm.variables.get("order") || "") + "request,");"#,
+    );
     request.scripts.push_post_response(
         r#"pm.environment.set("postOrder", (pm.environment.get("postOrder") || "") + "request,");"#,
     );
     inner.items.push(Item::Request(request));
 
     let mut outer = Folder::new("Outer");
-    outer
-        .scripts
-        .push_pre_request(r#"pm.variables.set("order", (pm.variables.get("order") || "") + "outer,");"#);
+    outer.scripts.push_pre_request(
+        r#"pm.variables.set("order", (pm.variables.get("order") || "") + "outer,");"#,
+    );
     outer.scripts.push_post_response(
         r#"pm.environment.set("postOrder", (pm.environment.get("postOrder") || "") + "outer,");"#,
     );
@@ -601,7 +638,11 @@ fn sequences_execute_in_collection_folder_request_order_and_isolate_globals() {
 
     let mut context = ScriptContext::new();
     let pre_result = run_pre_request_scripts(&pre_scripts, &mut context, &flat[0].path, &config);
-    assert!(pre_result.failure.is_none(), "failure: {:?}", pre_result.failure);
+    assert!(
+        pre_result.failure.is_none(),
+        "failure: {:?}",
+        pre_result.failure
+    );
     assert!(pre_result.passed);
     assert_eq!(pre_result.executed_scripts, 5);
     assert_eq!(
@@ -610,11 +651,20 @@ fn sequences_execute_in_collection_folder_request_order_and_isolate_globals() {
     );
 
     context.set_response(json_response(200, r#"{"id":7}"#));
-    let post_result = run_post_response_scripts(&post_scripts, &mut context, &flat[0].path, &config);
-    assert!(post_result.failure.is_none(), "failure: {:?}", post_result.failure);
+    let post_result =
+        run_post_response_scripts(&post_scripts, &mut context, &flat[0].path, &config);
+    assert!(
+        post_result.failure.is_none(),
+        "failure: {:?}",
+        post_result.failure
+    );
     assert!(post_result.passed);
     assert_eq!(
-        context.variables.environment.get("postOrder").map(String::as_str),
+        context
+            .variables
+            .environment
+            .get("postOrder")
+            .map(String::as_str),
         Some("collection,outer,inner,request,")
     );
 
@@ -707,7 +757,11 @@ fn timeout_interrupts_infinite_loop_and_later_scripts_still_run() {
     assert!(result.failure.is_none(), "failure: {:?}", result.failure);
     assert!(result.passed, "assertions: {:?}", result.assertions);
     assert_eq!(
-        next_context.variables.environment.get("afterTimeout").map(String::as_str),
+        next_context
+            .variables
+            .environment
+            .get("afterTimeout")
+            .map(String::as_str),
         Some("ok")
     );
 }
@@ -750,7 +804,11 @@ fn memory_limit_failure_is_reported_and_host_remains_usable() {
     assert!(result.failure.is_none(), "failure: {:?}", result.failure);
     assert!(result.passed, "assertions: {:?}", result.assertions);
     assert_eq!(
-        next_context.variables.environment.get("memory").map(String::as_str),
+        next_context
+            .variables
+            .environment
+            .get("memory")
+            .map(String::as_str),
         Some("still-works")
     );
 }
@@ -822,7 +880,11 @@ fn host_variable_and_assertion_memory_budget_triggers_memory_limit_failure() {
     let failure = result.failure.expect("断言记录超限必须失败");
     assert_eq!(failure.kind, ScriptFailureKind::MemoryLimit, "{failure:?}");
     assert!(!result.passed);
-    assert!(result.assertions.len() < 20000, "retained {}", result.assertions.len());
+    assert!(
+        result.assertions.len() < 20000,
+        "retained {}",
+        result.assertions.len()
+    );
     assert!(result.assertions.len() > 0);
 
     // Host remains usable after host memory budget failures.

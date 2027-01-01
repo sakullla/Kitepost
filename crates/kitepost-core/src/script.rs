@@ -39,7 +39,7 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use rquickjs::{Context, Coerced, Ctx, Error as QjsError, Function, Runtime};
+use rquickjs::{Coerced, Context, Ctx, Error as QjsError, Function, Runtime};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -839,7 +839,11 @@ fn run_in_quickjs(
     } else {
         None
     };
-    let host = Rc::new(RefCell::new(HostState::new(variables, response, host_budget)));
+    let host = Rc::new(RefCell::new(HostState::new(
+        variables,
+        response,
+        host_budget,
+    )));
 
     let mut outcome = run_in_context(code, host.clone(), config);
 
@@ -944,9 +948,12 @@ fn register_host_functions(ctx: &Ctx<'_>, host: Rc<RefCell<HostState>>) -> rquic
     let get_host = host.clone();
     globals.set(
         "__kp_var_get",
-        Function::new(ctx.clone(), move |scope: i32, key: String| -> Option<String> {
-            get_host.borrow().variables.host_get(scope, &key)
-        })?,
+        Function::new(
+            ctx.clone(),
+            move |scope: i32, key: String| -> Option<String> {
+                get_host.borrow().variables.host_get(scope, &key)
+            },
+        )?,
     )?;
 
     let set_host = host.clone();
@@ -992,10 +999,9 @@ fn parse_assertions(json_items: &[String]) -> Vec<AssertionResult> {
         .iter()
         .map(|raw| match serde_json::from_str::<AssertionResult>(raw) {
             Ok(assertion) => assertion,
-            Err(error) => AssertionResult::failed(
-                "<无效断言记录>",
-                format!("无法解析断言结果: {error}"),
-            ),
+            Err(error) => {
+                AssertionResult::failed("<无效断言记录>", format!("无法解析断言结果: {error}"))
+            }
         })
         .collect()
 }

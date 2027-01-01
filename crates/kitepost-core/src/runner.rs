@@ -601,7 +601,11 @@ fn planned_from_flat(flat: crate::model::FlatRequest<'_>) -> PlannedRequest {
         name: flat.request.name.clone(),
         path: flat.path,
         request: flat.request.clone(),
-        folders: flat.folders.iter().map(|folder| (*folder).clone()).collect(),
+        folders: flat
+            .folders
+            .iter()
+            .map(|folder| (*folder).clone())
+            .collect(),
     }
 }
 
@@ -957,8 +961,8 @@ fn collect_secret_query_keys(
         .iter()
         .filter(|param| param.enabled && param.secret)
     {
-        let resolved_key = crate::template::resolve_str(&param.key, scope)
-            .unwrap_or_else(|_| param.key.clone());
+        let resolved_key =
+            crate::template::resolve_str(&param.key, scope).unwrap_or_else(|_| param.key.clone());
         if !resolved_key.is_empty() {
             keys.insert(resolved_key);
         }
@@ -969,8 +973,7 @@ fn collect_secret_query_keys(
         ..
     } = effective_auth
     {
-        let resolved_key =
-            crate::template::resolve_str(key, scope).unwrap_or_else(|_| key.clone());
+        let resolved_key = crate::template::resolve_str(key, scope).unwrap_or_else(|_| key.clone());
         if !resolved_key.is_empty() {
             keys.insert(resolved_key);
         }
@@ -1258,13 +1261,10 @@ async fn run_one(
 
     'flow: {
         // 1. Pre-request scripts (collection -> folders -> request).
-        let pre_scripts = collect_scripts_for_layers(
-            collection,
-            &folder_refs,
-            request,
-            ScriptStage::PreRequest,
-        );
-        let pre = run_pre_request_scripts(&pre_scripts, &mut ctx, &planned.path, &config.script_config);
+        let pre_scripts =
+            collect_scripts_for_layers(collection, &folder_refs, request, ScriptStage::PreRequest);
+        let pre =
+            run_pre_request_scripts(&pre_scripts, &mut ctx, &planned.path, &config.script_config);
         result.assertions.extend(pre.assertions.clone());
         if let Some(failure) = pre.failure.clone() {
             result.script_errors.push(failure);
@@ -1478,9 +1478,7 @@ pub fn execute_single_request_blocking(
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
-                .map_err(|error| {
-                    KitepostError::internal(format!("创建异步运行时失败: {error}"))
-                })?;
+                .map_err(|error| KitepostError::internal(format!("创建异步运行时失败: {error}")))?;
             Ok(runtime.block_on(execute_single_request(
                 collection,
                 environment,
@@ -1666,10 +1664,9 @@ pub fn classify_failure_kinds(report: &RunReport) -> FailureKinds {
         if let Some(error) = &request.error {
             match error.kind {
                 ErrorKind::Script => kinds.script = true,
-                ErrorKind::Http
-                | ErrorKind::Timeout
-                | ErrorKind::Tls
-                | ErrorKind::Cancelled => kinds.request_failed = true,
+                ErrorKind::Http | ErrorKind::Timeout | ErrorKind::Tls | ErrorKind::Cancelled => {
+                    kinds.request_failed = true
+                }
                 ErrorKind::MissingVariable
                 | ErrorKind::Template
                 | ErrorKind::Auth
@@ -1733,5 +1730,7 @@ pub fn record_single_history(
     entry.environment_id = environment.map(|env| env.id);
     entry.status_code = result.http_status;
     entry.duration_ms = Some(result.duration_ms);
-    Ok(Some(workspace.record_history_with_redactor(entry, &redactor)?))
+    Ok(Some(
+        workspace.record_history_with_redactor(entry, &redactor)?,
+    ))
 }

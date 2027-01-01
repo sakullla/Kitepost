@@ -4,7 +4,7 @@
 
 Kitepost 本仓库代码按 GNU GPL v3（SPDX：`GPL-3.0-only`）发布；下方第三方组件分别保留其各自许可证。分发桌面端或 CLI 二进制、安装包或源码时，请同时遵守各第三方许可证的署名、许可证副本与再分发要求。各组件完整许可证文本位于对应 crate 源码包或 `node_modules/<package>/` 目录中。
 
-## Rust 依赖（459 个第三方 crate）
+## Rust 依赖（462 个第三方 crate）
 
 工作区自有 crate 不计入第三方列表：`kitepost-app` 0.1.0、`kitepost-cli` 0.1.0、`kitepost-core` 0.1.0。列表覆盖 `Cargo.lock` 中解析到的全部第三方依赖（含平台相关、构建期与测试依赖）。
 
@@ -17,6 +17,7 @@ Kitepost 本仓库代码按 GNU GPL v3（SPDX：`GPL-3.0-only`）发布；下方
 | alloc-stdlib | 0.3.0 | BSD-3-Clause |
 | allocator-api2 | 0.2.22 | MIT OR Apache-2.0 |
 | anyhow | 1.0.105 | MIT OR Apache-2.0 |
+| arraydeque | 0.5.1 | MIT/Apache-2.0 |
 | asn1-rs | 0.7.2 | MIT OR Apache-2.0 |
 | asn1-rs-derive | 0.6.0 | MIT OR Apache-2.0 |
 | asn1-rs-impl | 0.2.0 | MIT/Apache-2.0 |
@@ -136,6 +137,7 @@ Kitepost 本仓库代码按 GNU GPL v3（SPDX：`GPL-3.0-only`）发布；下方
 | gtk3-macros | 0.19.0 | MIT |
 | hashbrown | 0.12.3 | MIT OR Apache-2.0 |
 | hashbrown | 0.17.2 | MIT OR Apache-2.0 |
+| hashlink | 0.12.3 | MIT OR Apache-2.0 |
 | heck | 0.5.0 | MIT OR Apache-2.0 |
 | html5ever | 0.40.1 | MIT OR Apache-2.0 |
 | http | 1.6.0 | MIT OR Apache-2.0 |
@@ -458,6 +460,7 @@ Kitepost 本仓库代码按 GNU GPL v3（SPDX：`GPL-3.0-only`）发布；下方
 | x11 | 2.21.0 | MIT |
 | x11-dl | 2.21.0 | MIT |
 | x509-parser | 0.18.1 | MIT OR Apache-2.0 |
+| yaml-rust2 | 0.13.2 | MIT OR Apache-2.0 |
 | yasna | 0.6.0 | MIT OR Apache-2.0 |
 | yoke | 0.8.4 | Unicode-3.0 |
 | yoke-derive | 0.8.4 | Unicode-3.0 |

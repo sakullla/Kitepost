@@ -1,23 +1,24 @@
 # 鸢邮（Kitepost）
 
-Kitepost 是面向个人开发者的本地优先、免登录开源 API 调试与自动化测试工具，作为 Postman 的首版开源替代：
+Kitepost 是面向个人开发者的本地优先、免登录开源 API 调试与自动化测试工具：
 
-- 桌面端：Tauri 2（Rust）应用壳 + React / TypeScript / Vite / CodeMirror 6 界面；
-- 核心：`kitepost-core`（Rust）承载模型、变量模板、鉴权、HTTP/HTTPS、QuickJS 脚本与断言、导入导出、批量运行、脱敏与报告；
-- 命令行：`kitepost`（`kitepost-cli`）复用同一 `kitepost-core` 管线，可在无登录、无交互终端中运行集合并输出文本/JSON 报告；
-- 数据：本地 JSON 工作区文件，桌面端与 CLI 共用同一目录格式；
+- 桌面端：Tauri 2（Rust）应用壳 + React / TypeScript / Vite / CodeMirror 6 界面，支持浅色/深色/跟随系统主题、多标签页工作台、可拖拽/可切换方向分栏布局与全局命令面板；
+- 核心：`kitepost-core`（Rust）承载数据模型、变量模板、鉴权继承、HTTP/HTTPS 传输选项（重定向/TLS 校验/系统与自定义代理含 SOCKS5）、RFC 6265 Cookie Jar、QuickJS 脚本与断言、Postman v2.1 与 OpenAPI 3.x/Swagger 2.0 导入、6 语言代码片段生成、批量运行、统一脱敏与报告；
+- 命令行：`kitepost`（`kitepost-cli`）复用同一 `kitepost-core` 管线，可在无登录、无交互终端中运行集合、覆盖传输选项并输出文本/JSON 报告；
+- 数据：可读的本地 JSON 工作区目录（支持多本地工作区切换），桌面端与 CLI 共用同一目录格式；
 - 许可证：GNU General Public License v3（SPDX：`GPL-3.0-only`，见 [`LICENSE`](LICENSE)）。
 
-详细思路见 `docs/sakullla-workflow/2026-12-31-Postman开源替代/02-technical-solution.md`，需求见 `docs/requirements/2026-12-31-Postman开源替代.md`。
+需求与演进文档见 `docs/requirements/2026-12-31-Postman开源替代.md` 与 `docs/requirements/2027-01-01-产品体验升级与能力补齐.md`。
 
-## 首版范围边界（R13）
+## 范围边界
 
 本仓库**不包含**以下能力，也未实现相关入口或依赖：
 
 - 账号体系、登录/注册、云同步、团队权限、自托管协作平台、独立 Web 端、移动端；
 - GraphQL、WebSocket、gRPC、SSE 专用调试功能（HTTP/HTTPS 请求模型仍可调用返回这些内容的接口，但不提供专用协议编辑器）；
-- 完整 Postman 沙箱或全部 Postman 扩展脚本 API（只实现 R8 兼容基线）；
-- 遥测、自动更新检查、产品提供方的云端中转；除用户主动发起的请求与本地文件/回环操作外不进行网络访问。
+- 将工作区本地存储破坏性重构为非 JSON 格式（继续保持既有 JSON 目录格式，确保桌面端与 CLI 零迁移兼容）；
+- 完整 Postman 沙箱或全部 Postman 扩展脚本 API（只实现既有 `pm.*` 兼容基线）；
+- 遥测、崩溃上报、自动更新检查、云端代理中转或内置 AI；除用户主动发起的请求与本地文件/回环操作外不进行网络访问。
 
 ## 目录结构
 
@@ -63,21 +64,38 @@ git push origin v0.1.0
 
 ## 桌面调试
 
-首次启动时点击「新建临时请求」，填写 URL 后按 Enter 即可发送，无需先建集合。要保留这条请求，在左侧新建集合，选择目标集合并点击「另存为新请求」。点击左上角 Kitepost 可以返回首页，打开最近 5 条历史中的任意一条会创建独立草稿，不会自动重发。
+首次启动时可直接点击「新建临时请求」，填写 URL 后发送，无需先建集合；要长期保留时再新建集合并保存。工作台支持同时打开多个请求、集合、文件夹、环境与历史草稿标签页，切换标签保留各自草稿与响应，且不会取消其他标签页正在进行中的请求。
+
+### 快捷键
 
 | 操作 | Windows / Linux | macOS |
 | --- | --- | --- |
+| 打开全局命令面板 | Ctrl + K | ⌘ + K |
 | 新建临时请求 | Ctrl + N | ⌘ + N |
-| 发送当前请求 | Ctrl + Enter | ⌘ + Enter |
-| 保存当前编辑，临时请求需有目标集合 | Ctrl + S | ⌘ + S |
+| 关闭当前标签页 | Ctrl + W | ⌘ + W |
+| 切换下一个 / 上一个标签页 | Ctrl + Tab / Ctrl + Shift + Tab | ⌃ + Tab / ⌃ + ⇧ + Tab（或 ⌘ + ⌥ + → / ←） |
+| 聚焦 URL 输入框 | Ctrl + L | ⌘ + L |
+| 发送 / 取消当前请求 | Ctrl + Enter | ⌘ + Enter |
+| 保存当前编辑（临时请求需有目标集合） | Ctrl + S | ⌘ + S |
+| 展开 / 折叠侧栏 | Ctrl + B | ⌘ + B |
+| 切换左右 / 上下分栏布局 | Ctrl + \ | ⌘ + \ |
+| 打开工作区设置 | Ctrl + , | ⌘ + , |
 | 查找响应正文 | Ctrl + F | ⌘ + F |
-| 定位下一个 / 上一个匹配 | Enter / Shift + Enter | Enter / Shift + Enter |
+| 定位下一个 / 上一个响应匹配 | Enter / Shift + Enter | Enter / Shift + Enter |
 
-- **查找请求**　集合侧栏支持按名称、HTTP 方法和 URL 搜索。历史还可按状态码筛选。按 Esc 清空搜索。行末「⋯」展开新建、重命名、移动和删除等操作。
-- **设置请求**　「设置」中的超时以毫秒为单位，留空沿用工作区设置，填 0 关闭超时。JSON 格式化只调整空白，避免改写大整数和重复键。multipart 表单支持选择本地文件，其他机器运行时需确保文件路径可用。
-- **查看响应**　正文支持不区分大小写的字面查找，复制的是当前视图中的完整文本，可能含敏感值。展开「响应头」可查看各字段。
-- **编辑环境**　切换环境或侧栏标签时，草稿暂存在内存中，敏感值重新遮罩。发送请求前请先保存环境修改，并在顶部选择要使用的环境。关闭应用前请保存需要保留的草稿。
-- **批量运行**　顶部按钮可收起或打开运行面板。窗口宽度不超过 1120 像素时，点击「返回编辑」回到请求，后台运行会继续。桌面服务在内存中保留最近 32 份已完成的运行报告，重启后清空。磁盘上的请求历史独立保存。
+快捷键会自动避让中文输入法组合态（IME）与打开的模态弹窗。
+
+### 主要能力
+
+- **主题、多标签与分栏布局**　支持「浅色 / 深色 / 跟随系统」主题切换并持久化；侧栏宽度与请求/响应分栏比例支持拖拽缩放及左右/上下一键切换；关闭含未保存修改的标签页会弹出确认提示，支持中键与右键批量关闭。
+- **全局命令面板**　按 `Ctrl/⌘ + K` 唤起，支持中英文模糊搜索跳转任意请求/文件夹、快速切换活动环境、切换主题/布局以及打开设置、导入/导出、cURL 导入与 Cookie 管理器。
+- **请求构建与 CodeMirror 6 编辑器**　Raw 请求体与前置/响应脚本集成 CodeMirror 6（支持 JSON / JavaScript / XML / HTML / 纯文本语法高亮、行号、折叠、查找与主题联动）；无损 JSON 格式化保留大整数与重复键；脚本编辑器支持一键插入常用 `pm.*` 片段。URL 与 Query 参数表双向同步并保留禁用行与 `{{变量}}`；URL 栏粘贴 `curl ` 命令自动提示一键导入；参数/请求头支持表格与 Bulk Edit 批量文本切换、常见 Header 补全与行顺序调整；支持 `binary` 本地文件请求体与 Auth 密码/Token 显隐切换。
+- **变量智能提示与独立环境管理**　在 URL、参数、请求头、请求体与鉴权输入框中高亮区分已定义与缺失的 `{{变量}}`，输入 `{{` 提供作用域补全，悬停预览显示来源与值（敏感变量严格脱敏，绝不暴露明文），缺失变量支持一键跳转补充。环境变量编辑迁移至主区宽敞标签页，支持搜索筛选、批量编辑、复制环境与切走自动重遮罩；顶栏提供当前环境只读变量快查。
+- **响应 6 标签页与富媒体预览**　响应区包含顶部状态摘要栏与 6 个标签页：`正文`（CodeMirror 只读高亮/折叠/换行/查找、图片内联预览、沙箱化 HTML 静态预览、超过 2 MiB 自动截断保护并支持查看完整文本或保存原始字节）、`响应头`、`Cookie`、`断言`（支持全部/仅失败筛选）、`脚本与错误`、`请求详情`（展示脱敏后的实际方法、最终 URL 与请求头）。响应原始字节仅暂存内存并随标签释放，绝不写入 `history/`。
+- **集合组织、工作区设置与多本地工作区**　侧栏集合树支持同集合内拖拽移动/排序（自动阻止拖入自身子树）、右键菜单、全部展开/折叠、HTTP 方法过滤与历史状态码区间过滤。顶部「设置」面板提供工作区默认超时、重定向、TLS 校验、代理、Cookie 策略、外观与布局偏好、目录复制/系统打开、多本地工作区切换与脱敏诊断日志查看。
+- **HTTP 传输选项与 Cookie 管理器**　支持工作区默认与单请求覆盖：重定向开关与最大次数、TLS 证书校验开关（默认严格校验，跳过时在界面醒目提示）、系统/直连/自定义代理（HTTP/HTTPS/SOCKS5 与 `no_proxy`，凭据统一脱敏）。内置 RFC 6265 Cookie Jar 支持自动收发与 Cookie 管理器按域增删清，默认仅内存会话保留，可在设置中显式开启持久化至工作区 `cookies.json`。
+- **导入导出与 6 语言代码片段**　支持本地导入 Postman Collection v2.1 / 环境 JSON 以及 OpenAPI 3.0 / 3.1 / Swagger 2.0（JSON 与 YAML，支持按 Tag 或路径分组并展示 `ImportWarning`）。「代码片段」弹窗支持实时生成 cURL、JavaScript (fetch)、Python (requests)、Go (net/http)、Rust (reqwest) 与 HTTP 原始报文 6 种代码，默认保留 `{{变量}}` 并脱敏敏感字面值，显式勾选后才包含明文。
+- **批量运行与报告导出**　支持在顶部按钮或集合/文件夹右键触发批量运行，以可收起抽屉展示进度与结果；支持按全部/仅失败/仅通过筛选、查看响应摘要，并直接导出脱敏后的 Text 或 JSON 报告文件（复用 `kitepost-core::report`）。桌面服务在内存中保留最近 32 份运行报告，重启后清空。
 
 ## 环境依赖
 
@@ -157,10 +175,11 @@ npx tauri dev
 ### 4. 运行测试
 
 ```bash
-cargo test --workspace          # Rust 核心、CLI 集成、Tauri service 单元测试
+cargo fmt --all -- --check      # Rust 代码格式检查
+cargo test --workspace --locked # Rust 核心、CLI 集成、Tauri service 单元测试
 npm test                        # Vitest + React Testing Library 前端测试
 npm run build                   # 前端类型检查与生产构建
-node scripts/acceptance.mjs     # 构建 CLI/验收辅助程序并端到端验收
+node scripts/acceptance.mjs     # 构建 CLI/验收辅助程序并执行离线回环端到端验收
 ```
 
 ## 本地工作区与数据目录
@@ -169,17 +188,19 @@ node scripts/acceptance.mjs     # 构建 CLI/验收辅助程序并端到端验�
 
 ```text
 <workspace>/
-  collections/<uuid>.json      # 集合（含文件夹、请求、脚本、鉴权、变量）
-  environments/<uuid>.json     # 环境（含变量 enabled / secret 标记）
-  history/<sent_at_ms>-<uuid>.json  # 历史（仅脱敏请求快照，不含响应正文）
-  settings.json                # 当前环境、默认超时等设置
+  collections/<uuid>.json          # 集合（含文件夹、请求、脚本、鉴权、变量、HTTP 覆盖选项）
+  environments/<uuid>.json         # 环境（含变量 enabled / secret 标记）
+  history/<sent_at_ms>-<uuid>.json # 历史（仅脱敏请求快照，不含响应正文与 Cookie 明文）
+  settings.json                    # 当前环境、默认超时、重定向/TLS/代理与 Cookie 策略
+  cookies.json                     # 可选：仅当显式开启 persist_cookies 时生成的本地 Cookie 存储
 ```
 
-- 桌面端默认数据目录来自 Tauri `app.path().app_data_dir()`，即系统应用数据目录下标识 `dev.kitepost.app` 的目录（Windows 通常为 `%APPDATA%\dev.kitepost.app`，macOS 通常为 `~/Library/Application Support/dev.kitepost.app`，Linux 通常为 `$XDG_DATA_HOME/dev.kitepost.app` 或 `~/.local/share/dev.kitepost.app`）；界面顶部标题的悬停提示显示实际数据目录，后端 `get_data_dir` / 工作区快照也返回该路径。
+- 桌面端默认数据目录来自 Tauri `app.path().app_data_dir()`，即系统应用数据目录下标识 `dev.kitepost.app` 的目录（Windows 通常为 `%APPDATA%\dev.kitepost.app`，macOS 通常为 `~/Library/Application Support/dev.kitepost.app`，Linux 通常为 `$XDG_DATA_HOME/dev.kitepost.app` 或 `~/.local/share/dev.kitepost.app`）；也可在界面顶部工作区指示器或「设置」中切换到任意本地目录作为工作区，或一键切回默认工作区。
+- 应用级界面偏好（主题、侧栏宽度、分栏方向与比例、最近工作区路径列表）保存在系统 `app_config_dir()` 下的独立 `preferences.json`，不污染项目工作区目录，便于将项目工作区纳入 Git 管理。
 - CLI 使用 `--workspace <dir>`（别名 `--data-dir <dir>`）指向同一目录。
-- 写入采用同目录临时文件 + 原子重命名；损坏文件或非法导入不会改动已有工作区文件；同名集合/环境默认拒绝覆盖。
+- 写入采用同目录临时文件 + 原子重命名；损坏文件、非法导入或切换到含损坏 JSON 的工作区目录不会改动已有工作区文件；同名集合/环境默认拒绝覆盖。
 - 清空历史只删除 `history/` 下文件，不影响集合与环境。
-- 桌面端“导入/导出”对话框可导入 Postman Collection v2.1 与环境 JSON 并写入该工作区；CLI 直接读取工作区运行（当前不提供独立 `import` 子命令，导入由桌面端或核心导入器完成）。
+- 桌面端“导入/导出”对话框支持导入 Postman Collection v2.1、环境 JSON 以及 OpenAPI 3.0/3.1 / Swagger 2.0（JSON/YAML）并写入该工作区；CLI 直接读取工作区运行（当前不提供独立 `import` 子命令，导入由桌面端或核心导入器完成）。
 
 ## CLI 用法（`kitepost`）
 
@@ -187,7 +208,8 @@ node scripts/acceptance.mjs     # 构建 CLI/验收辅助程序并端到端验�
 kitepost run --workspace <dir> --collection <id|name> [--folder <path>] \
   --environment <id|name> \
   [--secret NAME=VALUE]... [--secret-file <path>] \
-  [--report text|json] [--report-file <path>]
+  [--report text|json] [--report-file <path>] \
+  [--insecure] [--no-follow-redirects] [--proxy <url>]
 kitepost --help | --version
 ```
 
@@ -203,11 +225,14 @@ kitepost --help | --version
 | `--secret-file <path>` | 从文件读取敏感值：每行 `NAME=VALUE`（`#` 注释、空行忽略）或 JSON 对象；按出现顺序合并，后面的 `--secret`/文件覆盖前面的同名值 |
 | `--report <text\|json>` | 报告格式，默认 `text`；`json` 输出稳定 schema 便于 CI 读取 |
 | `--report-file <path>` | 将渲染后的报告额外写入文件（原子写入） |
+| `--insecure` | 跳过 TLS 证书校验（覆盖工作区默认设置，仅限可信本地自签调试） |
+| `--no-follow-redirects` | 禁止自动跟随 HTTP 重定向（覆盖工作区默认设置） |
+| `--proxy <url>` | 使用自定义代理（支持 `http://`、`https://`、`socks5://`、`socks5h://`），凭据自动纳入统一脱敏 |
 
 行为要点：
 
-- 无交互、无登录；按保存顺序串行执行所选集合或文件夹中的请求；
-- 运行时注入的敏感值覆盖环境中同名变量参与请求，并始终登记到统一脱敏器：终端输出、错误信息、报告文件与写入的历史中不出现该明文；不写回环境的 workspace 文件；
+- 无交互、无登录；按保存顺序串行执行所选集合或文件夹中的请求，默认继承工作区 `settings.json` 中的超时、重定向、TLS、代理与 Cookie 策略，并在单次运行会话内自动传递 Cookie（仅当 `persist_cookies=true` 时才写回 `cookies.json`）；
+- 运行时注入的敏感值与代理密码始终登记到统一脱敏器：终端输出、错误信息、报告文件与写入的历史中不出现该明文；不写回环境的 workspace 文件；
 - 脚本通过 `pm.environment.set` 修改的环境值只在本次运行内存中生效，CLI 不回写环境文件；
 - 报告包含每个请求的路径、状态、耗时、HTTP 状态、逐条断言、脚本错误（阶段/调用名/原因）与错误分类；`json` 报告附加 `exit_code` 与 `exit_reason`；
 - 支持 Ctrl+C 停止：当前请求被取消，后续请求标记 `not_executed`，退出码按请求失败处理（3）。
@@ -270,13 +295,16 @@ node examples/acceptance/server.mjs --port 8787 --expected-secret ENV_SECRET_PLA
 | `POST /login` | 校验 `X-Client: web`，成功返回 `200 {"token":"demo-token"}`，否则 `401` |
 | `GET /me` | 校验 `Authorization: Bearer demo-token`，成功返回 `200 {"id":7,"name":"demo"}`，否则 `401` |
 | `GET /secure` | 校验 `X-Api-Key` 等于服务启动时 `--expected-secret`（默认 `acceptance-runtime-secret-7f8e9d`），成功 `200`，否则 `403` |
+| `GET /redirect/1` / `GET /redirect/final` | `/redirect/1` 返回 `302` 与 `Location: /redirect/final`；`/redirect/final` 返回 `200 {"reached":"final","ok":true}` |
+| `POST /cookie/login` / `GET /cookie/whoami` | 登录响应下发 `Set-Cookie: sid=<expectedCookie>; Path=/; HttpOnly`；`/cookie/whoami` 校验对应 Cookie 返回 `200` 或 `401` |
+| `POST /binary-echo` / `GET /binary-sample` | `/binary-echo` 回显原始请求字节长度、SHA-256 与 Base64；`/binary-sample` 返回 1×1 PNG 二进制响应 |
 | 任意方法 `/echo` | 返回方法、目标、路径、查询、请求头数组与正文 JSON |
 | `/error/401`、`/error/500`、`/error/<400-599>` | 返回对应状态码的 JSON 错误正文 |
 | `GET /slow?ms=500` | 延迟后返回 `200`（用于超时/取消验证） |
 | `GET /__requests`、`POST /__requests/reset` | 读取/清空已记录的应用请求，供验收断言 |
 | `POST /__shutdown` | 优雅关闭服务；也响应 `SIGINT` / `SIGTERM` |
 
-自动化验收（脚本会构建并调用 `kitepost-cli`、启动本地服务并执行 4 个场景）：
+自动化验收（脚本会构建并调用 `kitepost-cli`、启动本地服务并执行 7 个场景）：
 
 ```bash
 node scripts/acceptance.mjs
@@ -287,7 +315,10 @@ node scripts/acceptance.mjs
 1. 导入样例并运行：2 请求 / 2 断言通过，退出码 0；服务收到 `POST /login`（`X-Client: web`）与 `GET /me`（`Authorization: Bearer`）；
 2. 把 `Me` 断言期望 ID 改为 8：仅 `id matches expected` 失败，退出码 1；
 3. 登录前置脚本改为 `pm.unsupportedExample()`：服务未收到 `/login`，报告输出阶段 `pre-request` 与调用名 `pm.unsupportedExample`，退出码 2；
-4. 敏感变量：带 `--secret` 运行时注入的值实际到达 `/secure`；历史、终端输出、报告、默认 cURL 导出与默认集合/环境导出中检索不到集合/环境/运行时明文，失败断言的 `actual` 被替换为 `***REDACTED***`。
+4. 敏感变量：带 `--secret` 运行时注入的值实际到达 `/secure`；历史、终端输出、报告、默认 cURL 及 6 语言代码片段导出、默认集合/环境导出中检索不到集合/环境/运行时明文，失败断言的 `actual` 被替换为 `***REDACTED***`；
+5. 重定向控制：默认跟随重定向到达 `/redirect/final`（200）；传入 `--no-follow-redirects` 时停留在 `302` 并保留 `Location: /redirect/final`；
+6. Cookie 会话与脱敏：批量运行中 `POST /cookie/login` 下发的 `Set-Cookie` 自动传递至 `GET /cookie/whoami`（200），默认内存模式不写入 `cookies.json`，单请求设置 `auto_send_cookies: false` 可禁止携带，历史/报告/终端均零明文泄露；
+7. Binary 请求体与代理脱敏：发送含非 UTF-8 字节的本地二进制文件至 `/binary-echo`，服务端校验字节长度、SHA-256、Base64 与 `Content-Type` 完全一致；通过不可达本机回环 `--proxy` 触发失败（退出码 3）时，代理密码绝不出现在终端输出、报告与历史中。
 
 设置环境变量 `KITEPOST_ACCEPTANCE_KEEP=1` 可保留脚本创建的临时工作区以便排查。
 
