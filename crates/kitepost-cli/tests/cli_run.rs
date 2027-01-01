@@ -17,7 +17,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use kitepost_core::model::{
-    Auth, Collection, Environment, HttpMethod, Item, Param, Request, RequestBody, Variable,
+    Auth, Collection, Environment, HttpMethod, Item, Param, ProxyConfig, ProxyMode, Request,
+    RequestBody, Settings, Variable,
 };
 use kitepost_core::report::classify_exit;
 use kitepost_core::runner::{plan_run, run_batch_blocking, RunConfig};
@@ -212,6 +213,47 @@ fn handle_connection(mut stream: TcpStream, requests: &Arc<Mutex<Vec<RecordedReq
             vec![("Content-Type".to_string(), "application/json".to_string())],
             json!({"token": "sec{{ret}}val-UNIQUE-991"}).to_string(),
         )
+    } else if path == "/redirect" && method == "GET" {
+        (
+            "HTTP/1.1 302 Found".to_string(),
+            vec![
+                ("Location".to_string(), "/final".to_string()),
+                ("Content-Type".to_string(), "text/plain".to_string()),
+            ],
+            "redirecting".to_string(),
+        )
+    } else if path == "/final" && method == "GET" {
+        (
+            "HTTP/1.1 200 OK".to_string(),
+            vec![("Content-Type".to_string(), "application/json".to_string())],
+            json!({"reached": "final"}).to_string(),
+        )
+    } else if path == "/cookie-login" && method == "POST" {
+        (
+            "HTTP/1.1 200 OK".to_string(),
+            vec![
+                ("Content-Type".to_string(), "application/json".to_string()),
+                (
+                    "Set-Cookie".to_string(),
+                    "sid=CLI_COOKIE_SECRET_42; Path=/; HttpOnly".to_string(),
+                ),
+            ],
+            json!({"logged_in": true}).to_string(),
+        )
+    } else if path == "/cookie-me" && method == "GET" {
+        if header_value("cookie").contains("sid=CLI_COOKIE_SECRET_42") {
+            (
+                "HTTP/1.1 200 OK".to_string(),
+                vec![("Content-Type".to_string(), "application/json".to_string())],
+                json!({"ok": true}).to_string(),
+            )
+        } else {
+            (
+                "HTTP/1.1 401 Unauthorized".to_string(),
+                vec![("Content-Type".to_string(), "application/json".to_string())],
+                json!({"error": "missing session cookie"}).to_string(),
+            )
+        }
     } else if path == "/secure" && method == "GET" {
         if header_value("x-api-key") == "runtime-injected-secret-XYZ" {
             (
@@ -1451,4 +1493,358 @@ fn core_and_cli_agree_on_same_input_and_wrong_id_only_fails_id_assertion() {
         .filter(|request| request.path == "/login")
         .count();
     assert_eq!(login_count, 4);
+}
+
+// ---------------------------------------------------------------------------
+// Minimal loopback HTTP forward proxy for CLI --proxy / workspace proxy tests
+// ---------------------------------------------------------------------------
+
+struct StdProxyServer {
+    addr: SocketAddr,
+    shutdown: Arc<AtomicBool>,
+    requests: Arc<Mutex<Vec<RecordedRequest>>>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl StdProxyServer {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind proxy loopback");
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking proxy listener");
+        let addr = listener.local_addr().expect("proxy local addr");
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let shutdown_task = shutdown.clone();
+        let requests_task = requests.clone();
+        let handle = thread::spawn(move || {
+            while !shutdown_task.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => handle_proxy_connection(stream, &requests_task),
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            addr,
+            shutdown,
+            requests,
+            handle: Some(handle),
+        }
+    }
+
+    fn recorded(&self) -> Vec<RecordedRequest> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+impl Drop for StdProxyServer {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn handle_proxy_connection(mut stream: TcpStream, requests: &Arc<Mutex<Vec<RecordedRequest>>>) {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        if let Some(position) = find_subslice(&buffer, b"\r\n\r\n") {
+            break position + 4;
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => return,
+            Ok(read) => buffer.extend_from_slice(&chunk[..read]),
+            Err(_) => return,
+        }
+        if buffer.len() > 256 * 1024 {
+            return;
+        }
+    };
+    let head = String::from_utf8_lossy(&buffer[..header_end - 4]).to_string();
+    let mut lines = head.split("\r\n");
+    let request_line = lines.next().unwrap_or("");
+    let mut request_parts = request_line.split_whitespace();
+    let method = request_parts.next().unwrap_or("").to_string();
+    let target = request_parts.next().unwrap_or("/").to_string();
+    let mut headers: Vec<(String, String)> = Vec::new();
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            headers.push((name.trim().to_ascii_lowercase(), value.trim().to_string()));
+        }
+    }
+    requests.lock().unwrap().push(RecordedRequest {
+        method,
+        path: target,
+        headers,
+        body: String::new(),
+    });
+    let body = json!({"proxied": true}).to_string();
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    let _ = stream.write_all(response.as_bytes());
+    let _ = stream.flush();
+}
+
+// ---------------------------------------------------------------------------
+// T2: CLI transport settings, Cookie settings & --insecure/--no-follow-redirects/--proxy
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cli_reads_workspace_redirect_settings_and_no_follow_redirects_override() {
+    let server = StdServer::start();
+    let mut workspace = new_workspace();
+    workspace
+        .workspace
+        .save_environment(demo_environment(&server.base_url()))
+        .unwrap();
+
+    // Collection expecting 200 after following redirect.
+    let mut follow_col = Collection::new("Redirect Follow");
+    let mut req_follow = Request::new("Redirect", HttpMethod::Get, "{{baseUrl}}/redirect");
+    req_follow
+        .scripts
+        .push_post_response("pm.test('followed to 200', () => pm.expect(pm.response.code).to.eql(200));");
+    follow_col.items.push(Item::Request(req_follow));
+    workspace.workspace.save_collection(follow_col).unwrap();
+
+    // Collection expecting raw 302 when redirects are disabled.
+    let mut no_follow_col = Collection::new("Redirect Stop");
+    let mut req_stop = Request::new("Redirect", HttpMethod::Get, "{{baseUrl}}/redirect");
+    req_stop
+        .scripts
+        .push_post_response("pm.test('stopped at 302', () => pm.expect(pm.response.code).to.eql(302));");
+    no_follow_col.items.push(Item::Request(req_stop));
+    workspace.workspace.save_collection(no_follow_col).unwrap();
+
+    // 1. Default workspace follows redirects -> 200 -> exit 0.
+    let output = run_cli(&run_args(
+        &workspace.dir,
+        "Redirect Follow",
+        "Dev",
+        &["--report", "json"],
+    ));
+    assert_eq!(exit_code(&output), 0, "stderr:\n{}", stderr_text(&output));
+    let json = parse_json_stdout(&output);
+    assert_eq!(json["exit_code"], 0);
+    assert_eq!(json["requests"][0]["http_status"], 200);
+
+    // 2. CLI --no-follow-redirects overrides default -> 302 -> exit 0.
+    let output = run_cli(&run_args(
+        &workspace.dir,
+        "Redirect Stop",
+        "Dev",
+        &["--no-follow-redirects", "--report", "json"],
+    ));
+    assert_eq!(exit_code(&output), 0, "stderr:\n{}", stderr_text(&output));
+    let json = parse_json_stdout(&output);
+    assert_eq!(json["exit_code"], 0);
+    assert_eq!(json["requests"][0]["http_status"], 302);
+
+    // 3. Workspace settings.follow_redirects = false applies without CLI flag.
+    let mut settings = workspace.workspace.settings().clone();
+    settings.follow_redirects = Some(false);
+    workspace.workspace.save_settings(settings).unwrap();
+
+    let output = run_cli(&run_args(
+        &workspace.dir,
+        "Redirect Stop",
+        "Dev",
+        &["--report", "json"],
+    ));
+    assert_eq!(exit_code(&output), 0, "stderr:\n{}", stderr_text(&output));
+    let json = parse_json_stdout(&output);
+    assert_eq!(json["requests"][0]["http_status"], 302);
+}
+
+#[test]
+fn cli_reads_workspace_cookie_settings_persists_when_opted_in_and_redacts() {
+    let server = StdServer::start();
+    let mut workspace = new_workspace();
+    workspace
+        .workspace
+        .save_environment(demo_environment(&server.base_url()))
+        .unwrap();
+
+    let mut session_col = Collection::new("Cookie Flow");
+    let login = Request::new("Cookie Login", HttpMethod::Post, "{{baseUrl}}/cookie-login");
+    let mut check = Request::new("Cookie Me", HttpMethod::Get, "{{baseUrl}}/cookie-me");
+    check
+        .scripts
+        .push_post_response("pm.test('cookie auth 200', () => pm.expect(pm.response.code).to.eql(200));");
+    session_col.items.push(Item::Request(login));
+    session_col.items.push(Item::Request(check.clone()));
+    workspace.workspace.save_collection(session_col).unwrap();
+
+    let mut check_only = Collection::new("Cookie Check Only");
+    check_only.items.push(Item::Request(check));
+    workspace.workspace.save_collection(check_only).unwrap();
+
+    // 1. Default workspace propagates session cookies within the batch run,
+    //    does NOT persist cookies.json, and never leaks cookie values.
+    let output = run_cli(&run_args(
+        &workspace.dir,
+        "Cookie Flow",
+        "Dev",
+        &["--report", "json"],
+    ));
+    assert_eq!(exit_code(&output), 0, "stderr:\n{}", stderr_text(&output));
+    assert!(!workspace.dir.join("cookies.json").exists());
+    let stdout = stdout_text(&output);
+    assert!(
+        !stdout.contains("CLI_COOKIE_SECRET_42"),
+        "cookie leaked in JSON report:\n{stdout}"
+    );
+    for entry in fs::read_dir(workspace.dir.join("history")).unwrap() {
+        let content = fs::read_to_string(entry.unwrap().path()).unwrap();
+        assert!(
+            !content.contains("CLI_COOKIE_SECRET_42"),
+            "cookie leaked in history:\n{content}"
+        );
+    }
+
+    // 2. Disabling auto_send_cookies in workspace settings stops cookie forwarding -> 401 -> exit 1.
+    let mut settings = Settings::default();
+    settings.auto_send_cookies = Some(false);
+    workspace.workspace.save_settings(settings).unwrap();
+
+    let output = run_cli(&run_args(
+        &workspace.dir,
+        "Cookie Flow",
+        "Dev",
+        &["--report", "json"],
+    ));
+    assert_eq!(exit_code(&output), 1, "stderr:\n{}", stderr_text(&output));
+    let json = parse_json_stdout(&output);
+    assert_eq!(json["requests"][1]["http_status"], 401);
+
+    // 3. Enabling persist_cookies writes cookies.json and seeds subsequent CLI runs.
+    let mut persist_settings = Settings::default();
+    persist_settings.auto_send_cookies = Some(true);
+    persist_settings.auto_store_cookies = Some(true);
+    persist_settings.persist_cookies = Some(true);
+    workspace.workspace.save_settings(persist_settings).unwrap();
+
+    let output = run_cli(&run_args(
+        &workspace.dir,
+        "Cookie Flow",
+        "Dev",
+        &["--report", "json"],
+    ));
+    assert_eq!(exit_code(&output), 0, "stderr:\n{}", stderr_text(&output));
+    assert!(workspace.dir.join("cookies.json").exists());
+
+    let followup = run_cli(&run_args(
+        &workspace.dir,
+        "Cookie Check Only",
+        "Dev",
+        &["--report", "json"],
+    ));
+    assert_eq!(exit_code(&followup), 0, "stderr:\n{}", stderr_text(&followup));
+    let json = parse_json_stdout(&followup);
+    assert_eq!(json["requests"][0]["http_status"], 200);
+}
+
+#[test]
+fn cli_proxy_override_workspace_proxy_and_password_redaction() {
+    let proxy = StdProxyServer::start();
+    let mut workspace = new_workspace();
+
+    // Use a non-loopback hostname so reqwest routes HTTP through the proxy
+    // (loopback 127.0.0.1 is still routed by Proxy::all, and using an explicit
+    // dummy hostname guarantees zero accidental direct delivery).
+    let mut env = Environment::new("Dev");
+    env.variables
+        .push(Variable::new("baseUrl", "http://example.invalid"));
+    workspace.workspace.save_environment(env).unwrap();
+
+    let mut col = Collection::new("Proxy Test");
+    let mut req = Request::new("Via Proxy", HttpMethod::Get, "{{baseUrl}}/via-proxy");
+    req.scripts
+        .push_post_response("pm.test('proxied ok', () => pm.expect(pm.response.json().proxied).to.eql(true));");
+    col.items.push(Item::Request(req));
+    workspace.workspace.save_collection(col).unwrap();
+
+    // 1. CLI --proxy with inline credentials routes through proxy & redacts password everywhere.
+    let proxy_url = format!("http://proxyuser:CLI_PROXY_SECRET_777@{}", proxy.addr);
+    let output = run_cli(&run_args(
+        &workspace.dir,
+        "Proxy Test",
+        "Dev",
+        &["--proxy", &proxy_url, "--report", "json"],
+    ));
+    assert_eq!(exit_code(&output), 0, "stderr:\n{}", stderr_text(&output));
+    let recorded = proxy.recorded();
+    assert_eq!(recorded.len(), 1);
+    assert!(
+        recorded[0].header("proxy-authorization").is_some(),
+        "expected Proxy-Authorization header: {:?}",
+        recorded[0].headers
+    );
+    let stdout = stdout_text(&output);
+    let stderr = stderr_text(&output);
+    assert!(!stdout.contains("CLI_PROXY_SECRET_777"), "stdout:\n{stdout}");
+    assert!(!stderr.contains("CLI_PROXY_SECRET_777"), "stderr:\n{stderr}");
+    for entry in fs::read_dir(workspace.dir.join("history")).unwrap() {
+        let content = fs::read_to_string(entry.unwrap().path()).unwrap();
+        assert!(
+            !content.contains("CLI_PROXY_SECRET_777"),
+            "proxy password leaked in history:\n{content}"
+        );
+    }
+
+    // 2. Workspace settings.proxy applies when --proxy flag is omitted.
+    let mut settings = Settings::default();
+    settings.proxy = Some(ProxyConfig {
+        mode: ProxyMode::Custom,
+        url: Some(format!("http://{}", proxy.addr)),
+        username: Some("wsuser".to_string()),
+        password: Some("WS_PROXY_SECRET_555".to_string()),
+        no_proxy: None,
+    });
+    workspace.workspace.save_settings(settings).unwrap();
+
+    let output = run_cli(&run_args(
+        &workspace.dir,
+        "Proxy Test",
+        "Dev",
+        &["--report", "json"],
+    ));
+    assert_eq!(exit_code(&output), 0, "stderr:\n{}", stderr_text(&output));
+    assert_eq!(proxy.recorded().len(), 2);
+    assert!(!stdout_text(&output).contains("WS_PROXY_SECRET_555"));
+
+    // 3. Invalid --proxy URL exits with code 4 (InputInvalid) and redacts embedded password.
+    let bad = run_cli(&run_args(
+        &workspace.dir,
+        "Proxy Test",
+        "Dev",
+        &["--proxy", "ftp://user:BAD_PROXY_SECRET_888@127.0.0.1:9999"],
+    ));
+    assert_eq!(exit_code(&bad), 4, "stderr:\n{}", stderr_text(&bad));
+    assert!(
+        !stderr_text(&bad).contains("BAD_PROXY_SECRET_888"),
+        "stderr leaked bad proxy password:\n{}",
+        stderr_text(&bad)
+    );
+}
+
+#[test]
+fn cli_help_documents_transport_overrides() {
+    let output = run_cli(&["--help".to_string()]);
+    assert_eq!(exit_code(&output), 0);
+    let text = stdout_text(&output);
+    assert!(text.contains("--insecure"), "{text}");
+    assert!(text.contains("--no-follow-redirects"), "{text}");
+    assert!(text.contains("--proxy"), "{text}");
 }

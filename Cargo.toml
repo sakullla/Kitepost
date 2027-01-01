@@ -25,3 +25,4 @@ url = "2"
 percent-encoding = "2"
 base64 = "0.22"
 bytes = "1"
+yaml-rust2 = { version = "0.13", default-features = false }

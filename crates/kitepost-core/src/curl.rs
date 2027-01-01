@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{KitepostError, Result};
 use crate::model::{Auth, FormPart, HttpMethod, Param, Request, RequestBody};
-use crate::redact::{redact_request_snapshot, Redactor};
+use crate::redact::{redact_cookie_header_value, redact_request_snapshot, Redactor};
 
 /// One cURL option/construct that could not be converted equivalently.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1059,7 +1059,7 @@ pub fn import_curl(command: &str) -> Result<CurlImport> {
 // Export
 // ---------------------------------------------------------------------------
 
-fn encode_component(input: &str) -> String {
+pub(crate) fn encode_component(input: &str) -> String {
     // Keep `{{...}}` readable so variable references survive export/import.
     const ENCODE_SET: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
         .remove(b'-')
@@ -1098,7 +1098,7 @@ fn posix_quote(value: &str) -> String {
     out
 }
 
-fn build_full_url(url: &str, query: &[Param]) -> String {
+pub(crate) fn build_full_url(url: &str, query: &[Param]) -> String {
     let pairs: Vec<String> = query
         .iter()
         .filter(|param| param.enabled)
@@ -1119,6 +1119,33 @@ fn build_full_url(url: &str, query: &[Param]) -> String {
     }
 }
 
+fn upsert_header(headers: &mut Vec<(String, String)>, name: String, value: String) {
+    if let Some((_, existing_value)) = headers
+        .iter_mut()
+        .find(|(existing_key, _)| existing_key.eq_ignore_ascii_case(&name))
+    {
+        *existing_value = value;
+    } else {
+        headers.push((name, value));
+    }
+}
+
+fn upsert_query(query: &mut Vec<Param>, key: String, value: String) {
+    if let Some(existing) = query
+        .iter_mut()
+        .find(|param| param.enabled && param.key == key)
+    {
+        existing.value = value;
+    } else {
+        query.push(Param {
+            key,
+            value,
+            enabled: true,
+            secret: false,
+        });
+    }
+}
+
 /// Export a request as a copyable cURL command with secrets redacted (default).
 ///
 /// `{{variable}}` references are preserved and every argument is quoted using
@@ -1129,17 +1156,38 @@ pub fn export_curl(request: &Request) -> String {
 
 /// Export a request as a copyable cURL command.
 pub fn export_curl_with_options(request: &Request, options: CurlExportOptions) -> String {
+    export_curl_with_context(request, &request.auth, &Redactor::new(), options)
+}
+
+/// Export a request as a copyable cURL command using a resolved effective auth
+/// configuration and workspace/session redactor.
+pub fn export_curl_with_context(
+    request: &Request,
+    effective_auth: &Auth,
+    redactor: &Redactor,
+    options: CurlExportOptions,
+) -> String {
+    let mut working = request.clone();
+    working.auth = effective_auth.clone();
+
     let sanitized = if options.redact_secrets {
-        let redactor = Redactor::new();
-        redact_request_snapshot(request, &redactor)
+        let mut effective_redactor = redactor.clone();
+        effective_redactor.register_url_encoded_variants_for_existing();
+        let mut redacted = redact_request_snapshot(&working, &effective_redactor);
+        for header in &mut redacted.headers {
+            if header.enabled && header.key.eq_ignore_ascii_case("cookie") {
+                header.value = redact_cookie_header_value(&header.value, &effective_redactor);
+            }
+        }
+        redacted
     } else {
-        request.clone()
+        working
     };
 
     let mut headers: Vec<(String, String)> = sanitized
         .headers
         .iter()
-        .filter(|header| header.enabled)
+        .filter(|header| header.enabled && !header.key.trim().is_empty())
         .map(|header| (header.key.clone(), header.value.clone()))
         .collect();
     let mut query = sanitized.query.clone();
@@ -1148,28 +1196,33 @@ pub fn export_curl_with_options(request: &Request, options: CurlExportOptions) -
     match &sanitized.auth {
         Auth::Inherit | Auth::None => {}
         Auth::Basic { username, password } => {
+            headers.retain(|(key, _)| !key.eq_ignore_ascii_case("authorization"));
             basic_auth = Some(format!("{username}:{password}"));
         }
         Auth::Bearer { token } => {
-            headers.push(("Authorization".to_string(), format!("Bearer {token}")));
+            upsert_header(
+                &mut headers,
+                "Authorization".to_string(),
+                format!("Bearer {token}"),
+            );
         }
         Auth::ApiKey {
             location,
             key,
             value,
-        } => match location {
-            crate::model::ApiKeyLocation::Header => {
-                headers.push((key.clone(), value.clone()));
+        } => {
+            let trimmed_key = key.trim();
+            if !trimmed_key.is_empty() {
+                match location {
+                    crate::model::ApiKeyLocation::Header => {
+                        upsert_header(&mut headers, trimmed_key.to_string(), value.clone());
+                    }
+                    crate::model::ApiKeyLocation::Query => {
+                        upsert_query(&mut query, trimmed_key.to_string(), value.clone());
+                    }
+                }
             }
-            crate::model::ApiKeyLocation::Query => {
-                query.push(Param {
-                    key: key.clone(),
-                    value: value.clone(),
-                    enabled: true,
-                    secret: false,
-                });
-            }
-        },
+        }
     }
 
     let has_explicit_content_type = headers

@@ -10,6 +10,9 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::PathBuf;
 
+use kitepost_core::cookies::CookieJar;
+use kitepost_core::http::validate_proxy_config;
+use kitepost_core::model::{ProxyConfig, ProxyMode, Settings};
 use kitepost_core::redact::Redactor;
 use kitepost_core::report::{classify_exit, render, write_report_file, ExitCode, ReportFormat};
 use kitepost_core::runner::{plan_run, record_run_history, run_batch_blocking_interruptible, RunConfig};
@@ -35,6 +38,9 @@ struct RunArgs {
     secrets: Vec<SecretSource>,
     report: ReportFormat,
     report_file: Option<PathBuf>,
+    insecure: bool,
+    no_follow_redirects: bool,
+    proxy: Option<String>,
 }
 
 fn main() {
@@ -94,6 +100,9 @@ fn parse_run_args(args: &[String]) -> std::result::Result<CliAction, String> {
     let mut secrets: Vec<SecretSource> = Vec::new();
     let mut report = ReportFormat::Text;
     let mut report_file: Option<PathBuf> = None;
+    let mut insecure = false;
+    let mut no_follow_redirects = false;
+    let mut proxy: Option<String> = None;
 
     let mut index = 0usize;
     while index < args.len() {
@@ -153,6 +162,25 @@ fn parse_run_args(args: &[String]) -> std::result::Result<CliAction, String> {
                 }
                 report_file = Some(PathBuf::from(value));
             }
+            "--insecure" => {
+                if inline.is_some() {
+                    return Err("选项 --insecure 不接受参数值".to_string());
+                }
+                insecure = true;
+            }
+            "--no-follow-redirects" => {
+                if inline.is_some() {
+                    return Err("选项 --no-follow-redirects 不接受参数值".to_string());
+                }
+                no_follow_redirects = true;
+            }
+            "--proxy" => {
+                let value = option_value(name, inline, args, &mut index)?;
+                if value.trim().is_empty() {
+                    return Err("选项 --proxy 不能为空".to_string());
+                }
+                proxy = Some(value);
+            }
             other => {
                 return Err(format!("未知选项: {other}"));
             }
@@ -178,6 +206,9 @@ fn parse_run_args(args: &[String]) -> std::result::Result<CliAction, String> {
         secrets,
         report,
         report_file,
+        insecure,
+        no_follow_redirects,
+        proxy,
     }))
 }
 
@@ -261,6 +292,30 @@ fn print_error(redactor: &Redactor, error: &KitepostError) {
     }
 }
 
+fn build_run_config(
+    settings: &Settings,
+    cookies: CookieJar,
+    runtime_secrets: BTreeMap<String, String>,
+    insecure: bool,
+    no_follow_redirects: bool,
+    cli_proxy: Option<ProxyConfig>,
+) -> RunConfig {
+    let mut config = RunConfig::default()
+        .with_settings(settings)
+        .with_cookie_jar(cookies)
+        .with_runtime_secrets(runtime_secrets);
+    if insecure {
+        config.http_options.verify_tls = false;
+    }
+    if no_follow_redirects {
+        config.http_options.follow_redirects = false;
+    }
+    if let Some(proxy) = cli_proxy {
+        config.http_options.proxy = proxy;
+    }
+    config
+}
+
 fn execute_run(args: RunArgs) -> i32 {
     let workspace_path = args
         .workspace
@@ -272,12 +327,32 @@ fn execute_run(args: RunArgs) -> i32 {
         .environment
         .expect("parse_run_args guarantees --environment");
 
-    let (runtime_secrets, runtime_redactor) = match resolve_secrets(&args.secrets) {
+    let (runtime_secrets, mut runtime_redactor) = match resolve_secrets(&args.secrets) {
         Ok(values) => values,
         Err(message) => {
             eprintln!("错误: {message}");
             return ExitCode::InputInvalid.as_i32();
         }
+    };
+
+    let cli_proxy = match args.proxy {
+        Some(raw_url) => {
+            let proxy = ProxyConfig {
+                mode: ProxyMode::Custom,
+                url: Some(raw_url),
+                username: None,
+                password: None,
+                no_proxy: None,
+            };
+            runtime_redactor.register_proxy(&proxy);
+            runtime_redactor.register_url_encoded_variants_for_existing();
+            if let Err(error) = validate_proxy_config(&proxy) {
+                print_error(&runtime_redactor, &error);
+                return ExitCode::InputInvalid.as_i32();
+            }
+            Some(proxy)
+        }
+        None => None,
     };
 
     let mut workspace = match Workspace::open(&workspace_path) {
@@ -305,9 +380,14 @@ fn execute_run(args: RunArgs) -> i32 {
         }
     };
 
-    let mut config = RunConfig::default();
-    config.timeout_ms = workspace.settings().default_timeout_ms;
-    config.runtime_secrets = runtime_secrets;
+    let config = build_run_config(
+        workspace.settings(),
+        workspace.cookies().clone(),
+        runtime_secrets,
+        args.insecure,
+        args.no_follow_redirects,
+        cli_proxy,
+    );
 
     let plan = match plan_run(
         &collection,
@@ -329,6 +409,15 @@ fn execute_run(args: RunArgs) -> i32 {
             return ExitCode::from_error(&error).as_i32();
         }
     };
+
+    // Persist updated cookies only when the workspace explicitly opts in.
+    if workspace.settings().persist_cookies == Some(true) {
+        workspace.set_cookies(report.cookie_jar.clone());
+        if let Err(error) = workspace.persist_cookies_if_enabled() {
+            let safe = error.redacted(&report.redactor);
+            eprintln!("警告: 保存 Cookie 失败: {}", safe.message);
+        }
+    }
 
     // Persist sanitized history snapshots for sent requests. Runtime secrets
     // are redacted before anything is written to disk.
@@ -386,6 +475,9 @@ fn print_help() {
     println!("  --secret-file <path>            从文件读取 NAME=VALUE 行（# 注释）或 JSON 对象");
     println!("  --report <text|json>            报告格式（默认 text）");
     println!("  --report-file <path>            额外将报告写入文件");
+    println!("  --insecure                      跳过 TLS 证书校验（覆盖工作区默认配置）");
+    println!("  --no-follow-redirects           禁止自动跟随 HTTP 重定向（覆盖工作区默认配置）");
+    println!("  --proxy <url>                   使用自定义代理（http/https/socks5/socks5h）");
     println!("  -h, --help                      显示帮助");
     println!("  -V, --version                   显示版本");
     println!();
@@ -397,5 +489,137 @@ fn print_help() {
     println!("  4  输入无效（参数/工作区/集合/环境/报告写入）");
     println!("  5  缺少必需变量或请求前置校验阻止发送");
     println!();
-    println!("运行时注入的 --secret 值不会写入工作区文件；报告、终端输出与历史均经过脱敏。");
+    println!("运行时注入的 --secret 值与代理密码不会写入工作区文件；报告、终端输出与历史均经过脱敏。");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vec_args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| (*item).to_string()).collect()
+    }
+
+    #[test]
+    fn parse_run_args_supports_transport_overrides() {
+        let action = parse_args(&vec_args(&[
+            "run",
+            "--workspace",
+            "/tmp/ws",
+            "--collection",
+            "Demo",
+            "--environment",
+            "Dev",
+            "--insecure",
+            "--no-follow-redirects",
+            "--proxy",
+            "http://127.0.0.1:8888",
+        ]))
+        .expect("parse args");
+        let CliAction::Run(run) = action else {
+            panic!("expected Run action");
+        };
+        assert!(run.insecure);
+        assert!(run.no_follow_redirects);
+        assert_eq!(run.proxy.as_deref(), Some("http://127.0.0.1:8888"));
+    }
+
+    #[test]
+    fn parse_run_args_rejects_invalid_transport_flags() {
+        assert!(parse_args(&vec_args(&[
+            "run",
+            "--workspace",
+            "/tmp/ws",
+            "--collection",
+            "Demo",
+            "--environment",
+            "Dev",
+            "--insecure=true",
+        ]))
+        .is_err());
+
+        assert!(parse_args(&vec_args(&[
+            "run",
+            "--workspace",
+            "/tmp/ws",
+            "--collection",
+            "Demo",
+            "--environment",
+            "Dev",
+            "--no-follow-redirects=1",
+        ]))
+        .is_err());
+
+        assert!(parse_args(&vec_args(&[
+            "run",
+            "--workspace",
+            "/tmp/ws",
+            "--collection",
+            "Demo",
+            "--environment",
+            "Dev",
+            "--proxy",
+            "   ",
+        ]))
+        .is_err());
+    }
+
+    #[test]
+    fn build_run_config_reads_workspace_settings_and_applies_cli_overrides() {
+        let settings = Settings {
+            active_environment_id: None,
+            default_timeout_ms: Some(4500),
+            follow_redirects: Some(true),
+            max_redirects: Some(4),
+            verify_tls: Some(true),
+            proxy: Some(ProxyConfig {
+                mode: ProxyMode::Direct,
+                url: None,
+                username: None,
+                password: None,
+                no_proxy: None,
+            }),
+            auto_send_cookies: Some(false),
+            auto_store_cookies: Some(false),
+            persist_cookies: Some(false),
+        };
+
+        let inherited = build_run_config(
+            &settings,
+            CookieJar::new(),
+            BTreeMap::new(),
+            false,
+            false,
+            None,
+        );
+        assert_eq!(inherited.timeout_ms, Some(4500));
+        assert!(inherited.http_options.follow_redirects);
+        assert_eq!(inherited.http_options.max_redirects, 4);
+        assert!(inherited.http_options.verify_tls);
+        assert_eq!(inherited.http_options.proxy.mode, ProxyMode::Direct);
+        assert!(!inherited.http_options.auto_send_cookies);
+        assert!(!inherited.http_options.auto_store_cookies);
+
+        let overridden = build_run_config(
+            &settings,
+            CookieJar::new(),
+            BTreeMap::new(),
+            true,
+            true,
+            Some(ProxyConfig {
+                mode: ProxyMode::Custom,
+                url: Some("socks5://127.0.0.1:1080".to_string()),
+                username: None,
+                password: None,
+                no_proxy: None,
+            }),
+        );
+        assert!(!overridden.http_options.verify_tls);
+        assert!(!overridden.http_options.follow_redirects);
+        assert_eq!(overridden.http_options.proxy.mode, ProxyMode::Custom);
+        assert_eq!(
+            overridden.http_options.proxy.url.as_deref(),
+            Some("socks5://127.0.0.1:1080")
+        );
+    }
 }

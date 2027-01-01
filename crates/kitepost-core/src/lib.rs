@@ -7,12 +7,14 @@ pub mod cookies;
 pub mod curl;
 pub mod error;
 pub mod http;
+pub mod import_openapi;
 pub mod import_postman;
 pub mod model;
 pub mod redact;
 pub mod report;
 pub mod runner;
 pub mod script;
+pub mod snippets;
 pub mod store;
 pub mod template;
 
