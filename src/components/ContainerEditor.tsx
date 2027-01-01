@@ -1,4 +1,5 @@
 import type { Auth, Collection, Folder, Scripts, Variable } from "../types";
+import type { ResolvedVariable } from "../variables";
 import { AuthEditor } from "./AuthEditor";
 import { VariablesEditor } from "./KeyValueEditor";
 import { ScriptsEditor } from "./ScriptsEditor";
@@ -12,6 +13,7 @@ interface ContainerEditorProps {
   scripts: Scripts;
   effectiveAuthValue?: Auth;
   inheritLabel?: string;
+  variableScope?: Map<string, ResolvedVariable>;
   dirty?: boolean;
   onChangeName: (name: string) => void;
   onChangeDescription: (description: string) => void;
@@ -32,6 +34,7 @@ export function ContainerEditor(props: ContainerEditorProps) {
     scripts,
     effectiveAuthValue,
     inheritLabel,
+    variableScope,
     dirty,
     onChangeName,
     onChangeDescription,
@@ -89,6 +92,7 @@ export function ContainerEditor(props: ContainerEditorProps) {
           onChange={onChangeAuth}
           effective={effectiveAuthValue}
           inheritLabel={inheritLabel}
+          variableScope={variableScope}
         />
       </section>
 

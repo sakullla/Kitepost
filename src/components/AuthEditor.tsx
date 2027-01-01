@@ -1,11 +1,19 @@
+import { useEffect, useState } from "react";
+
 import { authSummary } from "../lib";
 import type { Auth } from "../types";
+import type { ResolvedVariable } from "../variables";
+import { VariableInput } from "./VariableInput";
 
 interface AuthEditorProps {
   auth: Auth;
   onChange: (auth: Auth) => void;
   effective?: Auth;
   inheritLabel?: string;
+  variableScope?: Map<string, ResolvedVariable>;
+  onAddMissingVariable?: (name: string, target: "environment" | "collection") => void;
+  canAddToEnvironment?: boolean;
+  canAddToCollection?: boolean;
 }
 
 function changeType(current: Auth, type: Auth["type"]): Auth {
@@ -30,7 +38,18 @@ export function AuthEditor({
   onChange,
   effective,
   inheritLabel = "上级配置",
+  variableScope,
+  onAddMissingVariable,
+  canAddToEnvironment = true,
+  canAddToCollection = false,
 }: AuthEditorProps) {
+  const [showSecret, setShowSecret] = useState(false);
+
+  // Reset visibility whenever auth type changes.
+  useEffect(() => {
+    setShowSecret(false);
+  }, [auth.type]);
+
   return (
     <div className="auth-editor">
       <label className="field">
@@ -63,22 +82,42 @@ export function AuthEditor({
         <div className="field-row">
           <label className="field">
             <span>用户名</span>
-            <input
+            <VariableInput
               aria-label="Basic 用户名"
               value={auth.username}
               placeholder="用户名或 {{变量}}"
-              onChange={(event) => onChange({ ...auth, username: event.target.value })}
+              variableScope={variableScope}
+              onAddMissingVariable={onAddMissingVariable}
+              canAddToEnvironment={canAddToEnvironment}
+              canAddToCollection={canAddToCollection}
+              onChange={(username) => onChange({ ...auth, username })}
             />
           </label>
           <label className="field">
             <span>密码</span>
-            <input
-              aria-label="Basic 密码"
-              type="password"
-              value={auth.password}
-              placeholder="密码或 {{变量}}"
-              onChange={(event) => onChange({ ...auth, password: event.target.value })}
-            />
+            <div className="secret-input-row">
+              <VariableInput
+                aria-label="Basic 密码"
+                type={showSecret ? "text" : "password"}
+                value={auth.password}
+                placeholder="密码或 {{变量}}"
+                fieldSecret
+                variableScope={variableScope}
+                onAddMissingVariable={onAddMissingVariable}
+                canAddToEnvironment={canAddToEnvironment}
+                canAddToCollection={canAddToCollection}
+                onChange={(password) => onChange({ ...auth, password })}
+              />
+              <button
+                type="button"
+                className="secondary-button small secret-toggle-button"
+                aria-label={showSecret ? "隐藏 Basic 密码" : "显示 Basic 密码"}
+                aria-pressed={showSecret}
+                onClick={() => setShowSecret((visible) => !visible)}
+              >
+                {showSecret ? "隐藏" : "显示"}
+              </button>
+            </div>
           </label>
         </div>
       )}
@@ -86,13 +125,29 @@ export function AuthEditor({
       {auth.type === "bearer" && (
         <label className="field">
           <span>Token</span>
-          <input
-            aria-label="Bearer Token"
-            type="password"
-            value={auth.token}
-            placeholder="{{token}}"
-            onChange={(event) => onChange({ ...auth, token: event.target.value })}
-          />
+          <div className="secret-input-row">
+            <VariableInput
+              aria-label="Bearer Token"
+              type={showSecret ? "text" : "password"}
+              value={auth.token}
+              placeholder="{{token}}"
+              fieldSecret
+              variableScope={variableScope}
+              onAddMissingVariable={onAddMissingVariable}
+              canAddToEnvironment={canAddToEnvironment}
+              canAddToCollection={canAddToCollection}
+              onChange={(token) => onChange({ ...auth, token })}
+            />
+            <button
+              type="button"
+              className="secondary-button small secret-toggle-button"
+              aria-label={showSecret ? "隐藏 Bearer Token" : "显示 Bearer Token"}
+              aria-pressed={showSecret}
+              onClick={() => setShowSecret((visible) => !visible)}
+            >
+              {showSecret ? "隐藏" : "显示"}
+            </button>
+          </div>
         </label>
       )}
 
@@ -116,22 +171,42 @@ export function AuthEditor({
           </label>
           <label className="field">
             <span>名称</span>
-            <input
+            <VariableInput
               aria-label="API Key 名称"
               value={auth.key}
               placeholder="例如 X-API-Key"
-              onChange={(event) => onChange({ ...auth, key: event.target.value })}
+              variableScope={variableScope}
+              onAddMissingVariable={onAddMissingVariable}
+              canAddToEnvironment={canAddToEnvironment}
+              canAddToCollection={canAddToCollection}
+              onChange={(key) => onChange({ ...auth, key })}
             />
           </label>
           <label className="field">
             <span>值</span>
-            <input
-              aria-label="API Key 值"
-              type="password"
-              value={auth.value}
-              placeholder="值或 {{变量}}"
-              onChange={(event) => onChange({ ...auth, value: event.target.value })}
-            />
+            <div className="secret-input-row">
+              <VariableInput
+                aria-label="API Key 值"
+                type={showSecret ? "text" : "password"}
+                value={auth.value}
+                placeholder="值或 {{变量}}"
+                fieldSecret
+                variableScope={variableScope}
+                onAddMissingVariable={onAddMissingVariable}
+                canAddToEnvironment={canAddToEnvironment}
+                canAddToCollection={canAddToCollection}
+                onChange={(value) => onChange({ ...auth, value })}
+              />
+              <button
+                type="button"
+                className="secondary-button small secret-toggle-button"
+                aria-label={showSecret ? "隐藏 API Key 值" : "显示 API Key 值"}
+                aria-pressed={showSecret}
+                onClick={() => setShowSecret((visible) => !visible)}
+              >
+                {showSecret ? "隐藏" : "显示"}
+              </button>
+            </div>
           </label>
         </div>
       )}

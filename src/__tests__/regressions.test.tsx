@@ -1,3 +1,4 @@
+import { EditorView } from "@codemirror/view";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
@@ -342,8 +343,8 @@ describe("T7-A2 回归修复", () => {
 
     // Environment secret reveal resets when switching environments.
     fireEvent.click(screen.getByRole("tab", { name: "环境" }));
-    expect(await screen.findByLabelText("环境名称")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "选择环境 开发" }));
+    expect(await screen.findByLabelText("环境名称")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "显示变量值 2" }));
     expect(screen.getByDisplayValue("dev-secret")).toBeInTheDocument();
 
@@ -360,6 +361,7 @@ describe("T7-A2 回归修复", () => {
 
     await renderApp(backend);
     fireEvent.click(screen.getByRole("tab", { name: "环境" }));
+    fireEvent.click(screen.getByRole("button", { name: "选择环境 开发" }));
     expect(await screen.findByLabelText("环境名称")).toBeInTheDocument();
 
     fireEvent.change(screen.getByLabelText("环境名称"), { target: { value: "开发未保存" } });
@@ -367,11 +369,13 @@ describe("T7-A2 回归修复", () => {
       target: { value: "http://unsaved.local" },
     });
 
-    // Creating another environment triggers reloadWorkspace().
+    // Creating another environment triggers reloadWorkspace() and opens the new env tab.
     fireEvent.change(screen.getByLabelText("新环境名称"), { target: { value: "新环境" } });
     fireEvent.click(screen.getByRole("button", { name: "新建环境" }));
     expect(await screen.findByRole("button", { name: "选择环境 新环境" })).toBeInTheDocument();
 
+    // Switching back to 开发 tab preserves its unsaved edits.
+    fireEvent.click(screen.getByRole("button", { name: "选择环境 开发" }));
     expect(screen.getByLabelText("环境名称")).toHaveValue("开发未保存");
     expect(screen.getByLabelText("变量值 1")).toHaveValue("http://unsaved.local");
     expect(backend.environments.find((env) => env.id === dev.id)?.name).toBe("开发");
@@ -394,6 +398,7 @@ describe("T7-A2 回归修复", () => {
     expect((screen.getByLabelText("环境切换器") as HTMLSelectElement).value).toBe(dev.id);
 
     fireEvent.click(screen.getByRole("tab", { name: "环境" }));
+    fireEvent.click(screen.getByRole("button", { name: "选择环境 开发" }));
     expect(await screen.findByLabelText("环境名称")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "删除环境" }));
     fireEvent.click(screen.getByRole("button", { name: "确认删除" }));
@@ -424,13 +429,20 @@ describe("T7-A2 回归修复", () => {
     fireEvent.click(screen.getByRole("button", { name: /^GET\s+脚本请求$/ }));
     fireEvent.click(screen.getByRole("tab", { name: "脚本" }));
 
-    expect(screen.getByLabelText("前置脚本 1")).toHaveValue("const a = 1;");
-    expect(screen.getByLabelText("前置脚本 2")).toHaveValue("const a = 2;");
-    expect(screen.getByLabelText("响应脚本 1")).toHaveValue("pm.test('ok', () => {});");
+    const readCode = (label: string) =>
+      EditorView.findFromDOM(screen.getByLabelText(label))!.state.doc.toString();
+    const writeCode = (label: string, code: string) => {
+      const view = EditorView.findFromDOM(screen.getByLabelText(label))!;
+      act(() => {
+        view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: code } });
+      });
+    };
 
-    fireEvent.change(screen.getByLabelText("前置脚本 1"), {
-      target: { value: "const a = 10;" },
-    });
+    expect(readCode("前置脚本 1")).toBe("const a = 1;");
+    expect(readCode("前置脚本 2")).toBe("const a = 2;");
+    expect(readCode("响应脚本 1")).toBe("pm.test('ok', () => {});");
+
+    writeCode("前置脚本 1", "const a = 10;");
     fireEvent.click(screen.getByRole("button", { name: "保存请求" }));
     await waitFor(() => {
       const item = backend.collections[0].items[0] as {
@@ -451,10 +463,8 @@ describe("T7-A2 回归修复", () => {
 
     // Adding and deleting individual events preserves remaining boundaries.
     fireEvent.click(screen.getByRole("button", { name: "添加响应脚本" }));
-    expect(screen.getByLabelText("响应脚本 2")).toHaveValue("");
-    fireEvent.change(screen.getByLabelText("响应脚本 2"), {
-      target: { value: "const b = 3;" },
-    });
+    expect(readCode("响应脚本 2")).toBe("");
+    writeCode("响应脚本 2", "const b = 3;");
     fireEvent.click(screen.getByRole("button", { name: "删除响应脚本 1" }));
     fireEvent.click(screen.getByRole("button", { name: "保存请求" }));
     await waitFor(() => {

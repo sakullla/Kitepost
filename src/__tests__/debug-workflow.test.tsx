@@ -1,3 +1,4 @@
+import { EditorView } from "@codemirror/view";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
@@ -20,6 +21,22 @@ function click(name: string) {
 
 function enter(label: string, value: string) {
   fireEvent.change(screen.getByLabelText(label), { target: { value } });
+}
+
+function enterCode(label: string, value: string) {
+  const el = screen.getByLabelText(label);
+  const view = EditorView.findFromDOM(el);
+  if (!view) throw new Error(`CodeMirror EditorView not found for ${label}`);
+  act(() => {
+    view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: value } });
+  });
+}
+
+function readCode(label: string): string {
+  const el = screen.getByLabelText(label);
+  const view = EditorView.findFromDOM(el);
+  if (!view) throw new Error(`CodeMirror EditorView not found for ${label}`);
+  return view.state.doc.toString();
 }
 
 describe("日常调试", () => {
@@ -140,16 +157,16 @@ describe("日常调试", () => {
     fireEvent.click(screen.getByRole("tab", { name: "请求体" }));
     enter("请求体类型", "raw");
     const raw = String.raw`{"id":9007199254740993,"id":1.00,"text":"a, \"b\" {{key}}","children":[{},[]]}`;
-    enter("请求体内容", raw);
+    enterCode("请求体内容", raw);
     click("格式化 JSON");
-    const formatted = (screen.getByLabelText("请求体内容") as HTMLTextAreaElement).value;
+    const formatted = readCode("请求体内容");
     expect(formatted).toContain('\n  "id": 9007199254740993,\n  "id": 1.00,');
     expect(formatted).toContain(String.raw`"text": "a, \"b\" {{key}}"`);
     expect(JSON.parse(formatted)).toEqual(JSON.parse(raw));
-    enter("请求体内容", '{"id":{{id}}}');
+    enterCode("请求体内容", '{"id":{{id}}}');
     click("格式化 JSON");
     expect(screen.getByRole("alert")).toHaveTextContent("已保留原文");
-    expect(screen.getByLabelText("请求体内容")).toHaveValue('{"id":{{id}}}');
+    expect(readCode("请求体内容")).toBe('{"id":{{id}}}');
   });
 
   it("选择上传文件并设置超时，发送携带完整草稿", async () => {
@@ -190,6 +207,7 @@ describe("日常调试", () => {
     click("GET 示例请求");
     const tab = (name: string) => fireEvent.click(screen.getByRole("tab", { name }));
     tab("环境");
+    click("选择环境 开发");
     click("显示变量值 1");
     enter("变量值 1", "new-value");
     enter("环境名称", "开发二");

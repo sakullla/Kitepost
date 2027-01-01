@@ -355,6 +355,7 @@ export function itemToRequest(item: Request & { type?: string }): Request {
     auth: item.auth ?? { type: "inherit" },
     scripts: item.scripts ?? { events: [] },
     timeout_ms: item.timeout_ms,
+    http_options: item.http_options ?? null,
   };
 }
 

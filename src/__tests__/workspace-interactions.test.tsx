@@ -110,8 +110,8 @@ describe("集合、历史、环境与鉴权交互", () => {
     );
 
     fireEvent.click(screen.getByRole("tab", { name: "环境" }));
-    expect(await screen.findByLabelText("环境名称")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "选择环境 开发" }));
+    expect(await screen.findByLabelText("环境名称")).toBeInTheDocument();
     // Secret value is masked by default.
     expect(screen.queryByDisplayValue("dev-secret-value")).not.toBeInTheDocument();
     expect(screen.getByLabelText("变量值 2")).toHaveValue("••••••••");
@@ -129,6 +129,7 @@ describe("集合、历史、环境与鉴权交互", () => {
     });
     expect((screen.getByLabelText("环境切换器") as HTMLSelectElement).value).toBe(prod.id);
 
+    fireEvent.click(screen.getByRole("tab", { name: /查询用户/ }));
     fireEvent.click(screen.getByRole("button", { name: "发送" }));
     expect(await screen.findByTestId("response-status")).toBeInTheDocument();
 

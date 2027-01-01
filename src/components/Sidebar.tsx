@@ -51,6 +51,11 @@ interface SidebarProps {
   onCreateEnvironment: (name: string) => Promise<boolean>;
   onSaveEnvironment: (environment: Environment) => Promise<boolean>;
   onDeleteEnvironment: (id: string) => Promise<void>;
+  onOpenEnvironment?: (environment: Environment) => void;
+  onSetActiveEnvironment?: (id: string | null) => Promise<void> | void;
+  onDuplicateEnvironment?: (environment: Environment) => Promise<void> | void;
+  selectedEnvironmentId?: string | null;
+  dirtyEnvironmentIds?: Set<string>;
 }
 
 function flattenFolders(collection: Collection): { folder: Folder; depth: number }[] {
@@ -377,6 +382,11 @@ export const Sidebar = memo(function Sidebar(props: SidebarProps) {
     onCreateEnvironment,
     onSaveEnvironment,
     onDeleteEnvironment,
+    onOpenEnvironment,
+    onSetActiveEnvironment,
+    onDuplicateEnvironment,
+    selectedEnvironmentId,
+    dirtyEnvironmentIds,
   } = props;
 
   const [search, setSearch] = useState("");
@@ -763,9 +773,14 @@ export const Sidebar = memo(function Sidebar(props: SidebarProps) {
         visible={activeTab === "environments"}
         environments={environments}
         activeEnvironmentId={activeEnvironmentId}
+        selectedEnvironmentId={selectedEnvironmentId}
+        dirtyEnvironmentIds={dirtyEnvironmentIds}
         onCreate={onCreateEnvironment}
         onSave={onSaveEnvironment}
         onDelete={onDeleteEnvironment}
+        onOpenEnvironment={onOpenEnvironment}
+        onSetActiveEnvironment={onSetActiveEnvironment}
+        onDuplicateEnvironment={onDuplicateEnvironment}
       />
     </aside>
   );

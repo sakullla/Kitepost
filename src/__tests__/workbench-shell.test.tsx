@@ -407,7 +407,7 @@ describe("R3 全局命令面板与统一快捷键中心", () => {
     fireEvent.change(input3, { target: { value: "编辑环境 生产" } });
     fireEvent.keyDown(input3, { key: "Enter" });
     expect(screen.getByLabelText("环境设置")).toBeInTheDocument();
-    expect(screen.getByLabelText("标签环境名称")).toHaveValue("生产环境");
+    expect(screen.getByLabelText("环境名称")).toHaveValue("生产环境");
 
     // English fuzzy match for dark theme.
     fireEvent.keyDown(window, { key: "k", ctrlKey: true });
@@ -730,7 +730,7 @@ describe("T4-A2 返修回归验证（焦点恢复、首帧主题、状态码语�
       target: { value: "编辑环境 预发环境" },
     });
     fireEvent.keyDown(screen.getByLabelText("搜索请求、环境或命令"), { key: "Enter" });
-    fireEvent.change(screen.getByLabelText("标签环境名称"), { target: { value: "预发环境-草稿" } });
+    fireEvent.change(screen.getByLabelText("环境名称"), { target: { value: "预发环境-草稿" } });
 
     // Open request and send it -> triggers reloadWorkspace() with new "token" variable.
     fireEvent.click(screen.getByRole("button", { name: /^POST\s+登录接口$/ }));
@@ -743,7 +743,7 @@ describe("T4-A2 返修回归验证（焦点恢复、首帧主题、状态码语�
     expect(screen.getByLabelText("变量值 2")).toHaveValue("from-script");
 
     // Edit name and save -> token written by script must be preserved!
-    fireEvent.change(screen.getByLabelText("标签环境名称"), { target: { value: "开发环境-已改名" } });
+    fireEvent.change(screen.getByLabelText("环境名称"), { target: { value: "开发环境-已改名" } });
     fireEvent.click(screen.getByRole("button", { name: "保存环境" }));
     await waitFor(() => {
       const saved = backend.environments.find((item) => item.id === dev.id)!;
@@ -753,7 +753,7 @@ describe("T4-A2 返修回归验证（焦点恢复、首帧主题、状态码语�
 
     // Dirty 预发环境 tab preserved its unsaved draft across workspace reloads.
     fireEvent.click(screen.getByRole("tab", { name: /预发环境-草稿/ }));
-    expect(screen.getByLabelText("标签环境名称")).toHaveValue("预发环境-草稿");
+    expect(screen.getByLabelText("环境名称")).toHaveValue("预发环境-草稿");
   });
 
   it("CommandPalette 与 Modal 避让 WebKitGTK keyCode=229 输入法组合态，方向键导航自动滚入可视区", async () => {

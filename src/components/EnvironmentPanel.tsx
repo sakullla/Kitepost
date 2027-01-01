@@ -1,48 +1,36 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 
 import type { Environment } from "../types";
-import { VariablesEditor } from "./KeyValueEditor";
 
 interface EnvironmentPanelProps {
   visible: boolean;
   environments: Environment[];
   activeEnvironmentId: string | null;
+  selectedEnvironmentId?: string | null;
+  dirtyEnvironmentIds?: Set<string>;
   onCreate: (name: string) => Promise<boolean>;
-  onSave: (environment: Environment) => Promise<boolean>;
+  onSave?: (environment: Environment) => Promise<boolean>;
   onDelete: (id: string) => Promise<void>;
+  onOpenEnvironment?: (environment: Environment) => void;
+  onSetActiveEnvironment?: (id: string | null) => Promise<void> | void;
+  onDuplicateEnvironment?: (environment: Environment) => Promise<void> | void;
 }
 
 export function EnvironmentPanel({
   visible,
   environments,
   activeEnvironmentId,
+  selectedEnvironmentId = null,
+  dirtyEnvironmentIds,
   onCreate,
-  onSave,
   onDelete,
+  onOpenEnvironment,
+  onSetActiveEnvironment,
+  onDuplicateEnvironment,
 }: EnvironmentPanelProps) {
-  const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [drafts, setDrafts] = useState<Record<string, Environment>>({});
   const [newName, setNewName] = useState("");
   const [busy, setBusy] = useState(false);
-  const selected = environments.find((item) => item.id === selectedId) ?? environments[0];
-  const draft = selected && (drafts[selected.id] ?? selected);
-  const setDraft = (value: Environment) => {
-    setDrafts((current) => ({ ...current, [value.id]: value }));
-  };
 
-  useEffect(() => {
-    if (selected?.id) setSelectedId(selected.id);
-    setDrafts((current) => {
-      const removed = Object.keys(current).filter((id) => !environments.some((env) => env.id === id));
-      if (!removed.length) return current;
-      const next = { ...current };
-      for (const id of removed) delete next[id];
-      return next;
-    });
-  }, [environments, selected?.id]);
-
-  // Unmount the variable editor on tab changes so revealed secrets are masked
-  // again, while preserving unsaved values in memory for each environment.
   if (!visible) return null;
 
   const create = async () => {
@@ -52,25 +40,6 @@ export function EnvironmentPanel({
     setBusy(true);
     try {
       if (await onCreate(newName.trim())) setNewName("");
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const save = async () => {
-    if (!draft || busy) {
-      return;
-    }
-    setBusy(true);
-    try {
-      if (await onSave(draft)) {
-        setDrafts((current) => {
-          if (current[draft.id] !== draft) return current;
-          const next = { ...current };
-          delete next[draft.id];
-          return next;
-        });
-      }
     } finally {
       setBusy(false);
     }
@@ -96,68 +65,79 @@ export function EnvironmentPanel({
         </button>
       </form>
 
-      {environments.length === 0 && <p className="muted">暂无环境</p>}
+      {environments.length === 0 && (
+        <p className="muted">暂无环境，创建后可在主工作区编辑变量。</p>
+      )}
 
       <ul className="env-list">
-        {environments.map((environment) => (
-          <li key={environment.id}>
-            <button
-              type="button"
-              className={`env-item ${selected?.id === environment.id ? "active" : ""}`}
-              aria-label={`选择环境 ${environment.name}`}
-              onClick={() => setSelectedId(environment.id)}
-            >
-              <span>{environment.name}</span>
-              {drafts[environment.id] && <span className="dirty-pill">未保存</span>}
-              {environment.id === activeEnvironmentId && (
-                <span className="badge ok">当前</span>
-              )}
-            </button>
-          </li>
-        ))}
+        {environments.map((environment) => {
+          const isActive = environment.id === activeEnvironmentId;
+          const isSelected = environment.id === selectedEnvironmentId;
+          const isDirty = dirtyEnvironmentIds?.has(environment.id) ?? false;
+          const enabledCount = environment.variables.filter(
+            (v) => v.enabled && v.key.trim() !== "",
+          ).length;
+
+          return (
+            <li key={environment.id} className="env-list-entry">
+              <div className={`env-card${isSelected ? " active" : ""}`}>
+                <button
+                  type="button"
+                  className={`env-item${isSelected ? " active" : ""}`}
+                  aria-label={`选择环境 ${environment.name}`}
+                  onClick={() => onOpenEnvironment?.(environment)}
+                >
+                  <span className="env-item-name" title={environment.name}>
+                    {environment.name}
+                  </span>
+                  <span className="env-item-meta">
+                    <span className="env-var-count">{enabledCount} 项</span>
+                    {isDirty && <span className="dirty-pill">未保存</span>}
+                    {isActive && <span className="badge ok">当前</span>}
+                  </span>
+                </button>
+                <div className="env-card-actions">
+                  {onSetActiveEnvironment && (
+                    <button
+                      type="button"
+                      className="link-button"
+                      aria-label={
+                        isActive
+                          ? `取消激活环境 ${environment.name}`
+                          : `设为当前环境 ${environment.name}`
+                      }
+                      onClick={() => void onSetActiveEnvironment(isActive ? null : environment.id)}
+                    >
+                      {isActive ? "取消当前" : "设为当前"}
+                    </button>
+                  )}
+                  {onDuplicateEnvironment && (
+                    <button
+                      type="button"
+                      className="link-button"
+                      aria-label={`复制环境 ${environment.name}`}
+                      onClick={() => void onDuplicateEnvironment(environment)}
+                    >
+                      复制
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="link-button danger"
+                    aria-label={`删除环境 ${environment.name}`}
+                    onClick={() => void onDelete(environment.id)}
+                  >
+                    删除
+                  </button>
+                </div>
+              </div>
+            </li>
+          );
+        })}
       </ul>
 
-      {draft && (
-        <div
-          className="env-editor"
-          onKeyDown={(event) => {
-            if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") {
-              event.preventDefault();
-              if (!event.repeat && !event.nativeEvent.isComposing) void save();
-            }
-          }}
-        >
-          <label className="field">
-            <span>环境名称</span>
-            <input
-              aria-label="环境名称"
-              value={draft.name}
-              onChange={(event) => setDraft({ ...draft, name: event.target.value })}
-            />
-          </label>
-          <h3>环境变量</h3>
-          <VariablesEditor
-            key={draft.id}
-            variables={draft.variables}
-            onChange={(variables) => setDraft({ ...draft, variables })}
-          />
-          <div className="button-row">
-            <button type="button" className="primary-button small" disabled={busy} onClick={() => void save()}>
-              保存环境
-            </button>
-            <button
-              type="button"
-              className="secondary-button small danger-outline"
-              disabled={busy}
-              onClick={() => void onDelete(draft.id)}
-            >
-              删除环境
-            </button>
-          </div>
-          {draft.variables.some((variable) => variable.secret) && (
-            <p className="hint">敏感变量默认遮罩显示，点击“显示”可临时查看明文。</p>
-          )}
-        </div>
+      {environments.length > 0 && (
+        <p className="hint">点击环境名称可在右侧主工作区宽敞编辑、筛选与批量维护环境变量。</p>
       )}
     </div>
   );

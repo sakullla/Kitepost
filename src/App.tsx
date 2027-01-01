@@ -4,8 +4,8 @@ import { tauriBackend, type Backend } from "./backend";
 import { CommandPalette } from "./components/CommandPalette";
 import { ContainerEditor } from "./components/ContainerEditor";
 import { CurlExportDialog, CurlImportDialog } from "./components/CurlDialogs";
+import { EnvironmentWorkspace } from "./components/EnvironmentWorkspace";
 import { ImportExportDialog } from "./components/ImportExportDialog";
-import { VariablesEditor } from "./components/KeyValueEditor";
 import { ConfirmDialog, Modal, type Confirmation } from "./components/Modal";
 import { RequestEditor } from "./components/RequestEditor";
 import { ResponsePanel } from "./components/ResponsePanel";
@@ -19,6 +19,7 @@ import {
   useShortcuts,
 } from "./hooks/useShortcuts";
 import {
+  clone,
   effectiveAuth,
   errorKindLabel,
   findFolderInCollection,
@@ -28,6 +29,12 @@ import {
   itemToFolder,
   normalizeError,
 } from "./lib";
+import {
+  getSafePreviewValue,
+  resolveScopeMap,
+  sourceKindShortLabel,
+  type ResolvedVariable,
+} from "./variables";
 import {
   IDLE_RESPONSE,
   activateTab,
@@ -370,6 +377,29 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
   const [showCommandPalette, setShowCommandPalette] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
   const [showCookieManager, setShowCookieManager] = useState(false);
+  const [showQuickVars, setShowQuickVars] = useState(false);
+  const quickVarsRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!showQuickVars) return;
+    const handlePointerDown = (event: MouseEvent) => {
+      if (quickVarsRef.current && !quickVarsRef.current.contains(event.target as Node)) {
+        setShowQuickVars(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setShowQuickVars(false);
+      }
+    };
+    window.addEventListener("mousedown", handlePointerDown);
+    window.addEventListener("keydown", handleKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", handlePointerDown);
+      window.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [showQuickVars]);
 
   const requestSeqRef = useRef(0);
   const activeSendsRef = useRef<Map<string, { seq: number; requestId: string }>>(new Map());
@@ -821,11 +851,34 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
   const handleCreateEnvironment = useCallback(
     async (name: string) => {
       return runAction(async () => {
-        await backend.createEnvironment(name);
+        const created = await backend.createEnvironment(name);
         await reloadWorkspace();
+        openEnvironmentTab(created);
       }, `已创建环境「${name}」`);
     },
-    [backend, reloadWorkspace, runAction],
+    [backend, openEnvironmentTab, reloadWorkspace, runAction],
+  );
+
+  const handleDuplicateEnvironment = useCallback(
+    async (environment: Environment) => {
+      await runAction(async () => {
+        const existingNames = new Set(environments.map((item) => item.name));
+        let candidate = `${environment.name} 副本`;
+        let suffix = 2;
+        while (existingNames.has(candidate)) {
+          candidate = `${environment.name} 副本 ${suffix}`;
+          suffix += 1;
+        }
+        const created = await backend.createEnvironment(candidate);
+        const saved = await backend.saveEnvironment({
+          ...created,
+          variables: clone(environment.variables),
+        });
+        await reloadWorkspace();
+        openEnvironmentTab(saved);
+      }, `已复制环境「${environment.name}」`);
+    },
+    [backend, environments, openEnvironmentTab, reloadWorkspace, runAction],
   );
 
   const handleSaveEnvironment = useCallback(
@@ -947,6 +1000,141 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
       }
     },
     [backend, reportError],
+  );
+
+  const pickBinaryFile = useCallback(
+    async (tabId: string) => {
+      const tab = workbenchRef.current.tabs.find((item) => item.id === tabId);
+      if (!tab || tab.kind !== "request" || tab.draft.body.type !== "binary") return;
+      try {
+        const path = await backend.pickOpenFile({ title: "选择二进制请求体文件" });
+        if (!path) return;
+        setWorkbench((state) =>
+          updateTab(state, tabId, (latest) => {
+            if (latest.kind !== "request" || latest.draft.body.type !== "binary") {
+              return latest;
+            }
+            return {
+              ...latest,
+              dirty: true,
+              draft: {
+                ...latest.draft,
+                body: {
+                  type: "binary",
+                  path,
+                  content_type: latest.draft.body.content_type ?? null,
+                },
+              },
+            };
+          }),
+        );
+      } catch (error) {
+        reportError(error);
+      }
+    },
+    [backend, reportError],
+  );
+
+  const handlePasteCurlInTab = useCallback(
+    async (tabId: string, command: string) => {
+      const result = await backend.importCurl(command);
+      setWorkbench((state) =>
+        updateTab(state, tabId, (latest) => {
+          if (latest.kind !== "request") return latest;
+          const keepExistingName =
+            latest.draft.name.trim() !== "" &&
+            latest.draft.name !== "未命名请求" &&
+            latest.draft.name !== "新请求";
+          const nextDraft: Request = {
+            ...latest.draft,
+            name: keepExistingName ? latest.draft.name : result.request.name || latest.draft.name,
+            method: result.request.method,
+            url: result.request.url,
+            query: clone(result.request.query),
+            headers: clone(result.request.headers),
+            body: clone(result.request.body),
+            auth: clone(result.request.auth),
+          };
+          const warnings = result.warnings ?? [];
+          return {
+            ...latest,
+            draft: nextDraft,
+            dirty: true,
+            curlWarnings: warnings,
+            curlBlocked: result.blocked || warnings.length > 0,
+          };
+        }),
+      );
+      setNotice({ kind: "info", message: "已从粘贴的 cURL 载入请求配置" });
+    },
+    [backend],
+  );
+
+  const handleAddMissingVariable = useCallback(
+    (varName: string, target: "environment" | "collection") => {
+      const currentTab = getActiveTab(workbenchRef.current);
+      if (target === "collection" && currentTab && currentTab.kind === "request" && currentTab.collectionId) {
+        const collection = collections.find((item) => item.id === currentTab.collectionId);
+        if (collection) {
+          setWorkbench((state) => {
+            const opened = openOrActivateTab(state, createCollectionTab(collection));
+            const targetId = opened.activeTabId;
+            if (!targetId) return opened;
+            return updateTab(opened, targetId, (tab) => {
+              if (tab.kind !== "container") return tab;
+              if (tab.value.variables.some((v) => v.key === varName)) return tab;
+              return {
+                ...tab,
+                dirty: true,
+                value: {
+                  ...tab.value,
+                  variables: [
+                    ...tab.value.variables,
+                    { key: varName, value: "", enabled: true, secret: false },
+                  ],
+                },
+              };
+            });
+          });
+          setNotice({ kind: "info", message: `已在集合「${collection.name}」中准备添加变量 ${varName}` });
+          return;
+        }
+      }
+
+      const targetEnv =
+        environments.find((env) => env.id === activeEnvironmentId) ?? environments[0] ?? null;
+      if (!targetEnv) {
+        setSidebarTab("environments");
+        setNotice({
+          kind: "info",
+          message: `当前暂无环境，请先在左侧新建环境后再添加变量 ${varName}。`,
+        });
+        return;
+      }
+
+      setWorkbench((state) => {
+        const opened = openOrActivateTab(state, createEnvironmentTab(targetEnv));
+        const targetId = opened.activeTabId;
+        if (!targetId) return opened;
+        return updateTab(opened, targetId, (tab) => {
+          if (tab.kind !== "environment") return tab;
+          if (tab.draft.variables.some((v) => v.key === varName)) return tab;
+          return {
+            ...tab,
+            dirty: true,
+            draft: {
+              ...tab.draft,
+              variables: [
+                ...tab.draft.variables,
+                { key: varName, value: "", enabled: true, secret: false },
+              ],
+            },
+          };
+        });
+      });
+      setNotice({ kind: "info", message: `已在环境「${targetEnv.name}」中准备添加变量 ${varName}` });
+    },
+    [activeEnvironmentId, collections, environments],
   );
 
   const persistRequest = useCallback(
@@ -1349,30 +1537,86 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
         activeTab.draft.auth.type === "inherit"
           ? ({ type: "none" } as const)
           : activeTab.draft.auth;
-      return { effective, inheritLabel: "上级配置" };
+      const variableScope = resolveScopeMap({
+        environments,
+        activeEnvironmentId,
+      });
+      return { effective, inheritLabel: "上级配置", variableScope };
     }
     const context = findRequestContext(collection, activeTab.draft.id);
-    const effective = effectiveAuth(collection, context?.folders ?? [], activeTab.draft);
-    return { effective, inheritLabel: "上级配置" };
-  }, [activeTab, collections]);
+    const folders = context?.folders ?? [];
+    const effective = effectiveAuth(collection, folders, activeTab.draft);
+    const variableScope = resolveScopeMap({
+      environments,
+      activeEnvironmentId,
+      collection,
+      folders,
+    });
+    return { effective, inheritLabel: "上级配置", variableScope };
+  }, [activeEnvironmentId, activeTab, collections, environments]);
 
   const containerAuthContext = useMemo(() => {
     if (!activeTab || activeTab.kind !== "container") {
-      return { effective: { type: "none" } as const };
+      return {
+        effective: { type: "none" } as const,
+        variableScope: resolveScopeMap({ environments, activeEnvironmentId }),
+      };
     }
+    const collection = collections.find((item) => item.id === activeTab.collectionId) ?? null;
     if (activeTab.target === "collection") {
-      return { effective: { type: "none" } as const };
+      return {
+        effective: { type: "none" } as const,
+        variableScope: resolveScopeMap({
+          environments,
+          activeEnvironmentId,
+          collection: activeTab.value as Collection,
+        }),
+      };
     }
-    const collection = collections.find((item) => item.id === activeTab.collectionId);
     const folder = activeTab.value as Folder;
     if (!collection) {
       return {
         effective:
           folder.auth.type === "inherit" ? ({ type: "none" } as const) : folder.auth,
+        variableScope: resolveScopeMap({ environments, activeEnvironmentId, folders: [folder] }),
       };
     }
-    return { effective: effectiveFolderAuth(collection, folder) };
-  }, [activeTab, collections]);
+    const chain = findFolderChain(collection, folder.id) ?? [folder];
+    return {
+      effective: effectiveFolderAuth(collection, folder),
+      variableScope: resolveScopeMap({
+        environments,
+        activeEnvironmentId,
+        collection,
+        folders: chain,
+      }),
+    };
+  }, [activeEnvironmentId, activeTab, collections, environments]);
+
+  const quickViewVariables = useMemo<ResolvedVariable[]>(() => {
+    const scope =
+      requestEditorContext?.variableScope ??
+      resolveScopeMap({ environments, activeEnvironmentId });
+    return Array.from(scope.values());
+  }, [activeEnvironmentId, environments, requestEditorContext]);
+
+  const activeEnvironment = useMemo(
+    () => environments.find((env) => env.id === activeEnvironmentId) ?? null,
+    [activeEnvironmentId, environments],
+  );
+
+  const dirtyEnvironmentIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const tab of workbench.tabs) {
+      if (tab.kind === "environment" && tab.dirty) {
+        ids.add(tab.environmentId);
+      }
+    }
+    return ids;
+  }, [workbench.tabs]);
+
+  const selectedEnvironmentId =
+    activeTab && activeTab.kind === "environment" ? activeTab.environmentId : null;
 
   // ---------------------------------------------------------------------
   // Unified global shortcuts
@@ -1519,21 +1763,102 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
             ＋ 新请求
           </button>
 
-          <label className="header-env">
-            <span>环境</span>
-            <select
-              aria-label="环境切换器"
-              value={activeEnvironmentId ?? ""}
-              onChange={(event) => void changeEnvironment(event.target.value || null)}
+          <div className="header-env-group" ref={quickVarsRef}>
+            <label className="header-env">
+              <span>环境</span>
+              <select
+                aria-label="环境切换器"
+                value={activeEnvironmentId ?? ""}
+                onChange={(event) => void changeEnvironment(event.target.value || null)}
+              >
+                <option value="">无环境</option>
+                {environments.map((environment) => (
+                  <option key={environment.id} value={environment.id}>
+                    {environment.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <button
+              type="button"
+              className="secondary-button small icon-button"
+              aria-label="快速查看当前环境变量"
+              aria-expanded={showQuickVars}
+              title="快速查看当前作用域变量（只读且敏感脱敏）"
+              onClick={() => setShowQuickVars((open) => !open)}
             >
-              <option value="">无环境</option>
-              {environments.map((environment) => (
-                <option key={environment.id} value={environment.id}>
-                  {environment.name}
-                </option>
-              ))}
-            </select>
-          </label>
+              变量
+            </button>
+            {showQuickVars && (
+              <div
+                className="quick-vars-popover"
+                role="region"
+                aria-label="当前环境变量快查"
+                data-testid="quick-vars-popover"
+              >
+                <div className="quick-vars-header">
+                  <strong>
+                    {activeEnvironment ? `环境：${activeEnvironment.name}` : "未选择活动环境"}
+                  </strong>
+                  <div className="button-row">
+                    {activeEnvironment && (
+                      <button
+                        type="button"
+                        className="link-button"
+                        onClick={() => {
+                          setShowQuickVars(false);
+                          openEnvironmentTab(activeEnvironment);
+                        }}
+                      >
+                        在主区编辑
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="link-button"
+                      onClick={() => setShowQuickVars(false)}
+                    >
+                      关闭
+                    </button>
+                  </div>
+                </div>
+                {quickViewVariables.length === 0 ? (
+                  <p className="muted">当前作用域暂无已启用变量。</p>
+                ) : (
+                  <table className="quick-vars-table">
+                    <thead>
+                      <tr>
+                        <th>变量名</th>
+                        <th>值（只读）</th>
+                        <th>来源</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {quickViewVariables.map((entry) => {
+                        const preview = getSafePreviewValue(entry);
+                        return (
+                          <tr key={`${entry.sourceKind}:${entry.key}`}>
+                            <td>
+                              <code>{entry.key}</code>
+                            </td>
+                            <td className="quick-vars-value">
+                              {preview.redacted && <span className="var-secret-pill">敏感</span>}
+                              <code>{preview.text}</code>
+                            </td>
+                            <td>
+                              <span className={`var-source-pill ${entry.sourceKind}`}>
+                                {sourceKindShortLabel(entry.sourceKind)}
+                              </span>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                )}
+              </div>
+            )}
+          </div>
 
           <button
             type="button"
@@ -1651,6 +1976,11 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
                   onCreateEnvironment={handleCreateEnvironment}
                   onSaveEnvironment={handleSaveEnvironment}
                   onDeleteEnvironment={askDeleteEnvironment}
+                  onOpenEnvironment={openEnvironmentTab}
+                  onSetActiveEnvironment={changeEnvironment}
+                  onDuplicateEnvironment={handleDuplicateEnvironment}
+                  selectedEnvironmentId={selectedEnvironmentId}
+                  dirtyEnvironmentIds={dirtyEnvironmentIds}
                 />
               </div>
               <SidebarResizer
@@ -1739,6 +2069,7 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
                     scripts={activeTab.value.scripts}
                     effectiveAuthValue={containerAuthContext.effective}
                     inheritLabel="上级配置"
+                    variableScope={containerAuthContext.variableScope}
                     dirty={activeTab.dirty}
                     onChangeName={(name) => updateContainerTab(activeTab.id, { name })}
                     onChangeDescription={(description) =>
@@ -1763,65 +2094,18 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
 
               {activeTab && activeTab.kind === "environment" && (
                 <div className="pane-scroll">
-                  <section className="container-editor" aria-label="环境设置">
-                    <div className="editor-header">
-                      <h2>环境设置</h2>
-                      <div className="button-row">
-                        {activeEnvironmentId !== activeTab.environmentId ? (
-                          <button
-                            type="button"
-                            className="secondary-button"
-                            onClick={() => void changeEnvironment(activeTab.environmentId)}
-                          >
-                            设为当前环境
-                          </button>
-                        ) : (
-                          <span className="badge ok">当前活动环境</span>
-                        )}
-                        <button
-                          type="button"
-                          className="primary-button"
-                          onClick={() => void saveEnvironmentTab(activeTab.id)}
-                        >
-                          保存环境
-                        </button>
-                        <button
-                          type="button"
-                          className="secondary-button danger-outline"
-                          onClick={() => void askDeleteEnvironment(activeTab.environmentId)}
-                        >
-                          删除环境
-                        </button>
-                        {activeTab.dirty && <span className="dirty-pill">未保存修改</span>}
-                      </div>
-                    </div>
-                    <label className="field">
-                      <span>环境名称</span>
-                      <input
-                        aria-label="标签环境名称"
-                        value={activeTab.draft.name}
-                        onChange={(event) =>
-                          updateEnvironmentTab(activeTab.id, {
-                            ...activeTab.draft,
-                            name: event.target.value,
-                          })
-                        }
-                      />
-                    </label>
-                    <section className="editor-section">
-                      <h3>环境变量</h3>
-                      <VariablesEditor
-                        key={activeTab.id}
-                        variables={activeTab.draft.variables}
-                        onChange={(variables) =>
-                          updateEnvironmentTab(activeTab.id, {
-                            ...activeTab.draft,
-                            variables,
-                          })
-                        }
-                      />
-                    </section>
-                  </section>
+                  <EnvironmentWorkspace
+                    key={activeTab.id}
+                    environment={activeTab.draft}
+                    dirty={activeTab.dirty}
+                    isActive={activeEnvironmentId === activeTab.environmentId}
+                    saving={saving}
+                    onChange={(draft) => updateEnvironmentTab(activeTab.id, draft)}
+                    onSave={() => saveEnvironmentTab(activeTab.id)}
+                    onDelete={() => askDeleteEnvironment(activeTab.environmentId)}
+                    onDuplicate={() => handleDuplicateEnvironment(activeTab.draft)}
+                    onSetActive={() => changeEnvironment(activeTab.environmentId)}
+                  />
                 </div>
               )}
 
@@ -1842,6 +2126,10 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
                         collections={collections}
                         effectiveAuthValue={requestEditorContext.effective}
                         inheritLabel={requestEditorContext.inheritLabel}
+                        workspaceSettings={settings}
+                        variableScope={requestEditorContext.variableScope}
+                        onAddMissingVariable={handleAddMissingVariable}
+                        canAddToEnvironment={environments.length > 0}
                         loading={activeRequestTab.response.loading}
                         saving={saving}
                         shortcutsEnabled={false}
@@ -1849,6 +2137,10 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
                         curlBlocked={activeRequestTab.curlBlocked}
                         onChange={(draft) => patchRequestTab(activeRequestTab.id, draft)}
                         onPickFile={(index) => void pickMultipartFile(activeRequestTab.id, index)}
+                        onPickBinaryFile={() => void pickBinaryFile(activeRequestTab.id)}
+                        onImportCurlPaste={(cmd) =>
+                          handlePasteCurlInTab(activeRequestTab.id, cmd)
+                        }
                         onSend={() => void sendTab(activeRequestTab.id)}
                         onCancel={() => void cancelTab(activeRequestTab.id)}
                         onSave={() => void saveRequestTab(activeRequestTab.id)}

@@ -1,10 +1,61 @@
+import { useRef } from "react";
+
 import { addScriptEvent, removeScriptEvent, updateScriptEventCode } from "../lib";
 import type { ScriptStage, Scripts } from "../types";
+import { CodeEditor, type CodeEditorHandle } from "./CodeEditor";
 
 interface ScriptsEditorProps {
   scripts: Scripts;
   onChange: (scripts: Scripts) => void;
 }
+
+interface ScriptSnippet {
+  id: string;
+  label: string;
+  code: string;
+}
+
+const SCRIPT_SNIPPETS: Record<ScriptStage, readonly ScriptSnippet[]> = {
+  pre_request: [
+    {
+      id: "env-get",
+      label: "读取环境变量",
+      code: 'const value = pm.environment.get("key");',
+    },
+    {
+      id: "env-set",
+      label: "设置环境变量",
+      code: 'pm.environment.set("key", "value");',
+    },
+    {
+      id: "var-set",
+      label: "设置局部变量",
+      code: 'pm.variables.set("key", "value");',
+    },
+  ],
+  post_response: [
+    {
+      id: "status-200",
+      label: "状态码 200 断言",
+      code: 'pm.test("状态码为 200", () => {\n  pm.response.to.have.status(200);\n});',
+    },
+    {
+      id: "json-field",
+      label: "JSON 字段断言",
+      code: 'pm.test("校验响应字段", () => {\n  const data = pm.response.json();\n  pm.expect(data.ok).to.eql(true);\n});',
+    },
+    {
+      id: "extract-env",
+      label: "写入环境变量",
+      code: 'const data = pm.response.json();\nif (data.token) {\n  pm.environment.set("token", data.token);\n}',
+    },
+    {
+      id: "var-set",
+      label: "设置局部变量",
+      code: 'pm.variables.set("key", "value");',
+    },
+  ],
+};
 
 const STAGES: {
   stage: ScriptStage;
@@ -22,17 +73,33 @@ const STAGES: {
     stage: "post_response",
     label: "响应脚本",
     addLabel: "添加响应脚本",
-    placeholder: "// 收到响应后执行，例如：pm.test('状态码为 200', () => pm.response.to.have.status(200))",
+    placeholder:
+      "// 收到响应后执行，例如：pm.test('状态码为 200', () => pm.response.to.have.status(200))",
   },
 ];
 
 export function ScriptsEditor({ scripts, onChange }: ScriptsEditorProps) {
+  const editorRefs = useRef<Map<number, CodeEditorHandle>>(new Map());
+
+  const insertSnippet = (eventIndex: number, code: string) => {
+    const handle = editorRefs.current.get(eventIndex);
+    if (handle) {
+      handle.insertText(code);
+      return;
+    }
+    const existing = scripts.events[eventIndex]?.code ?? "";
+    const next = existing ? `${existing}\n${code}` : code;
+    onChange(updateScriptEventCode(scripts, eventIndex, next));
+  };
+
   return (
     <div className="scripts-editor">
       {STAGES.map(({ stage, label, addLabel, placeholder }) => {
         const entries = scripts.events
           .map((event, index) => ({ event, index }))
           .filter(({ event }) => event.stage === stage);
+        const snippets = SCRIPT_SNIPPETS[stage];
+
         return (
           <section className="script-stage" key={stage} aria-label={label}>
             <div className="script-stage-head">
@@ -47,29 +114,56 @@ export function ScriptsEditor({ scripts, onChange }: ScriptsEditorProps) {
             </div>
             {entries.length === 0 && <p className="muted">暂无{label}</p>}
             {entries.map(({ event, index }, position) => (
-              <div className="script-event" key={index}>
+              <div className="script-event" key={`${stage}-${index}`}>
                 <div className="script-event-head">
-                  <span>
+                  <span className="script-event-title">
                     {label} {position + 1}
                   </span>
-                  <button
-                    type="button"
-                    className="link-button danger"
-                    aria-label={`删除${label} ${position + 1}`}
-                    onClick={() => onChange(removeScriptEvent(scripts, index))}
-                  >
-                    删除
-                  </button>
+                  <div className="script-event-actions">
+                    <button
+                      type="button"
+                      className="link-button"
+                      aria-label={`查找${label} ${position + 1}`}
+                      onClick={() => editorRefs.current.get(index)?.openSearch()}
+                    >
+                      查找
+                    </button>
+                    <button
+                      type="button"
+                      className="link-button danger"
+                      aria-label={`删除${label} ${position + 1}`}
+                      onClick={() => onChange(removeScriptEvent(scripts, index))}
+                    >
+                      删除
+                    </button>
+                  </div>
                 </div>
-                <textarea
-                  className="code-textarea"
-                  aria-label={`${label} ${position + 1}`}
-                  rows={6}
-                  spellCheck={false}
+                <div className="script-snippets-bar" aria-label={`${label}快捷片段`}>
+                  <span className="script-snippets-label">快捷片段：</span>
+                  {snippets.map((snippet) => (
+                    <button
+                      key={snippet.id}
+                      type="button"
+                      className="snippet-chip-button"
+                      onClick={() => insertSnippet(index, snippet.code)}
+                    >
+                      ＋ {snippet.label}
+                    </button>
+                  ))}
+                </div>
+                <CodeEditor
+                  ref={(handle) => {
+                    if (handle) editorRefs.current.set(index, handle);
+                    else editorRefs.current.delete(index);
+                  }}
+                  language="javascript"
+                  ariaLabel={`${label} ${position + 1}`}
                   value={event.code}
                   placeholder={placeholder}
-                  onChange={(changeEvent) =>
-                    onChange(updateScriptEventCode(scripts, index, changeEvent.target.value))
+                  minHeight={130}
+                  maxHeight={320}
+                  onChange={(nextCode) =>
+                    onChange(updateScriptEventCode(scripts, index, nextCode))
                   }
                 />
               </div>

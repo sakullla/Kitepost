@@ -1,0 +1,531 @@
+import { EditorView } from "@codemirror/view";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import App from "../App";
+import { makeCollection, makeEnvironment, makeFolder, makeRequest, makeRequestItem } from "../test/fixtures";
+import { MemoryBackend } from "../test/memoryBackend";
+import { THEME_CACHE_KEY } from "../theme";
+import { formatUrlWithQuery, isCurlCommand, syncUrlToQuery } from "../urlQuery";
+import { REDACTED_VALUE, getSafePreviewValue, resolveScopeMap } from "../variables";
+
+afterEach(() => {
+  window.localStorage.removeItem(THEME_CACHE_KEY);
+  delete document.documentElement.dataset.theme;
+  delete document.documentElement.dataset.themeMode;
+});
+
+async function renderApp(backend: MemoryBackend) {
+  render(<App backend={backend} />);
+  await screen.findByRole("tablist", { name: "工作台标签页" });
+}
+
+function readCmDoc(label: string): string {
+  const el = screen.getByLabelText(label);
+  const view = EditorView.findFromDOM(el);
+  if (!view) throw new Error(`CodeMirror EditorView not found for ${label}`);
+  return view.state.doc.toString();
+}
+
+function writeCmDoc(label: string, text: string) {
+  const el = screen.getByLabelText(label);
+  const view = EditorView.findFromDOM(el);
+  if (!view) throw new Error(`CodeMirror EditorView not found for ${label}`);
+  act(() => {
+    view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: text } });
+  });
+}
+
+describe("R4 CodeMirror 6 代码编辑器接入（请求体与脚本）", () => {
+  it("请求体接入 CodeMirror 6，支持 JSON/XML/HTML/文本预设、行号/折叠/查找、无损 JSON 格式化与明暗主题联动", async () => {
+    const backend = new MemoryBackend({});
+    await renderApp(backend);
+
+    fireEvent.click(screen.getByRole("button", { name: /新建临时请求/ }));
+    fireEvent.click(screen.getByRole("tab", { name: "请求体" }));
+    fireEvent.change(screen.getByLabelText("请求体类型"), { target: { value: "raw" } });
+
+    const host = screen.getByTestId("raw-body-editor");
+    expect(host).toHaveAttribute("data-language", "json");
+    expect(host.querySelector(".cm-editor")).toBeTruthy();
+    expect(host.querySelector(".cm-lineNumbers")).toBeTruthy();
+    expect(host.querySelector(".cm-foldGutter")).toBeTruthy();
+
+    // Lossless JSON formatting preserves big integers.
+    writeCmDoc("请求体内容", '{"big":9007199254740993,"nested":{"ok":true}}');
+    fireEvent.click(screen.getByRole("button", { name: "格式化 JSON" }));
+    const formatted = readCmDoc("请求体内容");
+    expect(formatted).toContain('"big": 9007199254740993');
+    expect(formatted).toContain('\n  "nested": {\n    "ok": true\n  }');
+
+    // Invalid JSON reports readable error and preserves text.
+    writeCmDoc("请求体内容", '{"bad": }');
+    fireEvent.click(screen.getByRole("button", { name: "格式化 JSON" }));
+    expect(screen.getByRole("alert")).toHaveTextContent("已保留原文");
+    expect(readCmDoc("请求体内容")).toBe('{"bad": }');
+
+    // Preset buttons switch Content-Type and CodeMirror syntax language.
+    fireEvent.click(screen.getByRole("button", { name: "XML" }));
+    expect(screen.getByLabelText("请求体 Content-Type")).toHaveValue("application/xml");
+    expect(host).toHaveAttribute("data-language", "xml");
+
+    fireEvent.click(screen.getByRole("button", { name: "HTML" }));
+    expect(screen.getByLabelText("请求体 Content-Type")).toHaveValue("text/html");
+    expect(host).toHaveAttribute("data-language", "html");
+
+    fireEvent.click(screen.getByRole("button", { name: "纯文本" }));
+    expect(screen.getByLabelText("请求体 Content-Type")).toHaveValue("text/plain");
+    expect(host).toHaveAttribute("data-language", "text");
+
+    // In-editor search panel can be opened.
+    fireEvent.click(screen.getByRole("button", { name: "查找请求体内容" }));
+    expect(host.querySelector(".cm-search")).toBeTruthy();
+
+    // Theme switch updates CodeMirror data-theme live.
+    expect(host).toHaveAttribute("data-theme", "light");
+    fireEvent.click(screen.getByTestId("theme-toggle")); // system -> light
+    fireEvent.click(screen.getByTestId("theme-toggle")); // light -> dark
+    await waitFor(() => {
+      expect(host).toHaveAttribute("data-theme", "dark");
+    });
+  });
+
+  it("脚本编辑器接入 CodeMirror 6 并支持 pm.* 快捷片段插入与保存发送", async () => {
+    const req = makeRequest({ name: "脚本测试", url: "http://127.0.0.1/echo" });
+    const backend = new MemoryBackend({
+      collections: [makeCollection("Demo", [makeRequestItem(req)])],
+    });
+    const sendSpy = vi.spyOn(backend, "sendRequest");
+    await renderApp(backend);
+
+    fireEvent.click(screen.getByRole("button", { name: /^GET\s+脚本测试$/ }));
+    fireEvent.click(screen.getByRole("tab", { name: "脚本" }));
+
+    // Pre-request script with snippet insertion
+    fireEvent.click(screen.getByRole("button", { name: "添加前置脚本" }));
+    fireEvent.click(screen.getByRole("button", { name: "＋ 设置环境变量" }));
+    expect(readCmDoc("前置脚本 1")).toContain('pm.environment.set("key", "value")');
+
+    // Post-response script with status 200 assertion snippet
+    fireEvent.click(screen.getByRole("button", { name: "添加响应脚本" }));
+    fireEvent.click(screen.getByRole("button", { name: "＋ 状态码 200 断言" }));
+    expect(readCmDoc("响应脚本 1")).toContain("pm.test(");
+    expect(readCmDoc("响应脚本 1")).toContain("pm.response.to.have.status(200)");
+
+    // Script tab badge reflects 2 configured script events
+    expect(screen.getByTestId("tab-badge-scripts")).toHaveTextContent("2");
+
+    fireEvent.click(screen.getByRole("button", { name: "保存请求" }));
+    await waitFor(() => {
+      expect(backend.callsFor("saveRequest")).toHaveLength(1);
+    });
+    fireEvent.click(screen.getByRole("button", { name: "发送" }));
+    await screen.findByTestId("response-status");
+    expect(sendSpy.mock.calls[0][0].request.scripts.events).toHaveLength(2);
+  });
+});
+
+describe("R5 请求构建效率增强", () => {
+  it("urlQuery 纯函数支持双向同步、保留禁用行、保留 {{变量}} 模板与 cURL 识别", () => {
+    const first = syncUrlToQuery("https://example.com/items?page=1&tag={{envTag}}#top", []);
+    expect(first.url).toBe("https://example.com/items#top");
+    expect(first.query).toEqual([
+      { key: "page", value: "1", enabled: true, secret: false },
+      { key: "tag", value: "{{envTag}}", enabled: true, secret: false },
+    ]);
+
+    // Disable `page` row and format display URL.
+    const withDisabled = [
+      { ...first.query[0], enabled: false },
+      first.query[1],
+    ];
+    expect(formatUrlWithQuery(first.url, withDisabled)).toBe(
+      "https://example.com/items?tag={{envTag}}#top",
+    );
+
+    // Edit URL to append `&sort=asc`; disabled `page` stays preserved at index 0.
+    const second = syncUrlToQuery(
+      "https://example.com/items?tag={{envTag}}&sort=asc#top",
+      withDisabled,
+    );
+    expect(second.query).toEqual([
+      { key: "page", value: "1", enabled: false, secret: false },
+      { key: "tag", value: "{{envTag}}", enabled: true, secret: false },
+      { key: "sort", value: "asc", enabled: true, secret: false },
+    ]);
+
+    expect(isCurlCommand("curl -X POST https://127.0.0.1/echo")).toBe(true);
+    expect(isCurlCommand("$ curl https://example.com")).toBe(true);
+    expect(isCurlCommand("https://example.com/curl-docs")).toBe(false);
+  });
+
+  it("URL 与 Query 参数表双向同步并保留禁用行与 {{变量}}，发送时不重复拼接参数", async () => {
+    const backend = new MemoryBackend({});
+    const sendSpy = vi.spyOn(backend, "sendRequest");
+    await renderApp(backend);
+
+    fireEvent.click(screen.getByRole("button", { name: /新建临时请求/ }));
+    const urlInput = screen.getByLabelText("请求 URL");
+
+    fireEvent.change(urlInput, {
+      target: { value: "https://example.com/items?page=1&tag={{envTag}}" },
+    });
+
+    // Params tab shows both params and badge = 2
+    expect(screen.getByLabelText("参数名 1")).toHaveValue("page");
+    expect(screen.getByLabelText("参数值 1")).toHaveValue("1");
+    expect(screen.getByLabelText("参数名 2")).toHaveValue("tag");
+    expect(screen.getByLabelText("参数值 2")).toHaveValue("{{envTag}}");
+    expect(screen.getByTestId("tab-badge-params")).toHaveTextContent("2");
+
+    // Uncheck `page`: URL removes `page=1` while table keeps disabled `page` row.
+    fireEvent.click(screen.getByLabelText("启用参数 1"));
+    expect(urlInput).toHaveValue("https://example.com/items?tag={{envTag}}");
+    expect(screen.getByLabelText("参数名 1")).toHaveValue("page");
+    expect(screen.getByLabelText("启用参数 1")).not.toBeChecked();
+    expect(screen.getByTestId("tab-badge-params")).toHaveTextContent("1");
+
+    // Send carries clean base URL + query array (no duplicated query string).
+    fireEvent.click(screen.getByRole("button", { name: "发送" }));
+    await screen.findByTestId("response-status");
+    const sentReq = sendSpy.mock.calls[0][0].request;
+    expect(sentReq.url).toBe("https://example.com/items");
+    expect(sentReq.query).toEqual([
+      { key: "page", value: "1", enabled: false, secret: false },
+      { key: "tag", value: "{{envTag}}", enabled: true, secret: false },
+    ]);
+  });
+
+  it("URL 栏粘贴 cURL 命令自动提示并一键解析导入，含不支持选项时仍触发警告并阻止发送", async () => {
+    const backend = new MemoryBackend({});
+    backend.importCurlResult = {
+      request: makeRequest({
+        name: "Echo",
+        method: "POST",
+        url: "https://127.0.0.1:8787/echo",
+        headers: [{ key: "X-Demo", value: "1", enabled: true, secret: false }],
+        body: { type: "raw", content_type: "application/json", text: '{"ok":true}' },
+      }),
+      warnings: [{ option: "-L", reason: "无法等价表示重定向选项" }],
+      blocked: true,
+    };
+    const importSpy = vi.spyOn(backend, "importCurl");
+    await renderApp(backend);
+
+    fireEvent.click(screen.getByRole("button", { name: /新建临时请求/ }));
+    const urlInput = screen.getByLabelText("请求 URL");
+
+    fireEvent.paste(urlInput, {
+      clipboardData: {
+        getData: () =>
+          `curl -L -X POST https://127.0.0.1:8787/echo -H "X-Demo: 1" -d '{"ok":true}'`,
+      },
+    });
+
+    const banner = await screen.findByTestId("curl-paste-banner");
+    expect(banner).toHaveTextContent("检测到 cURL 命令");
+    fireEvent.click(within(banner).getByRole("button", { name: "解析并载入" }));
+
+    await waitFor(() => {
+      expect(importSpy).toHaveBeenCalledTimes(1);
+      expect(screen.getByLabelText("请求方法")).toHaveValue("POST");
+    });
+    expect(screen.getByLabelText("请求 URL")).toHaveValue("https://127.0.0.1:8787/echo");
+    expect(screen.getByTestId("curl-warnings")).toHaveTextContent("-L");
+    expect(screen.getByRole("button", { name: "发送" })).toBeDisabled();
+
+    fireEvent.click(screen.getByRole("button", { name: "确认警告并解除阻止" }));
+    expect(screen.getByRole("button", { name: "发送" })).toBeEnabled();
+  });
+
+  it("请求头支持补全建议、Bulk Edit（保护未显式显示敏感值）与行重排（敏感显隐不错位）", async () => {
+    const req = makeRequest({
+      name: "头测试",
+      url: "http://127.0.0.1/headers",
+      headers: [
+        { key: "X-First", value: "secret-1", enabled: true, secret: true },
+        { key: "X-Second", value: "secret-2", enabled: true, secret: true },
+        { key: "Content-Type", value: "application/json", enabled: true, secret: false },
+      ],
+    });
+    const backend = new MemoryBackend({
+      collections: [makeCollection("Demo", [makeRequestItem(req)])],
+    });
+    await renderApp(backend);
+
+    fireEvent.click(screen.getByRole("button", { name: /^GET\s+头测试$/ }));
+    fireEvent.click(screen.getByRole("tab", { name: "请求头" }));
+
+    // Common header datalist suggestions exist.
+    const headerInput = screen.getByLabelText("请求头名 3");
+    const nameListId = headerInput.getAttribute("list");
+    expect(nameListId).toBeTruthy();
+    expect(document.querySelector(`datalist#${CSS.escape(nameListId!)} option[value="Content-Type"]`)).toBeTruthy();
+
+    const valueInput = screen.getByLabelText("请求头值 3");
+    const valListId = valueInput.getAttribute("list");
+    expect(valListId).toBeTruthy();
+    expect(document.querySelector(`datalist#${CSS.escape(valListId!)} option[value="application/json"]`)).toBeTruthy();
+
+    // Reveal row 2 (X-Second) and move it UP to row 1: reveal must follow X-Second, NOT leak X-First!
+    fireEvent.click(screen.getByRole("button", { name: "显示请求头值 2" }));
+    expect(screen.getByLabelText("请求头值 2")).toHaveValue("secret-2");
+    expect(screen.getByLabelText("请求头值 1")).toHaveValue("••••••••");
+
+    fireEvent.click(screen.getByRole("button", { name: "上移请求头 2" }));
+    expect(screen.getByLabelText("请求头名 1")).toHaveValue("X-Second");
+    expect(screen.getByLabelText("请求头值 1")).toHaveValue("secret-2");
+    expect(screen.getByLabelText("请求头名 2")).toHaveValue("X-First");
+    expect(screen.getByLabelText("请求头值 2")).toHaveValue("••••••••");
+
+    // Bulk Edit keeps masked secret hidden and round-trips new & disabled lines cleanly.
+    fireEvent.click(screen.getByRole("button", { name: "批量编辑请求头" }));
+    const bulkTextarea = screen.getByLabelText("批量编辑请求头文本") as HTMLTextAreaElement;
+    expect(bulkTextarea.value).toContain("X-First: ••••••••");
+    expect(bulkTextarea.value).not.toContain("secret-1");
+
+    fireEvent.change(bulkTextarea, {
+      target: {
+        value: `${bulkTextarea.value}\nX-Custom: abc\n// X-Disabled: off`,
+      },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "应用并返回表格" }));
+
+    expect(screen.getByLabelText("请求头名 4")).toHaveValue("X-Custom");
+    expect(screen.getByLabelText("请求头值 4")).toHaveValue("abc");
+    expect(screen.getByLabelText("请求头名 5")).toHaveValue("X-Disabled");
+    expect(screen.getByLabelText("启用请求头 5")).not.toBeChecked();
+
+    // Verify original secret-1 was NOT overwritten by mask glyphs!
+    fireEvent.click(screen.getByRole("button", { name: "显示请求头值 2" }));
+    expect(screen.getByLabelText("请求头值 2")).toHaveValue("secret-1");
+  });
+
+  it("支持 Binary 请求体、Auth 显隐切换、Tab 配置标记与单请求网络/Cookie 覆盖持久化", async () => {
+    const req = makeRequest({ name: "上传与覆盖", method: "POST", url: "https://127.0.0.1/bin" });
+    const backend = new MemoryBackend({
+      collections: [makeCollection("Demo", [makeRequestItem(req)])],
+    });
+    backend.openFilePath = "/tmp/payload.bin";
+    const sendSpy = vi.spyOn(backend, "sendRequest");
+    await renderApp(backend);
+
+    fireEvent.click(screen.getByRole("button", { name: /^POST\s+上传与覆盖$/ }));
+
+    // Binary body
+    fireEvent.click(screen.getByRole("tab", { name: "请求体" }));
+    fireEvent.change(screen.getByLabelText("请求体类型"), { target: { value: "binary" } });
+    fireEvent.click(screen.getByRole("button", { name: "选择二进制文件" }));
+    await waitFor(() => {
+      expect(screen.getByLabelText("二进制文件路径")).toHaveValue("/tmp/payload.bin");
+    });
+    fireEvent.change(screen.getByLabelText("二进制 Content-Type"), {
+      target: { value: "application/octet-stream" },
+    });
+    expect(screen.getByTestId("tab-dot-body")).toBeInTheDocument();
+
+    // Auth show/hide toggle for Bearer, Basic, API Key
+    fireEvent.click(screen.getByRole("tab", { name: "鉴权" }));
+    fireEvent.change(screen.getByLabelText("鉴权类型"), { target: { value: "bearer" } });
+    const tokenInput = screen.getByLabelText("Bearer Token");
+    expect(tokenInput).toHaveAttribute("type", "password");
+    fireEvent.change(tokenInput, { target: { value: "my-token" } });
+    fireEvent.click(screen.getByRole("button", { name: "显示 Bearer Token" }));
+    expect(screen.getByLabelText("Bearer Token")).toHaveAttribute("type", "text");
+    fireEvent.click(screen.getByRole("button", { name: "隐藏 Bearer Token" }));
+    expect(screen.getByLabelText("Bearer Token")).toHaveAttribute("type", "password");
+    expect(screen.getByTestId("tab-dot-auth")).toBeInTheDocument();
+
+    // Per-request HTTP transport & Cookie overrides
+    fireEvent.click(screen.getByRole("tab", { name: "设置" }));
+    fireEvent.change(screen.getByLabelText("单请求跟随重定向"), { target: { value: "false" } });
+    fireEvent.change(screen.getByLabelText("单请求 TLS 校验"), { target: { value: "false" } });
+    fireEvent.change(screen.getByLabelText("单请求自动发送 Cookie"), { target: { value: "false" } });
+    fireEvent.change(screen.getByLabelText("单请求代理模式"), { target: { value: "custom" } });
+    fireEvent.change(screen.getByLabelText("单请求代理 URL"), {
+      target: { value: "socks5://127.0.0.1:1080" },
+    });
+    expect(screen.getByTestId("tls-skip-warning")).toHaveTextContent("已跳过 TLS 校验");
+    expect(screen.getByTestId("tab-dot-settings")).toBeInTheDocument();
+
+    // Save request, close tab, re-open from collection -> http_options must be preserved!
+    fireEvent.click(screen.getByRole("button", { name: "保存请求" }));
+    await waitFor(() => {
+      expect(backend.callsFor("saveRequest")).toHaveLength(1);
+    });
+    fireEvent.click(screen.getByRole("button", { name: "关闭标签 上传与覆盖" }));
+    fireEvent.click(screen.getByRole("button", { name: /^POST\s+上传与覆盖$/ }));
+    expect(screen.getByTestId("tls-skip-warning")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "发送" }));
+    await screen.findByTestId("response-status");
+    const sent = sendSpy.mock.calls[0][0].request;
+    expect(sent.body).toEqual({
+      type: "binary",
+      path: "/tmp/payload.bin",
+      content_type: "application/octet-stream",
+    });
+    expect(sent.http_options).toMatchObject({
+      follow_redirects: false,
+      verify_tls: false,
+      auto_send_cookies: false,
+      proxy: { mode: "custom", url: "socks5://127.0.0.1:1080" },
+    });
+  });
+});
+
+describe("R6 变量智能提示、悬停预览与独立环境管理视图", () => {
+  it("resolveScopeMap 遵守作用域优先级并对间接引用敏感变量进行脱敏污染传播", () => {
+    const col = makeCollection("Col", [], {
+      variables: [
+        { key: "baseUrl", value: "http://col.local", enabled: true, secret: false },
+        { key: "onlyCol", value: "col-val", enabled: true, secret: false },
+      ],
+    });
+    const folder = makeFolder("Sub", [], {
+      variables: [{ key: "baseUrl", value: "http://folder.local", enabled: true, secret: false }],
+    });
+    const env = makeEnvironment("开发", [
+      { key: "baseUrl", value: "http://127.0.0.1:8787", enabled: true, secret: false },
+      { key: "apiKey", value: "SECRET_VAL", enabled: true, secret: true },
+      { key: "authHeader", value: "Bearer {{apiKey}}", enabled: true, secret: false },
+    ]);
+
+    const scope = resolveScopeMap({
+      environments: [env],
+      activeEnvironmentId: env.id,
+      collection: col,
+      folders: [folder],
+    });
+
+    expect(scope.get("baseUrl")?.sourceKind).toBe("environment");
+    expect(getSafePreviewValue(scope.get("baseUrl")!)).toEqual({
+      text: "http://127.0.0.1:8787",
+      redacted: false,
+    });
+    expect(scope.get("onlyCol")?.sourceKind).toBe("collection");
+
+    // Direct secret & indirect secret-referencing variable are BOTH redacted!
+    expect(getSafePreviewValue(scope.get("apiKey")!)).toEqual({
+      text: REDACTED_VALUE,
+      redacted: true,
+    });
+    expect(getSafePreviewValue(scope.get("authHeader")!)).toEqual({
+      text: REDACTED_VALUE,
+      redacted: true,
+    });
+    expect(scope.get("authHeader")?.resolvedValue).not.toContain("SECRET_VAL");
+  });
+
+  it("变量高亮、{{ 补全、悬停安全预览与缺失变量一键跳转补充", async () => {
+    const dev = makeEnvironment("开发", [
+      { key: "baseUrl", value: "http://127.0.0.1:8787", enabled: true, secret: false },
+      { key: "apiKey", value: "SECRET_VAL", enabled: true, secret: true },
+    ]);
+    const req = makeRequest({
+      name: "安全接口",
+      url: "{{baseUrl}}/secure",
+      headers: [{ key: "X-Api-Key", value: "{{apiKey}}", enabled: true, secret: false }],
+    });
+    const backend = new MemoryBackend({
+      collections: [makeCollection("Demo", [makeRequestItem(req)])],
+      environments: [dev],
+      settings: { active_environment_id: dev.id },
+    });
+    await renderApp(backend);
+
+    fireEvent.click(screen.getByRole("button", { name: /^GET\s+安全接口$/ }));
+
+    // URL chip for baseUrl is resolved; hover reveals actual URL and source.
+    const baseUrlChip = screen.getByTestId("var-chip-baseUrl");
+    expect(baseUrlChip).toHaveAttribute("data-var-status", "resolved");
+    expect(baseUrlChip).toHaveAttribute("data-var-secret", "false");
+    fireEvent.mouseEnter(baseUrlChip);
+    const popover = screen.getByTestId("variable-preview-popover");
+    expect(popover).toHaveTextContent("http://127.0.0.1:8787");
+    expect(popover).toHaveTextContent("环境 · 开发");
+    fireEvent.mouseLeave(baseUrlChip);
+
+    // Header chip for secret apiKey is resolved + secret; hover redacts and NEVER exposes SECRET_VAL.
+    fireEvent.click(screen.getByRole("tab", { name: "请求头" }));
+    const apiKeyChip = screen.getByTestId("var-chip-apiKey");
+    expect(apiKeyChip).toHaveAttribute("data-var-status", "resolved");
+    expect(apiKeyChip).toHaveAttribute("data-var-secret", "true");
+    fireEvent.mouseEnter(apiKeyChip);
+    const secretPopover = screen.getByTestId("variable-preview-popover");
+    expect(secretPopover).toHaveTextContent(REDACTED_VALUE);
+    expect(secretPopover).toHaveTextContent("敏感");
+    expect(document.body.textContent).not.toContain("SECRET_VAL");
+
+    // Autocomplete triggered on `{{` in URL input; Enter selects variable without sending!
+    const urlInput = screen.getByLabelText("请求 URL") as HTMLInputElement;
+    fireEvent.change(urlInput, { target: { value: "{{ba", selectionStart: 4 } });
+    const listbox = await screen.findByRole("listbox", { name: "变量补全" });
+    expect(within(listbox).getByText("{{baseUrl}}")).toBeInTheDocument();
+    fireEvent.keyDown(urlInput, { key: "Enter" });
+    expect(urlInput).toHaveValue("{{baseUrl}}");
+    expect(backend.callsFor("sendRequest")).toHaveLength(0);
+
+    // Missing variable shows missing highlight & "去环境添加" jumps directly to EnvironmentWorkspace!
+    fireEvent.change(urlInput, { target: { value: "{{baseUrl}}/{{missingVar}}" } });
+    const missingChip = screen.getByTestId("var-chip-missingVar");
+    expect(missingChip).toHaveAttribute("data-var-status", "missing");
+    fireEvent.mouseEnter(missingChip);
+    fireEvent.click(screen.getByRole("button", { name: "去环境添加" }));
+
+    expect(await screen.findByLabelText("环境设置")).toBeInTheDocument();
+    expect(screen.getByLabelText("环境名称")).toHaveValue("开发");
+    expect(screen.getByLabelText("变量名 3")).toHaveValue("missingVar");
+  });
+
+  it("主区环境视图支持搜索（不泄露隐藏敏感值）、批量编辑、复制、切走自动重遮罩与顶栏只读变量快查", async () => {
+    const dev = makeEnvironment("开发", [
+      { key: "baseUrl", value: "http://127.0.0.1:8787", enabled: true, secret: false },
+      { key: "apiKey", value: "TOP_SECRET_999", enabled: true, secret: true },
+    ]);
+    const req = makeRequest({ name: "探针", url: "{{baseUrl}}/ping" });
+    const backend = new MemoryBackend({
+      collections: [makeCollection("Demo", [makeRequestItem(req)])],
+      environments: [dev],
+      settings: { active_environment_id: dev.id },
+    });
+    await renderApp(backend);
+
+    // Topbar quick variable viewer (read-only + redacted)
+    fireEvent.click(screen.getByRole("button", { name: "快速查看当前环境变量" }));
+    const quickVars = screen.getByTestId("quick-vars-popover");
+    expect(quickVars).toHaveTextContent("baseUrl");
+    expect(quickVars).toHaveTextContent("http://127.0.0.1:8787");
+    expect(quickVars).toHaveTextContent("apiKey");
+    expect(quickVars).toHaveTextContent(REDACTED_VALUE);
+    expect(quickVars.textContent).not.toContain("TOP_SECRET_999");
+
+    // Jump into main workspace editor from quick viewer
+    fireEvent.click(within(quickVars).getByRole("button", { name: "在主区编辑" }));
+    expect(await screen.findByLabelText("环境设置")).toBeInTheDocument();
+
+    // Search must NOT match hidden secret values (no oracle leak)
+    fireEvent.change(screen.getByLabelText("搜索环境变量"), { target: { value: "TOP_SECRET_999" } });
+    expect(screen.getByText("没有匹配的变量")).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("搜索环境变量"), { target: { value: "apiKey" } });
+    expect(screen.getByLabelText("变量名 2")).toHaveValue("apiKey");
+    fireEvent.change(screen.getByLabelText("搜索环境变量"), { target: { value: "" } });
+
+    // Reveal secret, edit & save, switch to request tab and back -> secret automatically re-masked!
+    fireEvent.click(screen.getByRole("button", { name: "显示变量值 2" }));
+    expect(screen.getByLabelText("变量值 2")).toHaveValue("TOP_SECRET_999");
+    fireEvent.click(screen.getByRole("button", { name: "保存环境" }));
+    await waitFor(() => expect(backend.callsFor("saveEnvironment")).toHaveLength(1));
+
+    fireEvent.click(screen.getByRole("button", { name: /^GET\s+探针$/ }));
+    fireEvent.click(screen.getByRole("tab", { name: /开发/ }));
+    expect(screen.getByLabelText("变量值 2")).toHaveValue("••••••••");
+
+    // Duplicate environment from EnvironmentWorkspace
+    fireEvent.click(screen.getByRole("button", { name: "复制环境" }));
+    await waitFor(() => {
+      expect(backend.environments.some((env) => env.name === "开发 副本")).toBe(true);
+    });
+    expect(screen.getByLabelText("环境名称")).toHaveValue("开发 副本");
+  });
+});
