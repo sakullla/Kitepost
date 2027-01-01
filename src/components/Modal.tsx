@@ -1,5 +1,7 @@
 import { useEffect, useRef, type KeyboardEvent, type ReactNode } from "react";
 
+import { isImeComposing } from "../hooks/useShortcuts";
+
 export interface Confirmation {
   title: string;
   message: string;
@@ -32,13 +34,30 @@ function getFocusableElements(container: HTMLElement): HTMLElement[] {
 export function Modal({ label, className = "", children, onClose }: ModalProps) {
   const ref = useRef<HTMLDialogElement>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
+  const capturedFocusRef = useRef(false);
+
+  if (!capturedFocusRef.current) {
+    capturedFocusRef.current = true;
+    if (typeof document !== "undefined" && document.activeElement instanceof HTMLElement) {
+      previousFocusRef.current = document.activeElement;
+    }
+  }
 
   useEffect(() => {
     const dialog = ref.current;
     if (!dialog) return;
 
-    previousFocusRef.current =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    if (
+      (!previousFocusRef.current ||
+        !previousFocusRef.current.isConnected ||
+        dialog.contains(previousFocusRef.current)) &&
+      document.activeElement instanceof HTMLElement &&
+      !dialog.contains(document.activeElement) &&
+      document.activeElement !== document.body &&
+      document.activeElement !== document.documentElement
+    ) {
+      previousFocusRef.current = document.activeElement;
+    }
 
     if (!dialog.open) {
       dialog.showModal();
@@ -54,18 +73,27 @@ export function Modal({ label, className = "", children, onClose }: ModalProps) 
     }
 
     return () => {
+      const activeBeforeClose = document.activeElement;
+      const focusWasInsideDialog = Boolean(activeBeforeClose && dialog.contains(activeBeforeClose));
       if (dialog.open) {
         dialog.close();
       }
+      const active = document.activeElement;
+      const shouldRestore =
+        focusWasInsideDialog ||
+        !active ||
+        active === document.body ||
+        active === document.documentElement ||
+        dialog.contains(active);
       const prev = previousFocusRef.current;
-      if (prev && prev.isConnected) {
+      if (shouldRestore && prev && prev.isConnected && !dialog.contains(prev)) {
         prev.focus();
       }
     };
   }, []);
 
   const handleKeyDown = (event: KeyboardEvent<HTMLDialogElement>) => {
-    if (event.nativeEvent.isComposing) return;
+    if (isImeComposing(event.nativeEvent)) return;
 
     if (event.key === "Escape") {
       event.preventDefault();

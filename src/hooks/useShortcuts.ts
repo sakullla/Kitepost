@@ -17,6 +17,8 @@ export function formatShortcut(spec: string, mac = isMacPlatform()): string {
       switch (part) {
         case "Mod":
           return mac ? "⌘" : "Ctrl";
+        case "Ctrl":
+          return mac ? "⌃" : "Ctrl";
         case "Alt":
           return mac ? "⌥" : "Alt";
         case "Shift":

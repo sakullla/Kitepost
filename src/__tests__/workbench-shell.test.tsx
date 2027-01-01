@@ -1,9 +1,11 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import App from "../App";
+import { SidebarResizer, SplitPane } from "../components/SplitPane";
 import { formatShortcut } from "../hooks/useShortcuts";
 import {
+  THEME_CACHE_KEY,
   clampSidebarWidth,
   clampSplitRatio,
   nextThemeMode,
@@ -20,7 +22,13 @@ import {
   makeResult,
 } from "../test/fixtures";
 import { MemoryBackend } from "../test/memoryBackend";
-import type { SendResponse } from "../types";
+import type { AppPreferences, SendResponse } from "../types";
+
+afterEach(() => {
+  window.localStorage.removeItem(THEME_CACHE_KEY);
+  delete document.documentElement.dataset.theme;
+  delete document.documentElement.dataset.themeMode;
+});
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -455,6 +463,10 @@ describe("R3 全局命令面板与统一快捷键中心", () => {
     // Platform shortcut formatting.
     expect(formatShortcut("Mod+K", false)).toBe("Ctrl+K");
     expect(formatShortcut("Mod+K", true)).toBe("⌘K");
+    expect(formatShortcut("Ctrl+Tab", false)).toBe("Ctrl+Tab");
+    expect(formatShortcut("Ctrl+Tab", true)).toBe("⌃Tab");
+    expect(formatShortcut("Ctrl+Shift+Tab", false)).toBe("Ctrl+Shift+Tab");
+    expect(formatShortcut("Ctrl+Shift+Tab", true)).toBe("⌃⇧Tab");
   });
 
   it("关闭在途请求标签自动取消该标签请求；命令面板可打开 Cookie 管理器", async () => {
@@ -503,5 +515,350 @@ describe("R3 全局命令面板与统一快捷键中心", () => {
     expect(await within(cookieDialog).findByText("sid")).toBeInTheDocument();
     // Cookie values are not exposed as plaintext in the summary table.
     expect(within(cookieDialog).queryByText("secret-cookie")).not.toBeInTheDocument();
+  });
+});
+
+describe("T4-A2 返修回归验证（焦点恢复、首帧主题、状态码语义色、拖拽清理、环境同步与资源释放）", () => {
+  it("CommandPalette 关闭后恢复原触发控件焦点，执行聚焦新控件的命令时不抢回焦点；TabBar 右键菜单支持 Escape 恢复焦点与 Tab 关闭", async () => {
+    const req = makeRequest({ name: "接口1", url: "http://127.0.0.1/1" });
+    const backend = new MemoryBackend({
+      collections: [makeCollection("Demo", [makeRequestItem(req)])],
+    });
+    await renderApp(backend);
+
+    // 1. Escape on CommandPalette (with autoFocus input) restores focus to trigger button.
+    const triggerBtn = screen.getByRole("button", { name: "打开命令面板" });
+    triggerBtn.focus();
+    expect(triggerBtn).toHaveFocus();
+
+    fireEvent.click(triggerBtn);
+    const paletteInput = screen.getByLabelText("搜索请求、环境或命令");
+    expect(paletteInput).toHaveFocus();
+
+    fireEvent.keyDown(paletteInput, { key: "Escape" });
+    expect(screen.queryByTestId("command-palette")).not.toBeInTheDocument();
+    expect(triggerBtn).toHaveFocus();
+
+    // 2. Executing "新建临时请求" keeps focus on the auto-focused URL input (not stolen back to triggerBtn).
+    fireEvent.click(triggerBtn);
+    const paletteInput2 = screen.getByLabelText("搜索请求、环境或命令");
+    fireEvent.change(paletteInput2, { target: { value: "新建临时请求" } });
+    fireEvent.keyDown(paletteInput2, { key: "Enter" });
+    expect(screen.queryByTestId("command-palette")).not.toBeInTheDocument();
+    expect(screen.getByLabelText("请求 URL")).toHaveFocus();
+
+    // 3. Opening another Modal from CommandPalette restores focus to original trigger on Escape.
+    triggerBtn.focus();
+    fireEvent.click(triggerBtn);
+    const paletteInput3 = screen.getByLabelText("搜索请求、环境或命令");
+    fireEvent.change(paletteInput3, { target: { value: "打开工作区设置" } });
+    fireEvent.keyDown(paletteInput3, { key: "Enter" });
+    const settingsDialog = screen.getByRole("dialog", { name: "工作区设置与外观偏好" });
+    expect(settingsDialog.contains(document.activeElement)).toBe(true);
+    fireEvent.keyDown(settingsDialog, { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "工作区设置与外观偏好" })).not.toBeInTheDocument();
+    expect(triggerBtn).toHaveFocus();
+
+    // 4. TabBar context menu: Escape closes menu and restores focus to the tab button; Tab closes menu.
+    const tabWrapper = screen.getAllByTestId("workbench-tab")[0];
+    const tabTrigger = within(tabWrapper).getByRole("tab");
+    fireEvent.contextMenu(tabWrapper);
+    const menu = screen.getByRole("menu", { name: "标签页操作" });
+    expect(menu.contains(document.activeElement)).toBe(true);
+
+    fireEvent.keyDown(menu, { key: "Escape" });
+    expect(screen.queryByRole("menu", { name: "标签页操作" })).not.toBeInTheDocument();
+    expect(tabTrigger).toHaveFocus();
+
+    fireEvent.contextMenu(tabWrapper);
+    const menu2 = screen.getByRole("menu", { name: "标签页操作" });
+    fireEvent.keyDown(menu2, { key: "Tab" });
+    expect(screen.queryByRole("menu", { name: "标签页操作" })).not.toBeInTheDocument();
+  });
+
+  it("重启首帧立即应用本地缓存深色主题不闪烁，待 getAppPrefs 返回后以 preferences.json 为准对齐", async () => {
+    const backend = new MemoryBackend({});
+    const { unmount } = await renderApp(backend);
+
+    // Switch to dark theme (cycles system -> light -> dark).
+    fireEvent.click(screen.getByTestId("theme-toggle"));
+    fireEvent.click(screen.getByTestId("theme-toggle"));
+    expect(document.documentElement.dataset.theme).toBe("dark");
+    expect(window.localStorage.getItem(THEME_CACHE_KEY)).toBe("dark");
+    unmount();
+
+    // Simulate cold restart with pending getAppPrefs() IPC.
+    delete document.documentElement.dataset.theme;
+    delete document.documentElement.dataset.themeMode;
+    const pendingPrefs = deferred<AppPreferences>();
+    vi.spyOn(backend, "getAppPrefs").mockImplementationOnce(() => pendingPrefs.promise);
+
+    render(<App backend={backend} />);
+    // Even BEFORE getAppPrefs resolves, root already has dark theme from cache (no light flash).
+    expect(document.documentElement.dataset.themeMode).toBe("dark");
+    expect(document.documentElement.dataset.theme).toBe("dark");
+
+    // When preferences.json returns "light", DOM and cache align to preferences.json.
+    await act(async () => {
+      pendingPrefs.resolve({
+        ...backend.appPrefs,
+        ui: { ...backend.appPrefs.ui, theme: "light" },
+      });
+      await pendingPrefs.promise;
+    });
+    expect(document.documentElement.dataset.themeMode).toBe("light");
+    expect(document.documentElement.dataset.theme).toBe("light");
+    expect(window.localStorage.getItem(THEME_CACHE_KEY)).toBe("light");
+  });
+
+  it("CSS 提供 prefers-color-scheme 深色兜底，且状态码语义类不被 .status-pill 覆盖", async () => {
+    const fsModuleName = "node:fs";
+    const { readFileSync } = (await import(/* @vite-ignore */ fsModuleName)) as {
+      readFileSync: (path: string, encoding: string) => string;
+    };
+    const stylesCss = readFileSync("src/styles.css", "utf8");
+    expect(stylesCss).toMatch(
+      /@media\s*\(prefers-color-scheme:\s*dark\)\s*\{\s*:root:not\(\[data-theme\]\)/,
+    );
+
+    const statusPillIndex = stylesCss.indexOf(".status-pill {");
+    expect(statusPillIndex).toBeGreaterThan(-1);
+    for (const cls of [".status-2xx", ".status-3xx", ".status-4xx", ".status-5xx"]) {
+      const idx = stylesCss.indexOf(cls);
+      expect(idx).toBeGreaterThan(statusPillIndex);
+      expect(stylesCss).toContain(`.status-pill${cls}`);
+    }
+  });
+
+  it("SplitPane 与 SidebarResizer 拖拽期间卸载时彻底解绑 window 监听器且不再触发回调", () => {
+    const addSpy = vi.spyOn(window, "addEventListener");
+    const removeSpy = vi.spyOn(window, "removeEventListener");
+
+    // 1. SplitPane unmount mid-drag.
+    const onChangeRatio = vi.fn();
+    const onCommitRatio = vi.fn();
+    const split = render(
+      <SplitPane
+        direction="horizontal"
+        ratio={0.5}
+        first={<div>first</div>}
+        second={<div>second</div>}
+        onChangeRatio={onChangeRatio}
+        onCommitRatio={onCommitRatio}
+      />,
+    );
+    const splitBefore = addSpy.mock.calls.length;
+    fireEvent.mouseDown(screen.getByTestId("split-resizer"), { button: 0, clientX: 500, clientY: 100 });
+    const addedForSplit = addSpy.mock.calls.slice(splitBefore);
+    expect(addedForSplit).toHaveLength(5);
+
+    split.unmount();
+    for (const [type, handler] of addedForSplit) {
+      expect(removeSpy).toHaveBeenCalledWith(type, handler);
+    }
+
+    fireEvent.mouseMove(window, { clientX: 650, clientY: 100 });
+    fireEvent.mouseUp(window);
+    expect(onChangeRatio).not.toHaveBeenCalled();
+    expect(onCommitRatio).not.toHaveBeenCalled();
+
+    // 2. SidebarResizer unmount mid-drag.
+    addSpy.mockClear();
+    removeSpy.mockClear();
+    const onChangeWidth = vi.fn();
+    const onCommitWidth = vi.fn();
+    const sidebar = render(
+      <SidebarResizer
+        width={280}
+        onChangeWidth={onChangeWidth}
+        onCommitWidth={onCommitWidth}
+      />,
+    );
+    const sidebarBefore = addSpy.mock.calls.length;
+    fireEvent.mouseDown(screen.getByTestId("sidebar-resizer"), { button: 0, clientX: 280 });
+    const addedForSidebar = addSpy.mock.calls.slice(sidebarBefore);
+    expect(addedForSidebar).toHaveLength(5);
+
+    sidebar.unmount();
+    for (const [type, handler] of addedForSidebar) {
+      expect(removeSpy).toHaveBeenCalledWith(type, handler);
+    }
+
+    fireEvent.mouseMove(window, { clientX: 350 });
+    fireEvent.mouseUp(window);
+    expect(onChangeWidth).not.toHaveBeenCalled();
+    expect(onCommitWidth).not.toHaveBeenCalled();
+
+    addSpy.mockRestore();
+    removeSpy.mockRestore();
+  });
+
+  it("干净的 EnvironmentTab 在工作区刷新后自动同步最新变量，不覆盖脚本或侧栏写入的新变量；脏标签保留未保存草稿", async () => {
+    const req = makeRequest({ name: "登录接口", method: "POST", url: "http://127.0.0.1/login" });
+    const dev = makeEnvironment("开发环境", [
+      { key: "baseUrl", value: "http://127.0.0.1", enabled: true, secret: false },
+    ]);
+    const staging = makeEnvironment("预发环境", [
+      { key: "host", value: "staging.local", enabled: true, secret: false },
+    ]);
+    const backend = new MemoryBackend({
+      collections: [makeCollection("Demo", [makeRequestItem(req)])],
+      environments: [dev, staging],
+      settings: { active_environment_id: dev.id },
+    });
+
+    // Simulate post-response script writing a new variable into "开发环境" on sendRequest.
+    const originalSend = backend.sendRequest.bind(backend);
+    vi.spyOn(backend, "sendRequest").mockImplementationOnce(async (args) => {
+      const target = backend.environments.find((item) => item.id === dev.id)!;
+      target.variables.push({ key: "token", value: "from-script", enabled: true, secret: false });
+      return originalSend(args);
+    });
+
+    await renderApp(backend);
+
+    // Open both environments as tabs; keep 开发环境 clean, make 预发环境 dirty.
+    fireEvent.keyDown(window, { key: "k", ctrlKey: true });
+    fireEvent.change(screen.getByLabelText("搜索请求、环境或命令"), {
+      target: { value: "编辑环境 开发环境" },
+    });
+    fireEvent.keyDown(screen.getByLabelText("搜索请求、环境或命令"), { key: "Enter" });
+    expect(screen.getByLabelText("变量名 1")).toHaveValue("baseUrl");
+
+    fireEvent.keyDown(window, { key: "k", ctrlKey: true });
+    fireEvent.change(screen.getByLabelText("搜索请求、环境或命令"), {
+      target: { value: "编辑环境 预发环境" },
+    });
+    fireEvent.keyDown(screen.getByLabelText("搜索请求、环境或命令"), { key: "Enter" });
+    fireEvent.change(screen.getByLabelText("标签环境名称"), { target: { value: "预发环境-草稿" } });
+
+    // Open request and send it -> triggers reloadWorkspace() with new "token" variable.
+    fireEvent.click(screen.getByRole("button", { name: /^POST\s+登录接口$/ }));
+    fireEvent.click(screen.getByRole("button", { name: "发送" }));
+    await screen.findByTestId("response-status");
+
+    // Switch back to clean 开发环境 tab -> must display the newly written "token" variable!
+    fireEvent.click(screen.getByRole("tab", { name: /开发环境/ }));
+    expect(await screen.findByLabelText("变量名 2")).toHaveValue("token");
+    expect(screen.getByLabelText("变量值 2")).toHaveValue("from-script");
+
+    // Edit name and save -> token written by script must be preserved!
+    fireEvent.change(screen.getByLabelText("标签环境名称"), { target: { value: "开发环境-已改名" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存环境" }));
+    await waitFor(() => {
+      const saved = backend.environments.find((item) => item.id === dev.id)!;
+      expect(saved.name).toBe("开发环境-已改名");
+      expect(saved.variables.some((v) => v.key === "token" && v.value === "from-script")).toBe(true);
+    });
+
+    // Dirty 预发环境 tab preserved its unsaved draft across workspace reloads.
+    fireEvent.click(screen.getByRole("tab", { name: /预发环境-草稿/ }));
+    expect(screen.getByLabelText("标签环境名称")).toHaveValue("预发环境-草稿");
+  });
+
+  it("CommandPalette 与 Modal 避让 WebKitGTK keyCode=229 输入法组合态，方向键导航自动滚入可视区", async () => {
+    const requests = Array.from({ length: 12 }, (_, idx) =>
+      makeRequestItem(makeRequest({ name: `接口-${idx + 1}`, url: `/api/${idx + 1}` })),
+    );
+    const backend = new MemoryBackend({
+      collections: [makeCollection("大集合", requests)],
+    });
+    const scrollSpy = vi.spyOn(Element.prototype, "scrollIntoView");
+
+    await renderApp(backend);
+    fireEvent.keyDown(window, { key: "k", ctrlKey: true });
+    const paletteInput = screen.getByLabelText("搜索请求、环境或命令");
+
+    // keyCode 229 Enter must NOT execute command or close palette.
+    fireEvent.keyDown(paletteInput, { key: "Enter", keyCode: 229 });
+    expect(screen.getByTestId("command-palette")).toBeInTheDocument();
+
+    // keyCode 229 Escape must NOT close Modal.
+    const dialog = screen.getByRole("dialog", { name: "全局命令面板" });
+    fireEvent.keyDown(dialog, { key: "Escape", keyCode: 229 });
+    expect(screen.getByTestId("command-palette")).toBeInTheDocument();
+
+    // ArrowDown scrolls active option into view.
+    scrollSpy.mockClear();
+    fireEvent.keyDown(paletteInput, { key: "ArrowDown" });
+    expect(scrollSpy).toHaveBeenCalledWith({ block: "nearest" });
+
+    scrollSpy.mockRestore();
+  });
+
+  it("在途请求被取消或后端返回过时响应时释放新分配的 response_id 缓存", async () => {
+    const req1 = makeRequest({ name: "竞态接口1", url: "http://127.0.0.1/race1" });
+    const req2 = makeRequest({ name: "竞态接口2", url: "http://127.0.0.1/race2" });
+    const backend = new MemoryBackend({
+      collections: [makeCollection("Demo", [makeRequestItem(req1), makeRequestItem(req2)])],
+    });
+
+    const deferred1 = deferred<SendResponse>();
+    const deferred2 = deferred<SendResponse>();
+    const deferred3 = deferred<SendResponse>();
+    vi.spyOn(backend, "sendRequest")
+      .mockImplementationOnce(() => deferred1.promise)
+      .mockImplementationOnce(() => deferred2.promise)
+      .mockImplementationOnce(() => deferred3.promise);
+    const releaseSpy = vi.spyOn(backend, "releaseResponse");
+
+    await renderApp(backend);
+
+    // 1. Cancelled in-flight request resolves late with a response_id -> must be released.
+    fireEvent.click(screen.getByRole("button", { name: /^GET\s+竞态接口1$/ }));
+    fireEvent.click(screen.getByRole("button", { name: "发送" }));
+    fireEvent.click(screen.getByRole("button", { name: "取消请求" }));
+
+    await act(async () => {
+      deferred1.resolve({
+        tab_id: "t1",
+        request_seq: 1,
+        request_id: req1.id,
+        accepted: true,
+        result: makeResult({
+          request_id: req1.id,
+          response: makeResponse({ response_id: "resp-orphan-cancelled" }),
+        }),
+      });
+      await deferred1.promise;
+    });
+    expect(releaseSpy).toHaveBeenCalledWith("resp-orphan-cancelled");
+
+    // 2. Closing a tab mid-flight and receiving a late response_id -> must be released.
+    fireEvent.click(screen.getByRole("button", { name: /^GET\s+竞态接口2$/ }));
+    fireEvent.click(screen.getByRole("button", { name: "发送" }));
+    fireEvent.click(screen.getByRole("button", { name: "关闭标签 竞态接口2" }));
+    await act(async () => {
+      deferred2.resolve({
+        tab_id: "t2",
+        request_seq: 2,
+        request_id: req2.id,
+        accepted: true,
+        result: makeResult({
+          request_id: req2.id,
+          response: makeResponse({ response_id: "resp-orphan-closed" }),
+        }),
+      });
+      await deferred2.promise;
+    });
+    expect(releaseSpy).toHaveBeenCalledWith("resp-orphan-closed");
+
+    // 3. Rejected (accepted: false) response carrying a response_id -> must be released.
+    fireEvent.click(screen.getByRole("button", { name: /^GET\s+竞态接口2$/ }));
+    fireEvent.click(screen.getByRole("button", { name: "发送" }));
+    await act(async () => {
+      deferred3.resolve({
+        tab_id: "t3",
+        request_seq: 3,
+        request_id: req2.id,
+        accepted: false,
+        result: makeResult({
+          request_id: req2.id,
+          response: makeResponse({ response_id: "resp-orphan-rejected" }),
+        }),
+      });
+      await deferred3.promise;
+    });
+    expect(releaseSpy).toHaveBeenCalledWith("resp-orphan-rejected");
   });
 });

@@ -43,6 +43,7 @@
   --ok-border: #a6e1bd;
   --redirect: #0369a1;
   --redirect-bg: #e0f2fe;
+  --redirect-border: #7dd3fc;
   --warn: #a16207;
   --warn-bg: #fef7e0;
   --warn-border: #f1ce7a;
@@ -153,6 +154,7 @@
   --ok-border: rgba(74, 222, 128, 0.36);
   --redirect: #38bdf8;
   --redirect-bg: rgba(56, 189, 248, 0.16);
+  --redirect-border: rgba(56, 189, 248, 0.36);
   --warn: #fbbf24;
   --warn-bg: rgba(245, 158, 11, 0.16);
   --warn-border: rgba(251, 191, 36, 0.36);
@@ -213,6 +215,110 @@
 
   color: var(--text-primary);
   background: var(--bg-canvas);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme]) {
+    color-scheme: dark;
+
+    /* Surface hierarchy */
+    --bg-canvas: #0d1117;
+    --bg-surface: #141a23;
+    --bg-elevated: #1b2330;
+    --bg-subtle: #18202c;
+    --bg-hover: #222d3e;
+    --bg-active: #1e3354;
+    --bg-input: #0f151e;
+    --bg-code: #0b1018;
+    --text-code: #e2e8f0;
+    --border-code: #253144;
+
+    /* Borders */
+    --border-strong: #3c4a60;
+    --border: #263244;
+    --border-subtle: #1d2635;
+
+    /* Typography */
+    --text-primary: #e8eef7;
+    --text-secondary: #b4c1d6;
+    --text-muted: #8797b0;
+    --text-inverse: #ffffff;
+
+    /* Brand & interactive accent */
+    --accent: #4c8dff;
+    --accent-hover: #6aa1ff;
+    --accent-soft: rgba(76, 141, 255, 0.16);
+    --accent-border: rgba(76, 141, 255, 0.45);
+    --focus-ring: rgba(96, 165, 250, 0.46);
+
+    /* Semantic status */
+    --ok: #4ade80;
+    --ok-bg: rgba(34, 197, 94, 0.16);
+    --ok-border: rgba(74, 222, 128, 0.36);
+    --redirect: #38bdf8;
+    --redirect-bg: rgba(56, 189, 248, 0.16);
+    --redirect-border: rgba(56, 189, 248, 0.36);
+    --warn: #fbbf24;
+    --warn-bg: rgba(245, 158, 11, 0.16);
+    --warn-border: rgba(251, 191, 36, 0.36);
+    --danger: #f87171;
+    --danger-hover: #ef4444;
+    --danger-bg: rgba(239, 68, 68, 0.16);
+    --danger-border: rgba(248, 113, 113, 0.38);
+    --info: #60a5fa;
+    --info-bg: rgba(59, 130, 246, 0.16);
+    --info-border: rgba(96, 165, 250, 0.36);
+    --neutral-bg: #202a38;
+    --neutral-fg: #a4b3c9;
+
+    /* HTTP Method semantic colors */
+    --method-get-fg: #4ade80;
+    --method-get-bg: rgba(34, 197, 94, 0.16);
+    --method-post-fg: #fbbf24;
+    --method-post-bg: rgba(245, 158, 11, 0.16);
+    --method-put-fg: #60a5fa;
+    --method-put-bg: rgba(59, 130, 246, 0.16);
+    --method-patch-fg: #c084fc;
+    --method-patch-bg: rgba(168, 85, 247, 0.16);
+    --method-delete-fg: #f87171;
+    --method-delete-bg: rgba(239, 68, 68, 0.16);
+    --method-head-fg: #2dd4bf;
+    --method-head-bg: rgba(45, 212, 191, 0.16);
+    --method-options-fg: #cbd5e1;
+    --method-options-bg: rgba(148, 163, 184, 0.18);
+
+    /* Variable tokens */
+    --var-resolved-fg: #93c5fd;
+    --var-resolved-bg: rgba(59, 130, 246, 0.2);
+    --var-missing-fg: #fca5a5;
+    --var-missing-bg: rgba(239, 68, 68, 0.22);
+    --var-secret-fg: #d8b4fe;
+    --var-secret-bg: rgba(168, 85, 247, 0.22);
+
+    /* CodeMirror tokens */
+    --cm-bg: #0f151e;
+    --cm-gutter-bg: #121924;
+    --cm-gutter-fg: #64748b;
+    --cm-active-line: rgba(148, 163, 184, 0.08);
+    --cm-selection: rgba(76, 141, 255, 0.28);
+
+    /* Highlight */
+    --search-match-bg: #ca8a04;
+    --search-match-fg: #ffffff;
+
+    /* Elevation */
+    --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.3);
+    --shadow-md: 0 10px 28px rgba(0, 0, 0, 0.45);
+    --shadow-lg: 0 20px 56px rgba(0, 0, 0, 0.6);
+    --backdrop: rgba(3, 7, 18, 0.68);
+
+    --panel: var(--bg-surface);
+    --muted: var(--text-muted);
+    --accent-dark: var(--accent-hover);
+
+    color: var(--text-primary);
+    background: var(--bg-canvas);
+  }
 }
 
 * {
@@ -1194,26 +1300,6 @@ kbd,
   color: var(--method-options-fg);
 }
 
-.status-2xx {
-  background: var(--ok-bg);
-  color: var(--ok);
-}
-
-.status-3xx {
-  background: var(--redirect-bg);
-  color: var(--redirect);
-}
-
-.status-4xx {
-  background: var(--warn-bg);
-  color: var(--warn);
-}
-
-.status-5xx {
-  background: var(--danger-bg);
-  color: var(--danger);
-}
-
 /* History */
 .history-item {
   width: 100%;
@@ -1804,6 +1890,34 @@ kbd,
   border-radius: var(--radius-sm);
   background: var(--bg-subtle);
   border: 1px solid var(--border);
+}
+
+.status-2xx,
+.status-pill.status-2xx {
+  background: var(--ok-bg);
+  color: var(--ok);
+  border-color: var(--ok-border);
+}
+
+.status-3xx,
+.status-pill.status-3xx {
+  background: var(--redirect-bg);
+  color: var(--redirect);
+  border-color: var(--redirect-border);
+}
+
+.status-4xx,
+.status-pill.status-4xx {
+  background: var(--warn-bg);
+  color: var(--warn);
+  border-color: var(--warn-border);
+}
+
+.status-5xx,
+.status-pill.status-5xx {
+  background: var(--danger-bg);
+  color: var(--danger);
+  border-color: var(--danger-border);
 }
 
 .meta-chip {

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type KeyboardEvent, type MouseEvent } from "react";
 
-import { formatShortcut } from "../hooks/useShortcuts";
+import { formatShortcut, isImeComposing } from "../hooks/useShortcuts";
 import { getTabTitle, type CloseTabScope, type WorkbenchTab } from "../state/workbench";
 import type { SplitDirection } from "../types";
 
@@ -35,6 +35,14 @@ export function TabBar({
   const menuRef = useRef<HTMLDivElement>(null);
   const tabButtonRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
 
+  const closeMenu = (restoreFocus = false) => {
+    const targetTabId = menu?.tabId;
+    setMenu(null);
+    if (restoreFocus && targetTabId) {
+      tabButtonRefs.current.get(targetTabId)?.focus();
+    }
+  };
+
   useEffect(() => {
     if (!menu) return;
     const handlePointerDown = (event: globalThis.MouseEvent) => {
@@ -43,8 +51,13 @@ export function TabBar({
       }
     };
     const handleKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (isImeComposing(event)) return;
       if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        const targetTabId = menu.tabId;
         setMenu(null);
+        tabButtonRefs.current.get(targetTabId)?.focus();
       }
     };
     window.addEventListener("mousedown", handlePointerDown);
@@ -96,6 +109,17 @@ export function TabBar({
   };
 
   const handleMenuKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (isImeComposing(event.nativeEvent)) return;
+    if (event.key === "Tab") {
+      closeMenu(true);
+      return;
+    }
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      closeMenu(true);
+      return;
+    }
     const items = Array.from(
       menuRef.current?.querySelectorAll<HTMLButtonElement>("button:not([disabled])") ?? [],
     );
@@ -107,6 +131,12 @@ export function TabBar({
     } else if (event.key === "ArrowUp") {
       event.preventDefault();
       items[(currentIndex - 1 + items.length) % items.length]?.focus();
+    } else if (event.key === "Home") {
+      event.preventDefault();
+      items[0]?.focus();
+    } else if (event.key === "End") {
+      event.preventDefault();
+      items[items.length - 1]?.focus();
     }
   };
 

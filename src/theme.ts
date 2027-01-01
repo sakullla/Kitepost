@@ -89,6 +89,30 @@ export function normalizeAppPreferences(prefs?: Partial<AppPreferences> | null):
 }
 
 const DARK_MEDIA_QUERY = "(prefers-color-scheme: dark)";
+export const THEME_CACHE_KEY = "kitepost:theme-mode";
+
+export function readCachedThemeMode(): ThemeMode | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = window.localStorage.getItem(THEME_CACHE_KEY);
+    return isThemeMode(raw) ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+export function writeCachedThemeMode(mode: ThemeMode): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(THEME_CACHE_KEY, mode);
+  } catch {
+    // Ignore storage quota or restricted storage errors.
+  }
+}
+
+export function getInitialThemeMode(): ThemeMode {
+  return readCachedThemeMode() ?? DEFAULT_UI_PREFS.theme;
+}
 
 export function getSystemTheme(): ResolvedTheme {
   if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
@@ -109,6 +133,15 @@ export function applyTheme(mode: ThemeMode): ResolvedTheme {
     document.documentElement.style.colorScheme = resolved;
   }
   return resolved;
+}
+
+// Synchronously apply any cached theme before the first React render to avoid
+// a light-to-dark flash while preferences.json loads asynchronously.
+if (typeof document !== "undefined") {
+  const cachedTheme = readCachedThemeMode();
+  if (cachedTheme) {
+    applyTheme(cachedTheme);
+  }
 }
 
 export function subscribeSystemTheme(listener: (theme: ResolvedTheme) => void): () => void {

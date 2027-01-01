@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 
-import { formatShortcut } from "../hooks/useShortcuts";
+import { formatShortcut, isImeComposing } from "../hooks/useShortcuts";
 import { THEME_MODES, themeModeLabel } from "../theme";
 import type {
   Collection,
@@ -151,6 +151,7 @@ export function CommandPalette(props: CommandPaletteProps) {
   const [query, setQuery] = useState("");
   const [selectedIndex, setSelectedIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
+  const itemRefs = useRef<Map<string, HTMLLIElement>>(new Map());
 
   const items = useMemo<CommandPaletteItem[]>(() => {
     const out: CommandPaletteItem[] = [];
@@ -361,13 +362,19 @@ export function CommandPalette(props: CommandPaletteProps) {
     }
   }, [filtered.length, selectedIndex]);
 
+  useEffect(() => {
+    const activeItem = filtered[selectedIndex];
+    if (!activeItem) return;
+    itemRefs.current.get(activeItem.id)?.scrollIntoView?.({ block: "nearest" });
+  }, [filtered, selectedIndex]);
+
   const runItem = (item: CommandPaletteItem) => {
     onClose();
     item.execute();
   };
 
   const handleKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
-    if (event.nativeEvent.isComposing) return;
+    if (isImeComposing(event.nativeEvent)) return;
     if (event.key === "ArrowDown") {
       event.preventDefault();
       if (filtered.length > 0) {
@@ -414,6 +421,10 @@ export function CommandPalette(props: CommandPaletteProps) {
             return (
               <li
                 key={item.id}
+                ref={(node) => {
+                  if (node) itemRefs.current.set(item.id, node);
+                  else itemRefs.current.delete(item.id);
+                }}
                 role="option"
                 aria-selected={active}
                 className={`command-palette-item${active ? " active" : ""}`}

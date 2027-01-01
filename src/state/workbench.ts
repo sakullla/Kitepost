@@ -338,3 +338,49 @@ export function pruneDeletedTabs(
   }
   return removeTabs(state, staleIds);
 }
+
+export function syncCleanTabsWithWorkspace(
+  state: WorkbenchState,
+  collections: Collection[],
+  environments: Environment[],
+): WorkbenchState {
+  let changed = false;
+  const tabs = state.tabs.map((tab) => {
+    if (tab.dirty) return tab;
+    if (tab.kind === "environment") {
+      const latest = environments.find((env) => env.id === tab.environmentId);
+      if (latest) {
+        changed = true;
+        return { ...tab, draft: clone(latest) };
+      }
+      return tab;
+    }
+    if (tab.kind === "container") {
+      const collection = collections.find((item) => item.id === tab.collectionId);
+      if (!collection) return tab;
+      if (tab.target === "collection") {
+        changed = true;
+        return { ...tab, value: clone(collection) };
+      }
+      if (tab.folderId) {
+        const folder = findFolderInCollection(collection, tab.folderId);
+        if (folder) {
+          changed = true;
+          return { ...tab, value: clone(itemToFolder(folder)) };
+        }
+      }
+      return tab;
+    }
+    if (tab.kind === "request" && tab.collectionId) {
+      const collection = collections.find((item) => item.id === tab.collectionId);
+      if (!collection) return tab;
+      const latest = findRequestInCollection(collection, tab.draft.id);
+      if (latest) {
+        changed = true;
+        return { ...tab, draft: clone(itemToRequest(latest)) };
+      }
+    }
+    return tab;
+  });
+  return changed ? { ...state, tabs } : state;
+}

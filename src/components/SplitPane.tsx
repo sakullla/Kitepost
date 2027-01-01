@@ -40,6 +40,7 @@ export function SplitPane({
   const latestRatioRef = useRef(ratio);
   latestRatioRef.current = ratio;
   const activeDragRef = useRef(false);
+  const detachDragRef = useRef<(() => void) | null>(null);
 
   const clampLocal = useCallback(
     (value: number) => {
@@ -74,17 +75,26 @@ export function SplitPane({
       const onMouseMove = (event: MouseEvent) => handleMove(event.clientX, event.clientY);
       const onPointerMove = (event: PointerEvent) => handleMove(event.clientX, event.clientY);
 
-      const finish = () => {
-        if (!activeDragRef.current) return;
-        activeDragRef.current = false;
-        setDragging(false);
+      const detach = () => {
         window.removeEventListener("mousemove", onMouseMove);
         window.removeEventListener("mouseup", finish);
         window.removeEventListener("pointermove", onPointerMove);
         window.removeEventListener("pointerup", finish);
         window.removeEventListener("pointercancel", finish);
+        if (detachDragRef.current === detach) {
+          detachDragRef.current = null;
+        }
+      };
+
+      const finish = () => {
+        if (!activeDragRef.current) return;
+        activeDragRef.current = false;
+        detach();
+        setDragging(false);
         onCommitRatio?.(latestRatioRef.current);
       };
+
+      detachDragRef.current = detach;
 
       window.addEventListener("mousemove", onMouseMove);
       window.addEventListener("mouseup", finish);
@@ -98,6 +108,7 @@ export function SplitPane({
   useEffect(() => {
     return () => {
       activeDragRef.current = false;
+      detachDragRef.current?.();
     };
   }, []);
 
@@ -184,6 +195,7 @@ export function SidebarResizer({
   const latestWidthRef = useRef(width);
   latestWidthRef.current = width;
   const activeDragRef = useRef(false);
+  const detachDragRef = useRef<(() => void) | null>(null);
 
   const clampLocal = useCallback(
     (value: number) => Math.min(maxWidth, Math.max(minWidth, clampSidebarWidth(value))),
@@ -207,17 +219,26 @@ export function SidebarResizer({
       const onMouseMove = (event: MouseEvent) => handleMove(event.clientX);
       const onPointerMove = (event: PointerEvent) => handleMove(event.clientX);
 
-      const finish = () => {
-        if (!activeDragRef.current) return;
-        activeDragRef.current = false;
-        setDragging(false);
+      const detach = () => {
         window.removeEventListener("mousemove", onMouseMove);
         window.removeEventListener("mouseup", finish);
         window.removeEventListener("pointermove", onPointerMove);
         window.removeEventListener("pointerup", finish);
         window.removeEventListener("pointercancel", finish);
+        if (detachDragRef.current === detach) {
+          detachDragRef.current = null;
+        }
+      };
+
+      const finish = () => {
+        if (!activeDragRef.current) return;
+        activeDragRef.current = false;
+        detach();
+        setDragging(false);
         onCommitWidth?.(latestWidthRef.current);
       };
+
+      detachDragRef.current = detach;
 
       window.addEventListener("mousemove", onMouseMove);
       window.addEventListener("mouseup", finish);
@@ -227,6 +248,13 @@ export function SidebarResizer({
     },
     [clampLocal, onChangeWidth, onCommitWidth],
   );
+
+  useEffect(() => {
+    return () => {
+      activeDragRef.current = false;
+      detachDragRef.current?.();
+    };
+  }, []);
 
   const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     const step = 16;

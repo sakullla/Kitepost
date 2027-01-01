@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import { tauriBackend, type Backend } from "./backend";
 import { CommandPalette } from "./components/CommandPalette";
@@ -47,6 +47,7 @@ import {
   openOrActivateTab,
   pruneDeletedTabs,
   removeTabs,
+  syncCleanTabsWithWorkspace,
   updateTab,
   type CloseTabScope,
   type RequestTab,
@@ -60,10 +61,12 @@ import {
   applyTheme,
   clampSidebarWidth,
   clampSplitRatio,
+  getInitialThemeMode,
   nextThemeMode,
   normalizeAppPreferences,
   subscribeSystemTheme,
   themeModeLabel,
+  writeCachedThemeMode,
 } from "./theme";
 import type {
   AppPreferences,
@@ -343,7 +346,13 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
   const [initError, setInitError] = useState<KitepostError | null>(null);
   const [notice, setNotice] = useState<Notice | null>(null);
 
-  const [appPrefs, setAppPrefs] = useState<AppPreferences>(DEFAULT_APP_PREFS);
+  const [appPrefs, setAppPrefs] = useState<AppPreferences>(() => ({
+    ...DEFAULT_APP_PREFS,
+    ui: {
+      ...DEFAULT_UI_PREFS,
+      theme: getInitialThemeMode(),
+    },
+  }));
   const appPrefsRef = useRef<AppPreferences>(appPrefs);
   appPrefsRef.current = appPrefs;
 
@@ -373,6 +382,9 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
     setSettings(snapshot.settings ?? {});
     setHistory([...(snapshot.history ?? [])].sort((a, b) => b.sent_at_ms - a.sent_at_ms));
     setWarnings(snapshot.warnings ?? []);
+    setWorkbench((state) =>
+      syncCleanTabsWithWorkspace(state, snapshot.collections, snapshot.environments),
+    );
   }, []);
 
   const reloadSeq = useRef(0);
@@ -394,8 +406,9 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
           appPrefsRef.current = normalized;
           setAppPrefs(normalized);
           applyTheme(normalized.ui.theme);
+          writeCachedThemeMode(normalized.ui.theme);
         } else {
-          applyTheme(DEFAULT_UI_PREFS.theme);
+          applyTheme(appPrefsRef.current.ui.theme);
         }
         if (workspaceOutcome.status === "fulfilled") {
           applyWorkspace(workspaceOutcome.value);
@@ -413,8 +426,8 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
     };
   }, [backend, applyWorkspace]);
 
-  // Sync theme to document root and follow system color scheme changes.
-  useEffect(() => {
+  // Sync theme to document root before first paint and follow system color scheme changes.
+  useLayoutEffect(() => {
     applyTheme(appPrefs.ui.theme);
     if (appPrefs.ui.theme !== "system") return;
     return subscribeSystemTheme(() => {
@@ -445,6 +458,7 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
       setAppPrefs(nextPrefs);
       if (patch.theme !== undefined) {
         applyTheme(nextUi.theme);
+        writeCachedThemeMode(nextUi.theme);
       }
       if (persist) {
         void backend.saveAppPrefs(nextPrefs).catch(() => undefined);
@@ -655,8 +669,13 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
 
   const refreshAfterDelete = useCallback(async () => {
     const snapshot = await reloadWorkspace();
-    const { nextState, removed } = pruneDeletedTabs(
+    const synced = syncCleanTabsWithWorkspace(
       workbenchRef.current,
+      snapshot.collections,
+      snapshot.environments,
+    );
+    const { nextState, removed } = pruneDeletedTabs(
+      synced,
       snapshot.collections,
       snapshot.environments,
     );
@@ -1072,6 +1091,10 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
       try {
         const responseValue = await backend.sendRequest(args);
         if (!isActiveSendForTab(tabId, seq, requestId)) {
+          const orphanResponseId = responseValue.result?.response?.response_id;
+          if (orphanResponseId) {
+            void backend.releaseResponse(orphanResponseId).catch(() => undefined);
+          }
           return;
         }
         if (
@@ -1079,6 +1102,10 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
           responseValue.request_seq !== seq ||
           responseValue.request_id !== requestId
         ) {
+          const orphanResponseId = responseValue.result?.response?.response_id;
+          if (orphanResponseId) {
+            void backend.releaseResponse(orphanResponseId).catch(() => undefined);
+          }
           activeSendsRef.current.delete(tabId);
           setWorkbench((state) =>
             updateTab(state, tabId, (tab) =>
