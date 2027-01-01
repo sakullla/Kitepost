@@ -384,6 +384,9 @@
   font-family: var(--mono-font);
   font-size: 13px;
   padding: 0 11px;
+  border: none;
+  border-radius: 0;
+  background: transparent;
 }
 
 .capsule-url-wrapper.has-missing-var > .var-input-field > .var-input-native {
@@ -986,7 +989,8 @@
   margin-bottom: 6px;
 }
 
-.multipart-row input:not([type="checkbox"]) {
+.multipart-row input:not([type="checkbox"]),
+.multipart-row > .var-input-wrapper {
   flex: 1;
   min-width: 100px;
 }
@@ -1441,14 +1445,27 @@
   align-items: center;
   overflow: hidden;
   pointer-events: none;
-  padding: 0 7px;
+  padding: 5px 9px;
+  background: var(--bg-input);
   font-family: inherit;
-  font-size: var(--density-font-size, 12.5px);
-  line-height: 1.4;
+  font-size: var(--density-font-size);
+  line-height: inherit;
   white-space: pre;
   color: var(--text-primary);
   border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+}
+
+.kv-table .var-input-backdrop {
+  padding: 0 7px;
+  background: transparent;
+  border: 1px solid transparent;
   border-radius: var(--radius-xs);
+  font-size: var(--density-font-size, 12.5px);
+}
+
+.kv-table .var-input-field:focus-within .var-input-backdrop {
+  background: var(--bg-input);
 }
 
 .var-input-backdrop-content {
@@ -1463,7 +1480,11 @@
 
 .var-inline-token {
   border-radius: 3px;
-  font-weight: 500;
+  padding: 0;
+  margin: 0;
+  font-weight: inherit;
+  font-style: inherit;
+  letter-spacing: inherit;
 }
 
 .var-inline-token.resolved {
@@ -1500,6 +1521,12 @@
   -webkit-text-fill-color: transparent;
   caret-color: var(--text-primary);
   background: transparent !important;
+}
+
+.var-input-native.has-backdrop::selection {
+  background: var(--cm-selection);
+  color: transparent;
+  -webkit-text-fill-color: transparent;
 }
 
 .var-input-native.has-backdrop::placeholder {

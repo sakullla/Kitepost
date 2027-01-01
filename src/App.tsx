@@ -111,7 +111,18 @@ import type {
   WebDavStatusDto,
   WorkspaceSnapshot,
 } from "./types";
+import { syncPathParamsWithUrl } from "./urlQuery";
 import { resolveScopeMap, type ResolvedVariable } from "./variables";
+
+function normalizeRequestForExecution(request: Request): Request {
+  if (!request.path_params?.some((param) => !param.enabled)) {
+    return request;
+  }
+  return {
+    ...request,
+    path_params: syncPathParamsWithUrl(request.url, request.path_params),
+  };
+}
 
 interface SaveModalState {
   title: string;
@@ -1418,7 +1429,7 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
         tab_id: tabId,
         request_seq: seq,
         request_id: requestId,
-        request: current.draft,
+        request: normalizeRequestForExecution(current.draft),
         collection_id: current.collectionId,
         environment_id: activeEnvironmentId,
         timeout_ms: null,
@@ -2297,7 +2308,7 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
         <CodeSnippetDialog
           onClose={() => setShowCurlExport(false)}
           backend={backend}
-          request={activeRequestTab ? activeRequestTab.draft : null}
+          request={activeRequestTab ? normalizeRequestForExecution(activeRequestTab.draft) : null}
           collectionId={activeRequestTab?.collectionId ?? null}
           environmentId={activeEnvironmentId}
         />

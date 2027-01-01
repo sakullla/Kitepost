@@ -70,7 +70,9 @@ import {
 import {
   VariablePreviewPopover,
   claimActiveVariablePopover,
+  computeFixedPopoverStyle,
   releaseActiveVariablePopover,
+  type PopoverAnchorRect,
 } from "./VariableInput";
 
 const EDITOR_DEFAULT_KEYMAP = defaultKeymap.filter(
@@ -660,7 +662,10 @@ export const CodeEditor = forwardRef<CodeEditorHandle, CodeEditorProps>(function
   const syncingExternalRef = useRef(false);
 
   const [isDark, setIsDark] = useState<boolean>(readIsDarkTheme);
-  const [activeVarName, setActiveVarName] = useState<string | null>(null);
+  const [activeVar, setActiveVar] = useState<{
+    name: string;
+    popoverStyle: React.CSSProperties;
+  } | null>(null);
 
   const clearCloseTimer = () => {
     if (closePopoverTimerRef.current !== null) {
@@ -672,15 +677,24 @@ export const CodeEditor = forwardRef<CodeEditorHandle, CodeEditorProps>(function
   const scheduleClosePopover = () => {
     clearCloseTimer();
     closePopoverTimerRef.current = window.setTimeout(() => {
-      setActiveVarName(null);
+      setActiveVar(null);
       closePopoverTimerRef.current = null;
     }, 140);
+  };
+
+  const openPopoverForRect = (name: string, anchorRect: PopoverAnchorRect | null) => {
+    clearCloseTimer();
+    const popoverStyle = computeFixedPopoverStyle(
+      anchorRect,
+      wrapperRef.current?.getBoundingClientRect() ?? null,
+    );
+    setActiveVar({ name, popoverStyle });
   };
 
   const closeOwnPopoverRef = useRef<() => void>(() => undefined);
   closeOwnPopoverRef.current = () => {
     clearCloseTimer();
-    setActiveVarName(null);
+    setActiveVar(null);
   };
   const stableDismissRef = useRef<() => void>(() => {
     closeOwnPopoverRef.current();
@@ -688,13 +702,28 @@ export const CodeEditor = forwardRef<CodeEditorHandle, CodeEditorProps>(function
 
   useEffect(() => {
     const dismiss = stableDismissRef.current;
-    if (activeVarName) {
+    if (activeVar) {
       claimActiveVariablePopover(dismiss);
     } else {
       releaseActiveVariablePopover(dismiss);
     }
     return () => releaseActiveVariablePopover(dismiss);
-  }, [activeVarName]);
+  }, [activeVar]);
+
+  useEffect(() => {
+    if (!activeVar) return;
+    const handleScrollOrResize = (event: Event) => {
+      const target = event.target as HTMLElement | null;
+      if (target?.closest?.('[data-testid="variable-preview-popover"]')) return;
+      setActiveVar(null);
+    };
+    window.addEventListener("scroll", handleScrollOrResize, true);
+    window.addEventListener("resize", handleScrollOrResize);
+    return () => {
+      window.removeEventListener("scroll", handleScrollOrResize, true);
+      window.removeEventListener("resize", handleScrollOrResize);
+    };
+  }, [activeVar]);
 
   useEffect(() => {
     return () => clearCloseTimer();
@@ -851,10 +880,25 @@ export const CodeEditor = forwardRef<CodeEditorHandle, CodeEditorProps>(function
               offset <= token.end,
           );
           if (hit?.name) {
-            clearCloseTimer();
-            setActiveVarName(hit.name);
+            const tokenFrom = line.from + hit.start;
+            const tokenTo = line.from + hit.end;
+            const startCoords = update.view.coordsAtPos(tokenFrom);
+            const endCoords = update.view.coordsAtPos(tokenTo);
+            const anchorRect = startCoords
+              ? {
+                  top: startCoords.top,
+                  bottom: endCoords
+                    ? Math.max(startCoords.bottom, endCoords.bottom)
+                    : startCoords.bottom,
+                  left: startCoords.left,
+                  right: endCoords
+                    ? Math.max(startCoords.right, endCoords.right)
+                    : startCoords.right,
+                }
+              : null;
+            openPopoverForRect(hit.name, anchorRect);
           } else {
-            setActiveVarName(null);
+            setActiveVar(null);
           }
         }
         if (update.focusChanged) {
@@ -1000,9 +1044,9 @@ export const CodeEditor = forwardRef<CodeEditorHandle, CodeEditorProps>(function
   );
 
   const activeClassified = useMemo(() => {
-    if (!activeVarName || !variableScope) return null;
-    return classifyVariableToken(activeVarName, variableScope);
-  }, [activeVarName, variableScope]);
+    if (!activeVar || !variableScope) return null;
+    return classifyVariableToken(activeVar.name, variableScope);
+  }, [activeVar, variableScope]);
 
   return (
     <div
@@ -1016,33 +1060,40 @@ export const CodeEditor = forwardRef<CodeEditorHandle, CodeEditorProps>(function
       data-testid={dataTestId}
       onMouseOver={(event) => {
         if (!variableScope) return;
-        const tokenEl = (event.target as HTMLElement | null)?.closest?.<HTMLElement>("[data-var-name]");
-        if (tokenEl?.dataset.varName) {
+        const target = event.target as HTMLElement | null;
+        if (target?.closest?.('[data-testid="variable-preview-popover"]')) {
           clearCloseTimer();
-          setActiveVarName(tokenEl.dataset.varName);
+          return;
+        }
+        const tokenEl = target?.closest?.<HTMLElement>(".code-editor-host [data-var-name]");
+        if (tokenEl?.dataset.varName) {
+          openPopoverForRect(tokenEl.dataset.varName, tokenEl.getBoundingClientRect());
+        } else if (activeVar) {
+          scheduleClosePopover();
         }
       }}
       onMouseLeave={() => {
-        if (activeVarName) {
+        if (activeVar) {
           scheduleClosePopover();
         }
       }}
       onKeyDown={(event) => {
-        if (event.key === "Escape" && activeVarName) {
-          setActiveVarName(null);
+        if (event.key === "Escape" && activeVar) {
+          setActiveVar(null);
         }
       }}
     >
       <div ref={hostRef} className="code-editor-host" />
-      {activeClassified && (
+      {activeClassified && activeVar && (
         <VariablePreviewPopover
           classified={activeClassified}
           onAddMissingVariable={readOnly ? undefined : onAddMissingVariable}
           canAddToEnvironment={canAddToEnvironment}
           canAddToCollection={canAddToCollection}
-          onClose={() => setActiveVarName(null)}
+          onClose={() => setActiveVar(null)}
           onMouseEnter={clearCloseTimer}
           onMouseLeave={scheduleClosePopover}
+          style={activeVar.popoverStyle}
         />
       )}
     </div>

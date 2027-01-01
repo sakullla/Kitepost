@@ -366,9 +366,13 @@ export function RequestEditor({
   const [pastingCurl, setPastingCurl] = useState(false);
   const [pasteCurlError, setPasteCurlError] = useState<string | null>(null);
   const [showProxyPassword, setShowProxyPassword] = useState(false);
+  const [editingTitle, setEditingTitle] = useState<string | null>(null);
   const bodyEditorRef = useRef<CodeEditorHandle | null>(null);
   const titleInputRef = useRef<HTMLInputElement | null>(null);
-  const preEditNameRef = useRef<string>(draft.name);
+  const editingTitleRef = useRef<string | null>(null);
+  const cancelingTitleRef = useRef(false);
+  const pendingSaveTitleRef = useRef<string | null>(null);
+  editingTitleRef.current = editingTitle;
 
   // Bidirectional URL <-> Query & Path Params derived synchronously at render time.
   const displayedQuery = useMemo(
@@ -400,6 +404,18 @@ export function RequestEditor({
       : derivedDisplayUrl;
 
   const patch = (changes: Partial<Request>) => onChange({ ...draft, ...changes });
+
+  const commitTitleEdit = () => {
+    const currentEditing = editingTitleRef.current;
+    if (currentEditing === null) return false;
+    editingTitleRef.current = null;
+    setEditingTitle(null);
+    if (currentEditing !== draft.name) {
+      patch({ name: currentEditing });
+      return true;
+    }
+    return false;
+  };
 
   const handleUrlChange = (nextRawUrl: string) => {
     const synced = syncUrlToQuery(nextRawUrl, displayedQuery);
@@ -474,6 +490,46 @@ export function RequestEditor({
       onSaveAs(fallbackId);
     }
   };
+
+  useEffect(() => {
+    if (pendingSaveTitleRef.current === null || draft.name !== pendingSaveTitleRef.current) {
+      return;
+    }
+    pendingSaveTitleRef.current = null;
+    if (collectionId) onSave();
+    else handleSaveTemporary();
+  }, [collectionId, collections, draft.name, onOpenSaveModal, onSave, onSaveAs]);
+
+  // If the user presses Ctrl/⌘+S while actively inline-renaming the breadcrumb
+  // title, commit the local title draft first before triggering Save so the
+  // newly typed name is persisted (works even when App's global useShortcuts
+  // owns shortcuts with shortcutsEnabled={false}).
+  useEffect(() => {
+    if (editingTitle === null) return;
+    const handleCommitBeforeSave = (event: KeyboardEvent) => {
+      if (
+        event.defaultPrevented ||
+        event.isComposing ||
+        event.altKey ||
+        event.shiftKey ||
+        !(event.ctrlKey || event.metaKey) ||
+        event.key.toLowerCase() !== "s"
+      ) {
+        return;
+      }
+      if (event.repeat || saving || curlBlocked) return;
+      const pendingTitle = editingTitleRef.current;
+      if (pendingTitle !== null && pendingTitle !== draft.name) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        pendingSaveTitleRef.current = pendingTitle;
+        commitTitleEdit();
+        titleInputRef.current?.blur();
+      }
+    };
+    window.addEventListener("keydown", handleCommitBeforeSave, true);
+    return () => window.removeEventListener("keydown", handleCommitBeforeSave, true);
+  }, [curlBlocked, draft, editingTitle, onChange, saving]);
 
   useEffect(() => {
     const handleShortcut = (event: KeyboardEvent) => {
@@ -664,32 +720,50 @@ export function RequestEditor({
           >
             <span
               className="breadcrumb-title-sizer"
-              data-value={draft.name || "未命名请求"}
+              data-value={(editingTitle ?? draft.name) || "未命名请求"}
             >
               <input
                 ref={titleInputRef}
                 className="breadcrumb-title-input"
                 aria-label="请求名称"
-                value={draft.name}
+                value={editingTitle ?? draft.name}
                 placeholder="未命名请求"
                 onFocus={() => {
-                  preEditNameRef.current = draft.name;
+                  cancelingTitleRef.current = false;
+                  editingTitleRef.current = draft.name;
+                  setEditingTitle(draft.name);
+                }}
+                onBlur={() => {
+                  if (cancelingTitleRef.current) {
+                    cancelingTitleRef.current = false;
+                    return;
+                  }
+                  commitTitleEdit();
                 }}
                 onKeyDown={(event) => {
                   if (event.nativeEvent.isComposing) return;
                   if (event.key === "Enter") {
                     event.preventDefault();
+                    commitTitleEdit();
                     event.currentTarget.blur();
                   } else if (event.key === "Escape") {
                     event.preventDefault();
                     event.stopPropagation();
-                    if (draft.name !== preEditNameRef.current) {
-                      patch({ name: preEditNameRef.current });
-                    }
+                    cancelingTitleRef.current = true;
+                    editingTitleRef.current = null;
+                    setEditingTitle(null);
                     event.currentTarget.blur();
                   }
                 }}
-                onChange={(event) => patch({ name: event.target.value })}
+                onChange={(event) => {
+                  const nextName = event.target.value;
+                  if (editingTitleRef.current !== null) {
+                    editingTitleRef.current = nextName;
+                    setEditingTitle(nextName);
+                  } else {
+                    patch({ name: nextName });
+                  }
+                }}
               />
             </span>
             <button

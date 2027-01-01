@@ -41,6 +41,72 @@ export function releaseActiveVariablePopover(dismiss: () => void) {
   }
 }
 
+export interface PopoverAnchorRect {
+  top: number;
+  bottom: number;
+  left: number;
+  right: number;
+}
+
+export function computeFixedPopoverStyle(
+  anchorRect: PopoverAnchorRect | null,
+  fallbackWrapperRect?: DOMRect | null,
+): React.CSSProperties {
+  const viewportWidth = typeof window !== "undefined" ? window.innerWidth : 1280;
+  const viewportHeight = typeof window !== "undefined" ? window.innerHeight : 800;
+  const margin = 8;
+  const gap = 6;
+  const estimatedWidth = 320;
+  const estimatedHeight = 148;
+
+  const hasAnchor =
+    anchorRect !== null &&
+    (anchorRect.top !== 0 ||
+      anchorRect.bottom !== 0 ||
+      anchorRect.left !== 0 ||
+      anchorRect.right !== 0);
+
+  const hasWrapper =
+    fallbackWrapperRect !== null &&
+    fallbackWrapperRect !== undefined &&
+    (fallbackWrapperRect.width > 0 || fallbackWrapperRect.height > 0);
+
+  const base: PopoverAnchorRect = hasAnchor
+    ? anchorRect
+    : hasWrapper
+      ? {
+          top: fallbackWrapperRect.top + 8,
+          bottom: fallbackWrapperRect.top + 28,
+          left: fallbackWrapperRect.left + 8,
+          right: fallbackWrapperRect.left + 80,
+        }
+      : { top: 8, bottom: 28, left: 8, right: 80 };
+
+  const maxLeft = Math.max(margin, viewportWidth - estimatedWidth - margin);
+  const left = Math.max(margin, Math.min(base.left, maxLeft));
+
+  const spaceBelow = viewportHeight - base.bottom - margin;
+  const spaceAbove = base.top - margin;
+
+  if (spaceBelow >= estimatedHeight || spaceBelow >= spaceAbove) {
+    const top = Math.max(margin, Math.min(base.bottom + gap, viewportHeight - margin - 40));
+    return {
+      position: "fixed",
+      top: `${Math.round(top)}px`,
+      bottom: "auto",
+      left: `${Math.round(left)}px`,
+    };
+  }
+
+  const bottom = Math.max(margin, viewportHeight - base.top + gap);
+  return {
+    position: "fixed",
+    top: "auto",
+    bottom: `${Math.round(bottom)}px`,
+    left: `${Math.round(left)}px`,
+  };
+}
+
 export interface VariablePreviewPopoverProps {
   classified: ClassifiedVariableToken;
   fieldSecret?: boolean;
@@ -255,7 +321,7 @@ export const VariableInput = forwardRef<HTMLInputElement, VariableInputProps>(
     const [previewToken, setPreviewToken] = useState<{
       name: string;
       start: number;
-      leftOffset: number;
+      popoverStyle: React.CSSProperties;
     } | null>(null);
 
     const tokens = useMemo<TemplateToken[]>(() => {
@@ -352,16 +418,23 @@ export const VariableInput = forwardRef<HTMLInputElement, VariableInputProps>(
       syncBackdropScroll();
     }, [value, showBackdrop]);
 
-    const computeTokenLeftOffset = (tokenStart: number): number => {
+    const computeTokenPopoverStyle = (tokenStart: number): React.CSSProperties => {
       const wrapper = wrapperRef.current;
       const mark = backdropRef.current?.querySelector<HTMLElement>(
         `[data-var-start="${tokenStart}"]`,
       );
-      if (!wrapper || !mark) return 0;
-      const wrapRect = wrapper.getBoundingClientRect();
-      const markRect = mark.getBoundingClientRect();
-      if (wrapRect.width === 0 && markRect.left === 0) return 0;
-      return Math.max(0, Math.min(markRect.left - wrapRect.left, Math.max(0, wrapRect.width - 220)));
+      const wrapRect = wrapper?.getBoundingClientRect() ?? null;
+      const markRect = mark?.getBoundingClientRect() ?? null;
+      const hasLayout =
+        (markRect !== null && (markRect.width > 0 || markRect.height > 0)) ||
+        (wrapRect !== null && (wrapRect.width > 0 || wrapRect.height > 0));
+      if (hasLayout) {
+        return computeFixedPopoverStyle(
+          markRect && (markRect.width > 0 || markRect.height > 0) ? markRect : wrapRect,
+          wrapRect,
+        );
+      }
+      return { left: "0px" };
     };
 
     const closeOwnPopoverRef = useRef<() => void>(() => undefined);
@@ -378,13 +451,28 @@ export const VariableInput = forwardRef<HTMLInputElement, VariableInputProps>(
       return () => releaseActiveVariablePopover(dismiss);
     }, []);
 
+    useEffect(() => {
+      if (!previewToken) return;
+      const handleScrollOrResize = (event: Event) => {
+        const target = event.target as HTMLElement | null;
+        if (target?.closest?.('[data-testid="variable-preview-popover"]')) return;
+        setPreviewToken(null);
+      };
+      window.addEventListener("scroll", handleScrollOrResize, true);
+      window.addEventListener("resize", handleScrollOrResize);
+      return () => {
+        window.removeEventListener("scroll", handleScrollOrResize, true);
+        window.removeEventListener("resize", handleScrollOrResize);
+      };
+    }, [previewToken]);
+
     const openPreviewForToken = (token: { name: string; start: number }) => {
       clearCloseTimer();
       claimActiveVariablePopover(stableDismissRef.current);
       setPreviewToken({
         name: token.name,
         start: token.start,
-        leftOffset: computeTokenLeftOffset(token.start),
+        popoverStyle: computeTokenPopoverStyle(token.start),
       });
     };
 
@@ -742,7 +830,7 @@ export const VariableInput = forwardRef<HTMLInputElement, VariableInputProps>(
             onClose={() => setPreviewToken(null)}
             onMouseEnter={clearCloseTimer}
             onMouseLeave={scheduleClosePreview}
-            style={{ left: `${previewToken.leftOffset}px` }}
+            style={previewToken.popoverStyle}
           />
         )}
       </div>

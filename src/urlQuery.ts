@@ -405,8 +405,9 @@ export function extractPathParamNames(url: string): string[] {
 
 /**
  * Synchronize `path_params` entries with the `:param` placeholders currently
- * present in `url`. Preserves existing values, enabled flags, and secret flags
- * for matching keys while removing stale keys and appending new keys in URL order.
+ * present in `url`. Preserves existing values and secret flags for matching
+ * keys while normalizing `enabled: true` (since path placeholders are required
+ * segments), removing stale keys and appending new keys in URL order.
  */
 export function syncPathParamsWithUrl(
   url: string,
@@ -423,7 +424,7 @@ export function syncPathParamsWithUrl(
   return names.map((name) => {
     const found = existingMap.get(name);
     if (found) {
-      return found;
+      return found.enabled ? found : { ...found, enabled: true };
     }
     return {
       key: name,

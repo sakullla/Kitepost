@@ -808,10 +808,15 @@ export function PathParamListEditor({
   canAddToEnvironment,
   canAddToCollection,
 }: PathParamListEditorProps) {
+  const normalizedParams = params.some((item) => !item.enabled)
+    ? params.map((item) => (item.enabled ? item : { ...item, enabled: true }))
+    : params;
   return (
     <BaseKeyValueEditor
-      items={params}
-      onChange={onChange}
+      items={normalizedParams}
+      onChange={(next) =>
+        onChange(next.map((item) => (item.enabled ? item : { ...item, enabled: true })))
+      }
       kindLabel="路径参数"
       keyHeader="路径占位符"
       valueHeader="参数值"

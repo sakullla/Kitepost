@@ -18,6 +18,7 @@ import {
   classifyVariableToken,
   resolveScopeMap,
 } from "../variables";
+import { computeFixedPopoverStyle } from "../components/VariableInput";
 
 async function renderApp(backend: MemoryBackend) {
   render(<App backend={backend} />);
@@ -54,17 +55,27 @@ describe("T5 现代请求工坊（面包屑、还原修改、SaveRequestModal、
     // Clean request does not show revert button
     expect(screen.queryByRole("button", { name: "还原修改" })).not.toBeInTheDocument();
 
-    // Focus inline rename, edit, then press Escape -> restores pre-focus title
+    // Focus inline rename, edit, then press Escape -> restores pre-focus title WITHOUT marking dirty
     fireEvent.focus(titleInput);
     fireEvent.change(titleInput, { target: { value: "误改标题" } });
     expect(titleInput).toHaveValue("误改标题");
     fireEvent.keyDown(titleInput, { key: "Escape" });
     expect(titleInput).toHaveValue("获取用户");
+    expect(screen.queryByText("未保存修改")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "还原修改" })).not.toBeInTheDocument();
+
+    // Closing the tab after Escape-cancelled rename does NOT trigger unsaved-changes dialog
+    fireEvent.keyDown(window, { key: "w", ctrlKey: true });
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
+    // Re-open the request for the remaining rename/revert assertions
+    fireEvent.click(screen.getByRole("button", { name: /^GET\s+获取用户$/ }));
+    const reopenedTitleInput = screen.getByLabelText("请求名称") as HTMLInputElement;
 
     // Real edits to title, method, and URL mark dirty and reveal "还原修改"
-    fireEvent.focus(titleInput);
-    fireEvent.change(titleInput, { target: { value: "用户详情 v2" } });
-    fireEvent.keyDown(titleInput, { key: "Enter" });
+    fireEvent.focus(reopenedTitleInput);
+    fireEvent.change(reopenedTitleInput, { target: { value: "用户详情 v2" } });
+    fireEvent.keyDown(reopenedTitleInput, { key: "Enter" });
     chooseSelectOption("请求方法", "PATCH");
     fireEvent.change(screen.getByLabelText("请求 URL"), {
       target: { value: "https://api.example.com/v2/users" },
@@ -90,6 +101,17 @@ describe("T5 现代请求工坊（面包屑、还原修改、SaveRequestModal、
     expect(screen.getByRole("combobox", { name: "请求方法" })).toHaveAttribute("data-value", "GET");
     expect(screen.queryByText("未保存修改")).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "还原修改" })).not.toBeInTheDocument();
+
+    // Focus inline rename, type new name, and press Ctrl+S while focused -> commits and saves new name
+    const finalTitleInput = screen.getByLabelText("请求名称") as HTMLInputElement;
+    fireEvent.focus(finalTitleInput);
+    fireEvent.change(finalTitleInput, { target: { value: "快速快捷键重命名" } });
+    fireEvent.keyDown(window, { key: "s", ctrlKey: true });
+    await waitFor(() => expect(backend.callsFor("saveRequest")).toHaveLength(1));
+    expect(backend.callsFor("saveRequest")[0].args[1]).toMatchObject({
+      name: "快速快捷键重命名",
+    });
+    expect(screen.getByLabelText("请求名称")).toHaveValue("快速快捷键重命名");
   });
 
   it("临时请求点击保存弹出 SaveRequestModal 选择目标集合与嵌套文件夹，且请求编辑器零原生 <select>", async () => {
@@ -290,12 +312,55 @@ describe("T5 幽灵空行键值对表与 URL :param 路径参数双向联动", (
     ]);
 
     const synced = syncPathParamsWithUrl("https://api.example.com/users/:userId/posts/:postId", [
-      { key: "userId", value: "alice/1", enabled: true, secret: true },
+      { key: "userId", value: "alice/1", enabled: false, secret: true },
       { key: "stale", value: "old", enabled: true, secret: false },
     ]);
     expect(synced).toEqual([
       { key: "userId", value: "alice/1", enabled: true, secret: true },
       { key: "postId", value: "", enabled: true, secret: false },
+    ]);
+  });
+
+  it("导入含 enabled: false 的路径参数时自动启用、不呈禁用态，且可直接发送或编辑后发送成功", async () => {
+    const req = makeRequest({
+      name: "Postman 禁用路径变量",
+      method: "GET",
+      url: "https://api.example.com/users/:userId/posts/:postId",
+      path_params: [
+        { key: "userId", value: "alice", enabled: false, secret: false },
+        { key: "postId", value: "7", enabled: false, secret: false },
+      ],
+    });
+    const backend = new MemoryBackend({
+      collections: [makeCollection("导入集合", [makeRequestItem(req)])],
+    });
+    const sendSpy = vi.spyOn(backend, "sendRequest");
+    await renderApp(backend);
+
+    fireEvent.click(screen.getByRole("button", { name: /^GET\s+Postman 禁用路径变量$/ }));
+
+    const pathSection = screen.getByTestId("path-params-section");
+    expect(pathSection.querySelector(".kv-row-disabled")).toBeNull();
+    expect(within(pathSection).getByLabelText("路径参数值 1")).toHaveValue("alice");
+    expect(within(pathSection).getByLabelText("路径参数值 2")).toHaveValue("7");
+
+    // Sending immediately without editing still normalizes path_params to enabled: true
+    fireEvent.click(screen.getByRole("button", { name: "发送" }));
+    await screen.findByTestId("response-status");
+    expect(sendSpy.mock.calls[0][0].request.path_params).toEqual([
+      { key: "userId", value: "alice", enabled: true, secret: false },
+      { key: "postId", value: "7", enabled: true, secret: false },
+    ]);
+
+    // Editing a value keeps all active path_params enabled: true
+    fireEvent.change(within(pathSection).getByLabelText("路径参数值 1"), {
+      target: { value: "bob" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "发送" }));
+    await waitFor(() => expect(sendSpy).toHaveBeenCalledTimes(2));
+    expect(sendSpy.mock.calls[1][0].request.path_params).toEqual([
+      { key: "userId", value: "bob", enabled: true, secret: false },
+      { key: "postId", value: "7", enabled: true, secret: false },
     ]);
   });
 
@@ -436,13 +501,48 @@ describe("T5 全高自适应 CodeEditor 与零 XSS Markdown 说明文档", () =>
     expect(bodyEditor.className).toContain("fill-height");
     expect(bodyEditor.closest(".tab-content")?.className).toContain("tab-content-fill");
 
-    // Inline dynamic variable token in CodeMirror
+    // Inline dynamic variable token in CodeMirror uses fixed viewport coordinates (not clipped by overflow:hidden)
     const uuidMark = within(bodyEditor).getByTestId("var-token-$uuid");
     expect(uuidMark).toHaveAttribute("data-var-status", "dynamic");
+
+    // Simulate token near the middle of viewport -> opens fixed below token
+    vi.spyOn(uuidMark, "getBoundingClientRect").mockReturnValue({
+      top: 240,
+      bottom: 258,
+      left: 320,
+      right: 400,
+      width: 80,
+      height: 18,
+      x: 320,
+      y: 240,
+      toJSON: () => ({}),
+    });
     fireEvent.mouseOver(uuidMark);
     const popover = within(bodyEditor).getByTestId("variable-preview-popover");
     expect(popover).toHaveTextContent("内置动态变量");
     expect(popover).toHaveTextContent("UUID v4");
+    expect(popover.style.position).toBe("fixed");
+    expect(popover.style.top).toBe("264px");
+    expect(popover.style.left).toBe("320px");
+
+    // Hovering over the popover itself must NOT re-anchor or move it
+    fireEvent.mouseOver(popover);
+    expect(popover.style.top).toBe("264px");
+    expect(popover.style.left).toBe("320px");
+
+    // Simulate token near bottom edge of viewport -> flips upward using `bottom`
+    const bottomStyle = computeFixedPopoverStyle({
+      top: window.innerHeight - 30,
+      bottom: window.innerHeight - 12,
+      left: window.innerWidth - 40,
+      right: window.innerWidth - 10,
+    });
+    expect(bottomStyle.position).toBe("fixed");
+    expect(bottomStyle.top).toBe("auto");
+    expect(bottomStyle.bottom).toBe("36px");
+    expect(Number.parseInt(String(bottomStyle.left), 10)).toBeLessThanOrEqual(
+      Math.max(8, window.innerWidth - 328),
+    );
   });
 
   it("激活 Request、Collection 与 Folder 的 description Markdown 编辑与零 XSS 静态预览并持久化", async () => {
