@@ -1,7 +1,14 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 
 import { formatShortcut, isImeComposing } from "../hooks/useShortcuts";
-import { THEME_MODES, themeModeLabel } from "../theme";
+import {
+  THEME_MODES,
+  THEME_PRESETS,
+  UI_DENSITIES,
+  densityLabel,
+  resolveEffectivePreset,
+  themeModeLabel,
+} from "../theme";
 import type {
   Collection,
   Environment,
@@ -11,8 +18,11 @@ import type {
   Request,
   SplitDirection,
   ThemeMode,
+  ThemePreset,
+  UiDensity,
 } from "../types";
 import { Modal } from "./Modal";
+import { Search } from "./ui/Icons";
 
 export interface CommandPaletteItem {
   id: string;
@@ -31,6 +41,8 @@ interface CommandPaletteProps {
   environments: Environment[];
   activeEnvironmentId: string | null;
   themeMode: ThemeMode;
+  themePreset: ThemePreset;
+  density: UiDensity;
   splitDirection: SplitDirection;
   sidebarCollapsed: boolean;
   runVisible: boolean;
@@ -42,6 +54,8 @@ interface CommandPaletteProps {
   onSelectEnvironment: (environmentId: string | null) => void;
   onNewRequest: () => void;
   onSetTheme: (mode: ThemeMode) => void;
+  onSetThemePreset: (preset: ThemePreset) => void;
+  onSetDensity: (density: UiDensity) => void;
   onToggleSplitDirection: () => void;
   onToggleSidebar: () => void;
   onToggleRunDrawer: () => void;
@@ -128,6 +142,8 @@ export function CommandPalette(props: CommandPaletteProps) {
     environments,
     activeEnvironmentId,
     themeMode,
+    themePreset,
+    density,
     splitDirection,
     sidebarCollapsed,
     runVisible,
@@ -139,6 +155,8 @@ export function CommandPalette(props: CommandPaletteProps) {
     onSelectEnvironment,
     onNewRequest,
     onSetTheme,
+    onSetThemePreset,
+    onSetDensity,
     onToggleSplitDirection,
     onToggleSidebar,
     onToggleRunDrawer,
@@ -152,6 +170,7 @@ export function CommandPalette(props: CommandPaletteProps) {
   const [selectedIndex, setSelectedIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
   const itemRefs = useRef<Map<string, HTMLLIElement>>(new Map());
+  const effectivePreset = resolveEffectivePreset(themeMode, themePreset);
 
   const items = useMemo<CommandPaletteItem[]>(() => {
     const out: CommandPaletteItem[] = [];
@@ -282,8 +301,8 @@ export function CommandPalette(props: CommandPaletteProps) {
         id: "action:import-export",
         category: "action",
         title: "打开导入 / 导出",
-        subtitle: "导入 Postman / 环境或导出集合",
-        keywords: "import export postman json 导入 导出",
+        subtitle: "导入 Postman / OpenAPI / Insomnia / HAR 或导出文档",
+        keywords: "import export postman openapi insomnia har markdown json 导入 导出",
         execute: onOpenImportExport,
       },
       {
@@ -309,10 +328,40 @@ export function CommandPalette(props: CommandPaletteProps) {
         id: `action:theme-${mode.id}`,
         category: "action",
         title: `切换主题：${mode.label}`,
-        subtitle: themeMode === mode.id ? `当前主题：${themeModeLabel(themeMode)}` : "立即切换并持久化外观主题",
+        subtitle:
+          themeMode === mode.id
+            ? `当前主题：${themeModeLabel(themeMode)}`
+            : "立即切换并持久化外观主题",
         badge: themeMode === mode.id ? "当前" : undefined,
         keywords: mode.keywords,
         execute: () => onSetTheme(mode.id),
+      });
+    }
+
+    for (const preset of THEME_PRESETS) {
+      out.push({
+        id: `action:preset-${preset.id}`,
+        category: "action",
+        title: `配色方案：${preset.label}`,
+        subtitle: preset.description,
+        badge: effectivePreset === preset.id ? "当前" : "配色",
+        keywords: preset.keywords,
+        execute: () => onSetThemePreset(preset.id),
+      });
+    }
+
+    for (const d of UI_DENSITIES) {
+      out.push({
+        id: `action:density-${d.id}`,
+        category: "action",
+        title: `界面密度：${d.label}`,
+        subtitle:
+          density === d.id
+            ? `当前密度：${densityLabel(density)}`
+            : "调整控件间距与列表紧凑度",
+        badge: density === d.id ? "当前" : "密度",
+        keywords: d.keywords,
+        execute: () => onSetDensity(d.id),
       });
     }
 
@@ -320,6 +369,8 @@ export function CommandPalette(props: CommandPaletteProps) {
   }, [
     activeEnvironmentId,
     collections,
+    density,
+    effectivePreset,
     environments,
     onNewRequest,
     onOpenCollection,
@@ -331,7 +382,9 @@ export function CommandPalette(props: CommandPaletteProps) {
     onOpenRequest,
     onOpenSettings,
     onSelectEnvironment,
+    onSetDensity,
     onSetTheme,
+    onSetThemePreset,
     onToggleRunDrawer,
     onToggleSidebar,
     onToggleSplitDirection,
@@ -398,6 +451,7 @@ export function CommandPalette(props: CommandPaletteProps) {
     <Modal label="全局命令面板" className="command-palette-modal" onClose={onClose}>
       <div className="command-palette" data-testid="command-palette">
         <div className="command-palette-input-row">
+          <Search size={15} strokeWidth={1.85} className="command-palette-search-icon" aria-hidden="true" />
           <input
             ref={inputRef}
             autoFocus

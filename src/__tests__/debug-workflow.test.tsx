@@ -94,11 +94,11 @@ describe("日常调试", () => {
     enter("搜索集合", "");
     expect(screen.queryByRole("button", { name: "GET 用户详情" })).toBeNull();
     click("更多操作 账号");
-    click("删除 账号");
+    fireEvent.click(screen.getByRole("menuitem", { name: "删除 账号" }));
     click("取消");
     expect(backend.callsFor("deleteFolder")).toHaveLength(0);
     click("更多操作 账号");
-    click("删除 账号");
+    fireEvent.click(screen.getByRole("menuitem", { name: "删除 账号" }));
     click("确认删除");
     await waitFor(() => expect(screen.queryByLabelText("请求 URL")).toBeNull());
     fireEvent.click(screen.getByRole("tab", { name: "历史" }));

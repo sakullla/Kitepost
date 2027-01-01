@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import { tauriBackend, type Backend } from "./backend";
+import { ActivityBar } from "./components/ActivityBar";
 import { CodeSnippetDialog } from "./components/CodeSnippetDialog";
 import { CommandPalette } from "./components/CommandPalette";
 import { ContainerEditor } from "./components/ContainerEditor";
@@ -19,11 +20,14 @@ import {
 } from "./components/SettingsModal";
 import { Sidebar, type SidebarTab } from "./components/Sidebar";
 import { SidebarResizer, SplitPane } from "./components/SplitPane";
+import { StatusBar } from "./components/StatusBar";
 import { TabBar } from "./components/TabBar";
-import {
-  formatShortcut,
-  useShortcuts,
-} from "./hooks/useShortcuts";
+import { TopBar } from "./components/TopBar";
+import { WelcomeCanvas } from "./components/WelcomeCanvas";
+import { X } from "./components/ui/Icons";
+import { SaveRequestModal, type SaveRequestTarget } from "./components/ui/SaveRequestModal";
+import { ToastHost, type ToastItem } from "./components/ui/ToastHost";
+import { useShortcuts } from "./hooks/useShortcuts";
 import {
   clone,
   effectiveAuth,
@@ -31,17 +35,10 @@ import {
   findFolderInCollection,
   findRequestContext,
   findRequestInCollection,
-  formatTimestamp,
   itemToFolder,
+  newId,
   normalizeError,
-  workspaceDisplayName,
 } from "./lib";
-import {
-  getSafePreviewValue,
-  resolveScopeMap,
-  sourceKindShortLabel,
-  type ResolvedVariable,
-} from "./variables";
 import {
   IDLE_RESPONSE,
   activateTab,
@@ -54,6 +51,7 @@ import {
   createNewRequestTab,
   createWorkbenchState,
   cycleTab,
+  duplicateRequestTab,
   getActiveTab,
   getCloseTargetIds,
   getDirtyTabs,
@@ -61,7 +59,11 @@ import {
   openOrActivateTab,
   pruneDeletedTabs,
   removeTabs,
+  reorderTabs,
+  restoreWorkspaceSession,
+  serializeWorkspaceSession,
   syncCleanTabsWithWorkspace,
+  togglePinTab,
   updateTab,
   type CloseTabScope,
   type RequestTab,
@@ -71,15 +73,21 @@ import {
 import {
   DEFAULT_APP_PREFS,
   DEFAULT_UI_PREFS,
+  applyDensity,
   applyTheme,
   clampSidebarWidth,
   clampSplitRatio,
+  getInitialDensity,
   getInitialThemeMode,
+  getInitialThemePreset,
+  nextDensity,
   nextThemeMode,
   normalizeAppPreferences,
+  presetColorScheme,
   subscribeSystemTheme,
-  themeModeLabel,
+  writeCachedDensity,
   writeCachedThemeMode,
+  writeCachedThemePreset,
 } from "./theme";
 import type {
   AppPreferences,
@@ -95,14 +103,19 @@ import type {
   Settings,
   SplitDirection,
   ThemeMode,
+  ThemePreset,
+  UiDensity,
   UiPreferences,
   UnknownFieldWarning,
+  WebDavStatusDto,
   WorkspaceSnapshot,
 } from "./types";
+import { resolveScopeMap, type ResolvedVariable } from "./variables";
 
-interface Notice {
-  kind: "info" | "error";
-  message: string;
+interface SaveModalState {
+  title: string;
+  draft: Request;
+  sourceTabId?: string | null;
 }
 
 function findFolderChain(collection: Collection, folderId: string): Folder[] | null {
@@ -154,13 +167,17 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
   const [workspaceEpoch, setWorkspaceEpoch] = useState(0);
   const [workspaceLoaded, setWorkspaceLoaded] = useState(false);
   const [initError, setInitError] = useState<KitepostError | null>(null);
-  const [notice, setNotice] = useState<Notice | null>(null);
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const [cookieCount, setCookieCount] = useState(0);
+  const [webdavStatus, setWebdavStatus] = useState<WebDavStatusDto | null>(null);
 
   const [appPrefs, setAppPrefs] = useState<AppPreferences>(() => ({
     ...DEFAULT_APP_PREFS,
     ui: {
       ...DEFAULT_UI_PREFS,
       theme: getInitialThemeMode(),
+      theme_preset: getInitialThemePreset(),
+      density: getInitialDensity(),
     },
   }));
   const appPrefsRef = useRef<AppPreferences>(appPrefs);
@@ -170,6 +187,10 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
   const [workbench, setWorkbench] = useState<WorkbenchState>(createWorkbenchState);
   const workbenchRef = useRef<WorkbenchState>(workbench);
   workbenchRef.current = workbench;
+
+  // Session persistence guards so we never overwrite saved tabs before restore completes.
+  const sessionReadyDirRef = useRef<string | null>(null);
+  const lastSavedSessionSigRef = useRef<string>("");
 
   const [confirmation, setConfirmation] = useState<Confirmation | null>(null);
   const [runVisible, setRunVisible] = useState(false);
@@ -183,34 +204,40 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
   const [showSettings, setShowSettings] = useState(false);
   const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab>("network");
   const [showCookieManager, setShowCookieManager] = useState(false);
-  const [showQuickVars, setShowQuickVars] = useState(false);
-  const quickVarsRef = useRef<HTMLDivElement>(null);
+  const [saveModal, setSaveModal] = useState<SaveModalState | null>(null);
+
+  const pushToast = useCallback((kind: ToastItem["kind"], message: string) => {
+    const id = newId();
+    setToasts((prev) => [...prev.slice(-3), { id, kind, message }]);
+  }, []);
+
+  const dismissToast = useCallback((id: string) => {
+    setToasts((prev) => prev.filter((item) => item.id !== id));
+  }, []);
+
+  const clearToasts = useCallback(() => {
+    setToasts([]);
+  }, []);
 
   const openSettingsModal = useCallback((tab: SettingsTab = "network") => {
     setSettingsInitialTab(tab);
     setShowSettings(true);
   }, []);
 
-  useEffect(() => {
-    if (!showQuickVars) return;
-    const handlePointerDown = (event: MouseEvent) => {
-      if (quickVarsRef.current && !quickVarsRef.current.contains(event.target as Node)) {
-        setShowQuickVars(false);
-      }
-    };
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        setShowQuickVars(false);
-      }
-    };
-    window.addEventListener("mousedown", handlePointerDown);
-    window.addEventListener("keydown", handleKeyDown);
-    return () => {
-      window.removeEventListener("mousedown", handlePointerDown);
-      window.removeEventListener("keydown", handleKeyDown);
-    };
-  }, [showQuickVars]);
+  const refreshAuxiliaryStatus = useCallback(() => {
+    if (typeof backend.listCookies === "function") {
+      void backend
+        .listCookies()
+        .then((list) => setCookieCount(Array.isArray(list) ? list.length : 0))
+        .catch(() => undefined);
+    }
+    if (typeof backend.getWebDavStatus === "function") {
+      void backend
+        .getWebDavStatus()
+        .then((status) => setWebdavStatus(status))
+        .catch(() => undefined);
+    }
+  }, [backend]);
 
   const requestSeqRef = useRef(0);
   const activeSendsRef = useRef<Map<string, { seq: number; requestId: string }>>(new Map());
@@ -232,27 +259,55 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
   const reloadWorkspace = useCallback(async () => {
     const seq = ++reloadSeq.current;
     const snapshot = await backend.getWorkspace();
-    if (seq === reloadSeq.current) applyWorkspace(snapshot);
+    if (seq === reloadSeq.current) {
+      applyWorkspace(snapshot);
+      refreshAuxiliaryStatus();
+    }
     return snapshot;
-  }, [backend, applyWorkspace]);
+  }, [backend, applyWorkspace, refreshAuxiliaryStatus]);
 
-  // Load workspace and application UI preferences together on startup.
+  // Load workspace and application UI preferences together on startup, then restore session tabs.
   useEffect(() => {
     let cancelled = false;
     Promise.allSettled([backend.getWorkspace(), backend.getAppPrefs()])
       .then(([workspaceOutcome, prefsOutcome]) => {
         if (cancelled) return;
+        let normalizedPrefs = appPrefsRef.current;
         if (prefsOutcome.status === "fulfilled") {
-          const normalized = normalizeAppPreferences(prefsOutcome.value);
-          appPrefsRef.current = normalized;
-          setAppPrefs(normalized);
-          applyTheme(normalized.ui.theme);
-          writeCachedThemeMode(normalized.ui.theme);
+          normalizedPrefs = normalizeAppPreferences(prefsOutcome.value);
+          appPrefsRef.current = normalizedPrefs;
+          setAppPrefs(normalizedPrefs);
+          applyTheme(normalizedPrefs.ui.theme, normalizedPrefs.ui.theme_preset);
+          applyDensity(normalizedPrefs.ui.density ?? "comfortable");
+          writeCachedThemeMode(normalizedPrefs.ui.theme);
+          if (normalizedPrefs.ui.theme_preset) {
+            writeCachedThemePreset(normalizedPrefs.ui.theme_preset);
+          }
+          if (normalizedPrefs.ui.density) {
+            writeCachedDensity(normalizedPrefs.ui.density);
+          }
         } else {
-          applyTheme(appPrefsRef.current.ui.theme);
+          applyTheme(appPrefsRef.current.ui.theme, appPrefsRef.current.ui.theme_preset);
+          applyDensity(appPrefsRef.current.ui.density ?? "comfortable");
         }
+
         if (workspaceOutcome.status === "fulfilled") {
-          applyWorkspace(workspaceOutcome.value);
+          const snapshot = workspaceOutcome.value;
+          applyWorkspace(snapshot);
+          const savedSession = normalizedPrefs.workspace_sessions?.[snapshot.data_dir];
+          const restored = restoreWorkspaceSession(
+            savedSession,
+            snapshot.collections,
+            snapshot.environments,
+          );
+          const restoredSerialized = serializeWorkspaceSession(restored);
+          lastSavedSessionSigRef.current = `${snapshot.data_dir}::${JSON.stringify(restoredSerialized)}`;
+          sessionReadyDirRef.current = snapshot.data_dir;
+          if (restored.tabs.length > 0) {
+            workbenchRef.current = restored;
+            setWorkbench(restored);
+          }
+          refreshAuxiliaryStatus();
         } else {
           setInitError(normalizeError(workspaceOutcome.reason));
         }
@@ -265,16 +320,45 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
     return () => {
       cancelled = true;
     };
-  }, [backend, applyWorkspace]);
+  }, [backend, applyWorkspace, refreshAuxiliaryStatus]);
 
-  // Sync theme to document root before first paint and follow system color scheme changes.
+  // Persist workspace open tabs & pin state whenever the serialized session changes.
+  useEffect(() => {
+    if (!workspaceLoaded || !dataDir || sessionReadyDirRef.current !== dataDir) {
+      return;
+    }
+    const serialized = serializeWorkspaceSession(workbench);
+    const sig = `${dataDir}::${JSON.stringify(serialized)}`;
+    if (sig === lastSavedSessionSigRef.current) {
+      return;
+    }
+    lastSavedSessionSigRef.current = sig;
+    const current = appPrefsRef.current;
+    const nextPrefs: AppPreferences = {
+      ...current,
+      workspace_sessions: {
+        ...(current.workspace_sessions ?? {}),
+        [dataDir]: serialized,
+      },
+    };
+    appPrefsRef.current = nextPrefs;
+    setAppPrefs(nextPrefs);
+    void backend.saveAppPrefs(nextPrefs).catch(() => undefined);
+  }, [backend, dataDir, workbench, workspaceLoaded]);
+
+  // Sync theme & preset to document root before first paint and follow system color scheme changes.
   useLayoutEffect(() => {
-    applyTheme(appPrefs.ui.theme);
+    applyTheme(appPrefs.ui.theme, appPrefs.ui.theme_preset);
     if (appPrefs.ui.theme !== "system") return;
     return subscribeSystemTheme(() => {
-      applyTheme("system");
+      applyTheme("system", appPrefsRef.current.ui.theme_preset);
     });
-  }, [appPrefs.ui.theme]);
+  }, [appPrefs.ui.theme, appPrefs.ui.theme_preset]);
+
+  // Sync density preference to document root.
+  useLayoutEffect(() => {
+    applyDensity(appPrefs.ui.density ?? "comfortable");
+  }, [appPrefs.ui.density]);
 
   // Sync editor font size preference to root CSS custom property.
   useLayoutEffect(() => {
@@ -303,9 +387,16 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
       };
       appPrefsRef.current = nextPrefs;
       setAppPrefs(nextPrefs);
-      if (patch.theme !== undefined) {
-        applyTheme(nextUi.theme);
+      if (patch.theme !== undefined || patch.theme_preset !== undefined) {
+        applyTheme(nextUi.theme, nextUi.theme_preset);
         writeCachedThemeMode(nextUi.theme);
+        if (nextUi.theme_preset) {
+          writeCachedThemePreset(nextUi.theme_preset);
+        }
+      }
+      if (patch.density !== undefined && nextUi.density) {
+        applyDensity(nextUi.density);
+        writeCachedDensity(nextUi.density);
       }
       if (persist) {
         void backend.saveAppPrefs(nextPrefs).catch(() => undefined);
@@ -316,13 +407,40 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
 
   const setThemeMode = useCallback(
     (mode: ThemeMode) => {
-      updateUiPrefs({ theme: mode }, true);
+      const currentPreset = appPrefsRef.current.ui.theme_preset ?? "porcelain";
+      const nextPreset: ThemePreset =
+        mode === "light"
+          ? "porcelain"
+          : mode === "dark" && presetColorScheme(currentPreset) === "light"
+            ? "obsidian"
+            : currentPreset;
+      updateUiPrefs({ theme: mode, theme_preset: nextPreset }, true);
+    },
+    [updateUiPrefs],
+  );
+
+  const setThemePreset = useCallback(
+    (preset: ThemePreset) => {
+      const mode: ThemeMode = presetColorScheme(preset);
+      updateUiPrefs({ theme: mode, theme_preset: preset }, true);
     },
     [updateUiPrefs],
   );
 
   const cycleThemeMode = useCallback(() => {
-    updateUiPrefs({ theme: nextThemeMode(appPrefsRef.current.ui.theme) }, true);
+    setThemeMode(nextThemeMode(appPrefsRef.current.ui.theme));
+  }, [setThemeMode]);
+
+  const setDensity = useCallback(
+    (density: UiDensity) => {
+      updateUiPrefs({ density }, true);
+    },
+    [updateUiPrefs],
+  );
+
+  const toggleDensity = useCallback(() => {
+    const current = appPrefsRef.current.ui.density ?? "comfortable";
+    updateUiPrefs({ density: nextDensity(current) }, true);
   }, [updateUiPrefs]);
 
   const setSplitDirection = useCallback(
@@ -342,6 +460,16 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
     updateUiPrefs({ sidebar_collapsed: !appPrefsRef.current.ui.sidebar_collapsed }, true);
   }, [updateUiPrefs]);
 
+  const handleSelectSidebarTab = useCallback(
+    (tab: SidebarTab) => {
+      setSidebarTab(tab);
+      if (appPrefsRef.current.ui.sidebar_collapsed) {
+        updateUiPrefs({ sidebar_collapsed: false }, true);
+      }
+    },
+    [updateUiPrefs],
+  );
+
   const resetLayout = useCallback(() => {
     updateUiPrefs(
       {
@@ -359,17 +487,20 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
   const selectedKey =
     activeTab && activeTab.kind !== "environment" ? activeTab.entityKey : null;
 
-  const reportError = useCallback((error: unknown) => {
-    const normalized = normalizeError(error);
-    setNotice({ kind: "error", message: `${errorKindLabel(normalized)}：${normalized.message}` });
-  }, []);
+  const reportError = useCallback(
+    (error: unknown) => {
+      const normalized = normalizeError(error);
+      pushToast("error", `${errorKindLabel(normalized)}：${normalized.message}`);
+    },
+    [pushToast],
+  );
 
   const runAction = useCallback(
     async (action: () => Promise<void>, successMessage?: string) => {
       try {
         await action();
         if (successMessage) {
-          setNotice({ kind: "info", message: successMessage });
+          pushToast("success", successMessage);
         }
         return true;
       } catch (error) {
@@ -377,7 +508,7 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
         return false;
       }
     },
-    [reportError],
+    [pushToast, reportError],
   );
 
   // ---------------------------------------------------------------------
@@ -482,6 +613,21 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
     setWorkbench((state) => openOrActivateTab(state, createEnvironmentTab(environment)));
   }, []);
 
+  const handleTogglePinTab = useCallback((tabId: string) => {
+    setWorkbench((state) => togglePinTab(state, tabId));
+  }, []);
+
+  const handleDuplicateTab = useCallback((tabId: string) => {
+    setWorkbench((state) => duplicateRequestTab(state, tabId));
+  }, []);
+
+  const handleReorderTab = useCallback(
+    (fromTabId: string, toTabId: string, position: "before" | "after") => {
+      setWorkbench((state) => reorderTabs(state, fromTabId, toTabId, position));
+    },
+    [],
+  );
+
   // ---------------------------------------------------------------------
   // Collections / folders / requests
   // ---------------------------------------------------------------------
@@ -494,6 +640,21 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
       }, `已创建集合「${name}」`);
     },
     [backend, reloadWorkspace, runAction],
+  );
+
+  const handleCreateCollectionAndReturn = useCallback(
+    async (name: string): Promise<Collection | null> => {
+      try {
+        const created = await backend.createCollection(name);
+        await reloadWorkspace();
+        pushToast("success", `已创建集合「${name}」`);
+        return created;
+      } catch (error) {
+        reportError(error);
+        return null;
+      }
+    },
+    [backend, pushToast, reloadWorkspace, reportError],
   );
 
   const handleRenameCollection = useCallback(
@@ -691,9 +852,18 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
           // Keep current prefs if reading refreshed recent list fails.
         }
         cleanupRemovedTabs(workbenchRef.current.tabs);
-        const freshWorkbench = createWorkbenchState();
-        workbenchRef.current = freshWorkbench;
-        setWorkbench(freshWorkbench);
+        const prefsToUse = refreshedPrefs ?? appPrefsRef.current;
+        const restoredWorkbench = restoreWorkspaceSession(
+          prefsToUse.workspace_sessions?.[snapshot.data_dir],
+          snapshot.collections,
+          snapshot.environments,
+        );
+        const restoredSerialized = serializeWorkspaceSession(restoredWorkbench);
+        lastSavedSessionSigRef.current = `${snapshot.data_dir}::${JSON.stringify(restoredSerialized)}`;
+        sessionReadyDirRef.current = snapshot.data_dir;
+
+        workbenchRef.current = restoredWorkbench;
+        setWorkbench(restoredWorkbench);
         setExternalRunTrigger(null);
         setWorkspaceEpoch((epoch) => epoch + 1);
         if (refreshedPrefs) {
@@ -701,19 +871,19 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
           setAppPrefs(refreshedPrefs);
         }
         applyWorkspace(snapshot);
-        setNotice({
-          kind: "info",
-          message:
-            targetPath === null
-              ? `已切回默认工作区：${snapshot.data_dir}`
-              : `已切换工作区：${snapshot.data_dir}`,
-        });
+        refreshAuxiliaryStatus();
+        pushToast(
+          "info",
+          targetPath === null
+            ? `已切回默认工作区：${snapshot.data_dir}`
+            : `已切换工作区：${snapshot.data_dir}`,
+        );
         return { switched: true, error: null };
       } catch (err) {
         return { switched: false, error: normalizeError(err) };
       }
     },
-    [applyWorkspace, backend, cleanupRemovedTabs],
+    [applyWorkspace, backend, cleanupRemovedTabs, pushToast, refreshAuxiliaryStatus],
   );
 
   const requestWorkspaceSwitch = useCallback(
@@ -849,6 +1019,18 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
     }, "已清空历史");
   }, [backend, reloadWorkspace, runAction]);
 
+  const handleOpenSaveHistoryModal = useCallback((entry: HistoryEntry) => {
+    const draft = clone(entry.request);
+    draft.id = newId();
+    const fallbackName = entry.request.name.trim() || entry.request_path.split("/").pop()?.trim() || "历史请求";
+    draft.name = fallbackName;
+    setSaveModal({
+      title: "保存历史记录为集合请求",
+      draft,
+      sourceTabId: null,
+    });
+  }, []);
+
   const askDeleteCollection = useCallback(
     async (id: string) => {
       const name = collections.find((item) => item.id === id)?.name ?? "集合";
@@ -975,6 +1157,7 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
             name: keepExistingName ? latest.draft.name : result.request.name || latest.draft.name,
             method: result.request.method,
             url: result.request.url,
+            path_params: clone(result.request.path_params ?? []),
             query: clone(result.request.query),
             headers: clone(result.request.headers),
             body: clone(result.request.body),
@@ -990,15 +1173,20 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
           };
         }),
       );
-      setNotice({ kind: "info", message: "已从粘贴的 cURL 载入请求配置" });
+      pushToast("info", "已从粘贴的 cURL 载入请求配置");
     },
-    [backend],
+    [backend, pushToast],
   );
 
   const handleAddMissingVariable = useCallback(
     (varName: string, target: "environment" | "collection") => {
       const currentTab = getActiveTab(workbenchRef.current);
-      if (target === "collection" && currentTab && currentTab.kind === "request" && currentTab.collectionId) {
+      if (
+        target === "collection" &&
+        currentTab &&
+        currentTab.kind === "request" &&
+        currentTab.collectionId
+      ) {
         const collection = collections.find((item) => item.id === currentTab.collectionId);
         if (collection) {
           setWorkbench((state) => {
@@ -1021,7 +1209,7 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
               };
             });
           });
-          setNotice({ kind: "info", message: `已在集合「${collection.name}」中准备添加变量 ${varName}` });
+          pushToast("info", `已在集合「${collection.name}」中准备添加变量 ${varName}`);
           return;
         }
       }
@@ -1029,11 +1217,8 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
       const targetEnv =
         environments.find((env) => env.id === activeEnvironmentId) ?? environments[0] ?? null;
       if (!targetEnv) {
-        setSidebarTab("environments");
-        setNotice({
-          kind: "info",
-          message: `当前暂无环境，请先在左侧新建环境后再添加变量 ${varName}。`,
-        });
+        handleSelectSidebarTab("environments");
+        pushToast("info", `当前暂无环境，请先在左侧新建环境后再添加变量 ${varName}。`);
         return;
       }
 
@@ -1057,18 +1242,18 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
           };
         });
       });
-      setNotice({ kind: "info", message: `已在环境「${targetEnv.name}」中准备添加变量 ${varName}` });
+      pushToast("info", `已在环境「${targetEnv.name}」中准备添加变量 ${varName}`);
     },
-    [activeEnvironmentId, collections, environments],
+    [activeEnvironmentId, collections, environments, handleSelectSidebarTab, pushToast],
   );
 
   const persistRequest = useCallback(
     async (work: () => Promise<void>, message: string) => {
-      if (savingRef.current) return;
+      if (savingRef.current) return false;
       savingRef.current = true;
       setSaving(true);
       try {
-        await runAction(work, message);
+        return await runAction(work, message);
       } finally {
         savingRef.current = false;
         setSaving(false);
@@ -1107,7 +1292,7 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
   );
 
   const saveRequestTabAs = useCallback(
-    async (tabId: string, targetCollectionId: string) => {
+    async (tabId: string, targetCollectionId: string, parentFolderId: string | null = null) => {
       const current = workbenchRef.current.tabs.find((item) => item.id === tabId);
       if (!current || current.kind !== "request" || current.curlBlocked) return;
       const snapshotDraft = current.draft;
@@ -1115,6 +1300,7 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
       await persistRequest(async () => {
         const saved = await backend.createRequest({
           collection_id: targetCollectionId,
+          parent_folder_id: parentFolderId,
           name,
           draft: snapshotDraft,
         });
@@ -1140,6 +1326,45 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
     [backend, reloadWorkspace, persistRequest],
   );
 
+  const handleConfirmSaveModal = useCallback(
+    async (target: SaveRequestTarget): Promise<boolean> => {
+      if (!saveModal) return false;
+      const draftToSave: Request = {
+        ...clone(saveModal.draft),
+        name: target.name,
+      };
+      return persistRequest(async () => {
+        const saved = await backend.createRequest({
+          collection_id: target.collectionId,
+          parent_folder_id: target.parentFolderId,
+          name: target.name,
+          draft: draftToSave,
+        });
+        const snapshot = await reloadWorkspace();
+        const collection = snapshot.collections.find((c) => c.id === target.collectionId);
+        if (saveModal.sourceTabId) {
+          setWorkbench((state) =>
+            updateTab(state, saveModal.sourceTabId!, (latest) =>
+              latest.kind === "request"
+                ? {
+                    ...latest,
+                    entityKey: `request:${saved.id}`,
+                    draft: saved,
+                    collectionId: target.collectionId,
+                    source: "collection",
+                    dirty: false,
+                  }
+                : latest,
+            ),
+          );
+        } else if (collection) {
+          openRequest(collection, saved);
+        }
+      }, `已保存请求「${target.name}」`);
+    },
+    [backend, openRequest, persistRequest, reloadWorkspace, saveModal],
+  );
+
   const isActiveSendForTab = useCallback((tabId: string, seq: number, requestId: string) => {
     const active = activeSendsRef.current.get(tabId);
     return Boolean(active && active.seq === seq && active.requestId === requestId);
@@ -1153,17 +1378,14 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
       }
       if (activeSendsRef.current.has(tabId)) return;
       if (!current.draft.url.trim()) {
-        setNotice({ kind: "error", message: "请先填写请求 URL。" });
+        pushToast("error", "请先填写请求 URL。");
         return;
       }
       if (current.curlBlocked) {
-        setNotice({
-          kind: "error",
-          message: "cURL 导入存在未处理警告，已阻止发送。请先确认警告。",
-        });
+        pushToast("error", "cURL 导入存在未处理警告，已阻止发送。请先确认警告。");
         return;
       }
-      setNotice(null);
+      clearToasts();
 
       const previousResponseId = current.response.result?.response?.response_id;
       if (previousResponseId) {
@@ -1282,7 +1504,7 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
         );
       }
     },
-    [activeEnvironmentId, backend, isActiveSendForTab, reloadWorkspace],
+    [activeEnvironmentId, backend, clearToasts, isActiveSendForTab, pushToast, reloadWorkspace],
   );
 
   const cancelTab = useCallback(
@@ -1548,7 +1770,13 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
   // ---------------------------------------------------------------------
 
   const anyOtherModalOpen = Boolean(
-    confirmation || showImportExport || showCurlImport || showCurlExport || showSettings || showCookieManager,
+    confirmation ||
+      showImportExport ||
+      showCurlImport ||
+      showCurlExport ||
+      showSettings ||
+      showCookieManager ||
+      saveModal,
   );
 
   const handleShortcutSendOrCancel = useCallback(() => {
@@ -1574,6 +1802,12 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
           collections[0]?.id;
         if (selectedTarget) {
           void saveRequestTabAs(current.id, selectedTarget);
+        } else {
+          setSaveModal({
+            title: "保存请求到集合",
+            draft: clone(current.draft),
+            sourceTabId: current.id,
+          });
         }
       }
     } else if (current.kind === "container") {
@@ -1615,11 +1849,16 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
     onOpenSettings: () => openSettingsModal("network"),
   });
 
+  // Auto-dismiss non-error toasts after 3.5s.
   useEffect(() => {
-    if (notice?.kind !== "info") return;
-    const timer = window.setTimeout(() => setNotice(null), 3500);
+    const autoDismissible = toasts.filter((t) => t.kind === "info" || t.kind === "success");
+    if (autoDismissible.length === 0) return;
+    const latest = autoDismissible[autoDismissible.length - 1];
+    const timer = window.setTimeout(() => {
+      dismissToast(latest.id);
+    }, 3500);
     return () => window.clearTimeout(timer);
-  }, [notice]);
+  }, [dismissToast, toasts]);
 
   const activeRequestTab: RequestTab | null =
     activeTab && activeTab.kind === "request" ? activeTab : null;
@@ -1628,242 +1867,25 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
 
   return (
     <main className="app-shell">
-      <header className="app-header">
-        <div className="header-left">
-          <div className="brand">
-            <svg aria-hidden="true" width="26" height="28" viewBox="0 0 30 32" fill="none">
-              <path d="M2 10 17 1l11 8-14 16Z" fill="#2563eb" />
-              <path d="M17 1 14 25 28 9Z" fill="#60a5fa" />
-              <path d="m2 10 12 3 14-4M14 13l3-12" stroke="white" strokeWidth="1.6" />
-              <path
-                d="M14 25c-3 6-7 1-10 5"
-                stroke="#2563eb"
-                strokeWidth="2"
-                strokeLinecap="round"
-              />
-            </svg>
-            <h1 title={dataDir}>
-              <button
-                type="button"
-                aria-label="返回工作区首页"
-                onClick={() => setWorkbench((state) => activateTab(state, null))}
-              >
-                Kitepost
-              </button>
-            </h1>
-          </div>
-
-          <button
-            type="button"
-            className="secondary-button small icon-button"
-            aria-label={ui.sidebar_collapsed ? "展开侧栏" : "折叠侧栏"}
-            aria-pressed={!ui.sidebar_collapsed}
-            title={`${ui.sidebar_collapsed ? "展开侧栏" : "折叠侧栏"} (${formatShortcut("Mod+B")})`}
-            onClick={toggleSidebarCollapsed}
-          >
-            {ui.sidebar_collapsed ? "▸ 侧栏" : "◂ 侧栏"}
-          </button>
-
-          <button
-            type="button"
-            className="command-trigger"
-            aria-label="打开命令面板"
-            title={`命令面板 (${formatShortcut("Mod+K")})`}
-            disabled={!workspaceLoaded || !!initError}
-            onClick={() => setShowCommandPalette(true)}
-          >
-            <span className="command-trigger-label">搜索或命令…</span>
-            <kbd className="shortcut-kbd">{formatShortcut("Mod+K")}</kbd>
-          </button>
-        </div>
-
-        <div className="header-controls">
-          <button
-            type="button"
-            className="primary-button small"
-            title={`新建临时请求 (${formatShortcut("Mod+N")})`}
-            onClick={newRequest}
-            disabled={!workspaceLoaded || !!initError}
-          >
-            ＋ 新请求
-          </button>
-
-          <div className="header-env-group" ref={quickVarsRef}>
-            <label className="header-env">
-              <span>环境</span>
-              <select
-                aria-label="环境切换器"
-                value={activeEnvironmentId ?? ""}
-                onChange={(event) => void changeEnvironment(event.target.value || null)}
-              >
-                <option value="">无环境</option>
-                {environments.map((environment) => (
-                  <option key={environment.id} value={environment.id}>
-                    {environment.name}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <button
-              type="button"
-              className="secondary-button small icon-button"
-              aria-label="快速查看当前环境变量"
-              aria-expanded={showQuickVars}
-              title="快速查看当前作用域变量（只读且敏感脱敏）"
-              onClick={() => setShowQuickVars((open) => !open)}
-            >
-              变量
-            </button>
-            {showQuickVars && (
-              <div
-                className="quick-vars-popover"
-                role="region"
-                aria-label="当前环境变量快查"
-                data-testid="quick-vars-popover"
-              >
-                <div className="quick-vars-header">
-                  <strong>
-                    {activeEnvironment ? `环境：${activeEnvironment.name}` : "未选择活动环境"}
-                  </strong>
-                  <div className="button-row">
-                    {activeEnvironment && (
-                      <button
-                        type="button"
-                        className="link-button"
-                        onClick={() => {
-                          setShowQuickVars(false);
-                          openEnvironmentTab(activeEnvironment);
-                        }}
-                      >
-                        在主区编辑
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      className="link-button"
-                      onClick={() => setShowQuickVars(false)}
-                    >
-                      关闭
-                    </button>
-                  </div>
-                </div>
-                {quickViewVariables.length === 0 ? (
-                  <p className="muted">当前作用域暂无已启用变量。</p>
-                ) : (
-                  <table className="quick-vars-table">
-                    <thead>
-                      <tr>
-                        <th>变量名</th>
-                        <th>值（只读）</th>
-                        <th>来源</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {quickViewVariables.map((entry) => {
-                        const preview = getSafePreviewValue(entry);
-                        return (
-                          <tr key={`${entry.sourceKind}:${entry.key}`}>
-                            <td>
-                              <code>{entry.key}</code>
-                            </td>
-                            <td className="quick-vars-value">
-                              {preview.redacted && <span className="var-secret-pill">敏感</span>}
-                              <code>{preview.text}</code>
-                            </td>
-                            <td>
-                              <span className={`var-source-pill ${entry.sourceKind}`}>
-                                {sourceKindShortLabel(entry.sourceKind)}
-                              </span>
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                )}
-              </div>
-            )}
-          </div>
-
-          <button
-            type="button"
-            className="secondary-button small"
-            onClick={() => setShowCurlImport(true)}
-          >
-            导入 cURL
-          </button>
-          <button
-            type="button"
-            className="secondary-button small"
-            onClick={() => setShowImportExport(true)}
-          >
-            导入/导出
-          </button>
-          <button
-            type="button"
-            className="secondary-button small run-toggle"
-            aria-controls="batch-runner"
-            aria-pressed={runVisible}
-            onClick={() => setRunVisible((visible) => !visible)}
-          >
-            批量运行
-          </button>
-          <button
-            type="button"
-            className="secondary-button small"
-            aria-label="打开 Cookie 管理器"
-            onClick={() => setShowCookieManager(true)}
-          >
-            Cookie
-          </button>
-          <button
-            type="button"
-            className="secondary-button small theme-toggle"
-            aria-label={`切换主题（当前：${themeModeLabel(ui.theme)}）`}
-            title={`切换主题（当前：${themeModeLabel(ui.theme)}）`}
-            data-testid="theme-toggle"
-            onClick={cycleThemeMode}
-          >
-            {themeModeLabel(ui.theme)}
-          </button>
-          <button
-            type="button"
-            className="secondary-button small"
-            aria-label="工作区设置"
-            title={`工作区设置 (${formatShortcut("Mod+,")})`}
-            onClick={() => openSettingsModal("network")}
-          >
-            设置
-          </button>
-          <button
-            type="button"
-            title={dataDir || "切换本地工作区"}
-            aria-label="切换本地工作区"
-            className="workspace-pill"
-            onClick={() => openSettingsModal("workspace")}
-          >
-            {dataDir ? workspaceDisplayName(dataDir) : "本地工作区"}
-          </button>
-        </div>
-      </header>
+      <TopBar
+        dataDir={dataDir}
+        environments={environments}
+        activeEnvironmentId={activeEnvironmentId}
+        activeEnvironment={activeEnvironment}
+        quickViewVariables={quickViewVariables}
+        disabled={!workspaceLoaded || !!initError}
+        onGoHome={() => setWorkbench((state) => activateTab(state, null))}
+        onOpenWorkspaceSettings={() => openSettingsModal("workspace")}
+        onOpenCommandPalette={() => setShowCommandPalette(true)}
+        onChangeEnvironment={(id) => void changeEnvironment(id)}
+        onOpenEnvironmentTab={openEnvironmentTab}
+        onNewRequest={newRequest}
+      />
 
       {initError && (
         <div className="banner error global-banner" role="alert">
           <strong>{errorKindLabel(initError)}</strong>
           <p>{initError.message}</p>
-        </div>
-      )}
-
-      {notice && (
-        <div
-          className={`banner ${notice.kind === "error" ? "error" : "success"} global-banner`}
-          role={notice.kind === "error" ? "alert" : "status"}
-          data-testid="app-notice"
-        >
-          <span>{notice.message}</span>
-          <button type="button" className="link-button" onClick={() => setNotice(null)}>
-            知道了
-          </button>
         </div>
       )}
 
@@ -1883,6 +1905,22 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
         </div>
       ) : (
         <div className="workspace-body">
+          <ActivityBar
+            activeSidebarTab={sidebarTab}
+            sidebarCollapsed={ui.sidebar_collapsed}
+            runVisible={runVisible}
+            cookieCount={cookieCount}
+            webdavStatus={webdavStatus}
+            disabled={!!initError}
+            onSelectSidebarTab={handleSelectSidebarTab}
+            onToggleRunDrawer={() => setRunVisible((visible) => !visible)}
+            onOpenCookieManager={() => setShowCookieManager(true)}
+            onOpenImportExport={() => setShowImportExport(true)}
+            onOpenCurlImport={() => setShowCurlImport(true)}
+            onOpenSync={() => openSettingsModal("workspace")}
+            onOpenSettings={() => openSettingsModal("network")}
+          />
+
           {!ui.sidebar_collapsed && (
             <>
               <div
@@ -1892,7 +1930,6 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
               >
                 <Sidebar
                   activeTab={sidebarTab}
-                  onTabChange={setSidebarTab}
                   collections={collections}
                   environments={environments}
                   activeEnvironmentId={activeEnvironmentId}
@@ -1912,6 +1949,7 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
                   onDeleteItem={askDeleteItem}
                   onRunCollection={handleRunCollectionFromSidebar}
                   onOpenHistory={openHistoryEntry}
+                  onSaveHistoryAsRequest={handleOpenSaveHistoryModal}
                   onClearHistory={askClearHistory}
                   onCreateEnvironment={handleCreateEnvironment}
                   onSaveEnvironment={handleSaveEnvironment}
@@ -1934,67 +1972,32 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
           <div className="workbench-area">
             <TabBar
               tabs={workbench.tabs}
+              collections={collections}
               activeTabId={workbench.activeTabId}
               splitDirection={ui.split_direction}
               showSplitToggle={Boolean(activeRequestTab)}
               onActivate={(tabId) => setWorkbench((state) => activateTab(state, tabId))}
               onNewRequest={newRequest}
               onRequestClose={requestCloseTabs}
+              onTogglePin={handleTogglePinTab}
+              onDuplicateTab={handleDuplicateTab}
+              onReorderTab={handleReorderTab}
               onToggleSplitDirection={toggleSplitDirection}
             />
 
             <section className="main-panel">
               {!activeTab && (
-                <div className="empty-state-scroll">
-                  <div className="empty-state">
-                    <h2>{collections.length || history.length ? "继续调试" : "发送第一个请求"}</h2>
-                    <p>直接输入 URL 试发请求，也可以导入 cURL 或 Postman 集合，或按快捷键唤起命令面板。</p>
-                    <div className="button-row empty-state-actions">
-                      <button
-                        type="button"
-                        className="primary-button"
-                        onClick={newRequest}
-                        disabled={!!initError}
-                      >
-                        新建临时请求 <kbd>{formatShortcut("Mod+N")}</kbd>
-                      </button>
-                      <button
-                        type="button"
-                        className="secondary-button"
-                        onClick={() => setShowCommandPalette(true)}
-                        disabled={!!initError}
-                      >
-                        命令面板 <kbd>{formatShortcut("Mod+K")}</kbd>
-                      </button>
-                    </div>
-                    {history.length > 0 && sidebarTab !== "history" && (
-                      <section className="recent-requests" aria-label="最近请求">
-                        <h3>最近请求</h3>
-                        <p>点击打开历史草稿，不会自动发送。</p>
-                        {history.slice(0, 5).map((entry) => (
-                          <button
-                            key={entry.id}
-                            type="button"
-                            onClick={() => openHistoryEntry(entry)}
-                          >
-                            <span
-                              className={`method-tag method-${entry.request.method.toLowerCase()}`}
-                            >
-                              {entry.request.method}
-                            </span>
-                            <span title={entry.request_path}>{entry.request_path}</span>
-                            <span>{formatTimestamp(entry.sent_at_ms)}</span>
-                          </button>
-                        ))}
-                      </section>
-                    )}
-                    <p className="shortcut-hint">
-                      {formatShortcut("Mod+K")} 命令面板 · {formatShortcut("Mod+Enter")} 发送 ·{" "}
-                      {formatShortcut("Mod+S")} 保存 · {formatShortcut("Mod+W")} 关闭标签 ·{" "}
-                      {formatShortcut("Mod+\\")} 切换分栏
-                    </p>
-                  </div>
-                </div>
+                <WelcomeCanvas
+                  hasWorkspaceItems={collections.length > 0 || history.length > 0}
+                  recentHistory={history}
+                  showRecent={sidebarTab !== "history"}
+                  disabled={!!initError}
+                  onNewRequest={newRequest}
+                  onOpenCurlImport={() => setShowCurlImport(true)}
+                  onOpenImportExport={() => setShowImportExport(true)}
+                  onOpenCommandPalette={() => setShowCommandPalette(true)}
+                  onOpenHistory={openHistoryEntry}
+                />
               )}
 
               {activeTab && activeTab.kind === "container" && (
@@ -2110,14 +2113,15 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
 
           <div className="run-drawer" hidden={!runVisible} data-testid="run-drawer">
             <div className="run-drawer-header">
-              <span>批量运行抽屉</span>
+              <span>批量运行</span>
               <button
                 type="button"
-                className="secondary-button small"
+                className="icon-ghost-button"
                 aria-label="收起批量运行面板"
+                title="收起"
                 onClick={() => setRunVisible(false)}
               >
-                收起
+                <X size={14} strokeWidth={1.9} aria-hidden="true" />
               </button>
             </div>
             <RunPanel
@@ -2135,12 +2139,36 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
         </div>
       )}
 
+      <StatusBar
+        dataDir={dataDir}
+        cookieCount={cookieCount}
+        webdavStatus={webdavStatus}
+        sidebarCollapsed={ui.sidebar_collapsed}
+        splitDirection={ui.split_direction}
+        themeMode={ui.theme}
+        themePreset={ui.theme_preset ?? "porcelain"}
+        density={ui.density ?? "comfortable"}
+        onOpenWorkspace={() => openSettingsModal("workspace")}
+        onOpenSync={() => openSettingsModal("workspace")}
+        onOpenCookieManager={() => setShowCookieManager(true)}
+        onToggleSidebar={toggleSidebarCollapsed}
+        onToggleSplitDirection={toggleSplitDirection}
+        onToggleDensity={toggleDensity}
+        onCycleThemeMode={cycleThemeMode}
+        onSelectThemePreset={setThemePreset}
+        onOpenShortcuts={() => openSettingsModal("shortcuts")}
+      />
+
+      <ToastHost toasts={toasts} onDismiss={dismissToast} />
+
       {showCommandPalette && (
         <CommandPalette
           collections={collections}
           environments={environments}
           activeEnvironmentId={activeEnvironmentId}
           themeMode={ui.theme}
+          themePreset={ui.theme_preset ?? "porcelain"}
+          density={ui.density ?? "comfortable"}
           splitDirection={ui.split_direction}
           sidebarCollapsed={ui.sidebar_collapsed}
           runVisible={runVisible}
@@ -2152,6 +2180,8 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
           onSelectEnvironment={(envId) => void changeEnvironment(envId)}
           onNewRequest={newRequest}
           onSetTheme={setThemeMode}
+          onSetThemePreset={setThemePreset}
+          onSetDensity={setDensity}
           onToggleSplitDirection={toggleSplitDirection}
           onToggleSidebar={toggleSidebarCollapsed}
           onToggleRunDrawer={() => setRunVisible((visible) => !visible)}
@@ -2183,7 +2213,13 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
       )}
 
       {showCookieManager && (
-        <CookieManagerModal backend={backend} onClose={() => setShowCookieManager(false)} />
+        <CookieManagerModal
+          backend={backend}
+          onClose={() => {
+            setShowCookieManager(false);
+            refreshAuxiliaryStatus();
+          }}
+        />
       )}
 
       {showImportExport && (
@@ -2219,6 +2255,18 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
           request={activeRequestTab ? activeRequestTab.draft : null}
           collectionId={activeRequestTab?.collectionId ?? null}
           environmentId={activeEnvironmentId}
+        />
+      )}
+
+      {saveModal && (
+        <SaveRequestModal
+          title={saveModal.title}
+          initialName={saveModal.draft.name}
+          collections={collections}
+          saving={saving}
+          onCreateCollection={handleCreateCollectionAndReturn}
+          onSave={handleConfirmSaveModal}
+          onClose={() => setSaveModal(null)}
         />
       )}
 

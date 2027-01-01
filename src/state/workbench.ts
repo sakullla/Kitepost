@@ -4,6 +4,7 @@ import {
   clone,
   createEmptyRequest,
   findFolderInCollection,
+  findRequestContext,
   findRequestInCollection,
   itemToFolder,
   itemToRequest,
@@ -16,7 +17,9 @@ import type {
   Environment,
   Folder,
   HistoryEntry,
+  PersistedTabRef,
   Request,
+  WorkspaceSession,
 } from "../types";
 
 export const IDLE_RESPONSE: ResponseState = {
@@ -34,6 +37,7 @@ export interface RequestTab {
   collectionId: string | null;
   source: DraftKind;
   dirty: boolean;
+  pinned: boolean;
   curlWarnings: CurlWarning[];
   curlBlocked: boolean;
   response: ResponseState;
@@ -48,6 +52,7 @@ export interface ContainerTab {
   folderId: string | null;
   value: Collection | Folder;
   dirty: boolean;
+  pinned: boolean;
 }
 
 export interface EnvironmentTab {
@@ -57,6 +62,7 @@ export interface EnvironmentTab {
   environmentId: string;
   draft: Environment;
   dirty: boolean;
+  pinned: boolean;
 }
 
 export type WorkbenchTab = RequestTab | ContainerTab | EnvironmentTab;
@@ -81,6 +87,7 @@ export function createNewRequestTab(name = "未命名请求"): RequestTab {
     collectionId: null,
     source: "new",
     dirty: false,
+    pinned: false,
     curlWarnings: [],
     curlBlocked: false,
     response: IDLE_RESPONSE,
@@ -90,6 +97,7 @@ export function createNewRequestTab(name = "未命名请求"): RequestTab {
 export function createCollectionRequestTab(
   collection: Collection,
   request: Request & { type?: string },
+  pinned = false,
 ): RequestTab {
   const clean = itemToRequest(request);
   return {
@@ -100,6 +108,7 @@ export function createCollectionRequestTab(
     collectionId: collection.id,
     source: "collection",
     dirty: false,
+    pinned,
     curlWarnings: [],
     curlBlocked: false,
     response: IDLE_RESPONSE,
@@ -117,6 +126,7 @@ export function createHistoryRequestTab(entry: HistoryEntry): RequestTab {
     collectionId: null,
     source: "history",
     dirty: false,
+    pinned: false,
     curlWarnings: [],
     curlBlocked: false,
     response: IDLE_RESPONSE,
@@ -132,13 +142,14 @@ export function createCurlRequestTab(result: CurlImportDto): RequestTab {
     collectionId: null,
     source: "curl",
     dirty: false,
+    pinned: false,
     curlWarnings: result.warnings ?? [],
     curlBlocked: result.blocked || (result.warnings?.length ?? 0) > 0,
     response: IDLE_RESPONSE,
   };
 }
 
-export function createCollectionTab(collection: Collection): ContainerTab {
+export function createCollectionTab(collection: Collection, pinned = false): ContainerTab {
   return {
     id: `tab:${newId()}`,
     kind: "container",
@@ -148,10 +159,15 @@ export function createCollectionTab(collection: Collection): ContainerTab {
     folderId: null,
     value: clone(collection),
     dirty: false,
+    pinned,
   };
 }
 
-export function createFolderTab(collection: Collection, folder: Folder): ContainerTab {
+export function createFolderTab(
+  collection: Collection,
+  folder: Folder,
+  pinned = false,
+): ContainerTab {
   return {
     id: `tab:${newId()}`,
     kind: "container",
@@ -161,10 +177,11 @@ export function createFolderTab(collection: Collection, folder: Folder): Contain
     folderId: folder.id,
     value: clone(itemToFolder(folder)),
     dirty: false,
+    pinned,
   };
 }
 
-export function createEnvironmentTab(environment: Environment): EnvironmentTab {
+export function createEnvironmentTab(environment: Environment, pinned = false): EnvironmentTab {
   return {
     id: `tab:${newId()}`,
     kind: "environment",
@@ -172,7 +189,18 @@ export function createEnvironmentTab(environment: Environment): EnvironmentTab {
     environmentId: environment.id,
     draft: clone(environment),
     dirty: false,
+    pinned,
   };
+}
+
+function partitionPinnedFirst(tabs: WorkbenchTab[]): WorkbenchTab[] {
+  const pinned: WorkbenchTab[] = [];
+  const normal: WorkbenchTab[] = [];
+  for (const tab of tabs) {
+    if (tab.pinned) pinned.push(tab);
+    else normal.push(tab);
+  }
+  return [...pinned, ...normal];
 }
 
 export function getActiveTab(state: WorkbenchState): WorkbenchTab | null {
@@ -194,6 +222,34 @@ export function getTabTitle(tab: WorkbenchTab): string {
   }
 }
 
+export function getTabTooltip(tab: WorkbenchTab, collections: Collection[]): string {
+  const title = getTabTitle(tab);
+  if (tab.kind === "request") {
+    const urlPart = tab.draft.url.trim() ? ` · ${tab.draft.url.trim()}` : "";
+    if (tab.collectionId) {
+      const col = collections.find((c) => c.id === tab.collectionId);
+      if (col) {
+        const ctx = findRequestContext(col, tab.draft.id);
+        if (ctx) {
+          return `${tab.draft.method} ${ctx.path}${urlPart}`;
+        }
+        return `${tab.draft.method} ${col.name} / ${title}${urlPart}`;
+      }
+    }
+    const sourceLabel =
+      tab.source === "history" ? "历史草稿" : tab.source === "curl" ? "cURL 草稿" : "临时请求";
+    return `${tab.draft.method} ${title}（${sourceLabel}）${urlPart}`;
+  }
+  if (tab.kind === "container") {
+    const col = collections.find((c) => c.id === tab.collectionId);
+    if (tab.target === "collection") {
+      return `集合 / ${title}`;
+    }
+    return col ? `${col.name} / ${title}` : `文件夹 / ${title}`;
+  }
+  return `环境 / ${title}`;
+}
+
 export function openOrActivateTab(
   state: WorkbenchState,
   tab: WorkbenchTab,
@@ -208,7 +264,7 @@ export function openOrActivateTab(
     }
   }
   return {
-    tabs: [...state.tabs, tab],
+    tabs: partitionPinnedFirst([...state.tabs, tab]),
     activeTabId: tab.id,
   };
 }
@@ -253,6 +309,75 @@ export function updateTab(
   return changed ? { ...state, tabs } : state;
 }
 
+export function togglePinTab(state: WorkbenchState, tabId: string): WorkbenchState {
+  const index = state.tabs.findIndex((tab) => tab.id === tabId);
+  if (index < 0) return state;
+  const updated = state.tabs.map((tab) =>
+    tab.id === tabId ? { ...tab, pinned: !tab.pinned } : tab,
+  );
+  return {
+    ...state,
+    tabs: partitionPinnedFirst(updated),
+  };
+}
+
+export function reorderTabs(
+  state: WorkbenchState,
+  fromTabId: string,
+  toTabId: string,
+  position: "before" | "after" = "before",
+): WorkbenchState {
+  if (fromTabId === toTabId) return state;
+  const fromIndex = state.tabs.findIndex((tab) => tab.id === fromTabId);
+  const toIndex = state.tabs.findIndex((tab) => tab.id === toTabId);
+  if (fromIndex < 0 || toIndex < 0) return state;
+
+  const moving = state.tabs[fromIndex];
+  const remaining = state.tabs.filter((tab) => tab.id !== fromTabId);
+  const targetIdxInRemaining = remaining.findIndex((tab) => tab.id === toTabId);
+  if (targetIdxInRemaining < 0) return state;
+
+  const insertAt = position === "after" ? targetIdxInRemaining + 1 : targetIdxInRemaining;
+  remaining.splice(insertAt, 0, moving);
+  return {
+    ...state,
+    tabs: partitionPinnedFirst(remaining),
+  };
+}
+
+export function duplicateRequestTab(state: WorkbenchState, tabId: string): WorkbenchState {
+  const sourceIndex = state.tabs.findIndex((tab) => tab.id === tabId);
+  if (sourceIndex < 0) return state;
+  const source = state.tabs[sourceIndex];
+  if (source.kind !== "request") return state;
+
+  const clonedDraft = clone(source.draft);
+  clonedDraft.id = newId();
+  const baseName = clonedDraft.name.trim() || "未命名请求";
+  clonedDraft.name = `${baseName} 副本`;
+
+  const copy: RequestTab = {
+    id: `tab:${newId()}`,
+    kind: "request",
+    entityKey: null,
+    draft: clonedDraft,
+    collectionId: null,
+    source: "new",
+    dirty: false,
+    pinned: false,
+    curlWarnings: [],
+    curlBlocked: false,
+    response: IDLE_RESPONSE,
+  };
+
+  const nextTabs = state.tabs.slice();
+  nextTabs.splice(sourceIndex + 1, 0, copy);
+  return {
+    tabs: partitionPinnedFirst(nextTabs),
+    activeTabId: copy.id,
+  };
+}
+
 export function getCloseTargetIds(
   state: WorkbenchState,
   scope: CloseTabScope,
@@ -261,18 +386,23 @@ export function getCloseTargetIds(
   const targetId = anchorTabId ?? state.activeTabId;
   switch (scope) {
     case "all":
-      return state.tabs.map((tab) => tab.id);
+      return state.tabs.filter((tab) => !tab.pinned).map((tab) => tab.id);
     case "single":
       return targetId && state.tabs.some((tab) => tab.id === targetId) ? [targetId] : [];
     case "others":
       return targetId
-        ? state.tabs.filter((tab) => tab.id !== targetId).map((tab) => tab.id)
+        ? state.tabs
+            .filter((tab) => tab.id !== targetId && !tab.pinned)
+            .map((tab) => tab.id)
         : [];
     case "right": {
       if (!targetId) return [];
       const index = state.tabs.findIndex((tab) => tab.id === targetId);
       if (index < 0) return [];
-      return state.tabs.slice(index + 1).map((tab) => tab.id);
+      return state.tabs
+        .slice(index + 1)
+        .filter((tab) => !tab.pinned)
+        .map((tab) => tab.id);
     }
   }
 }
@@ -383,4 +513,117 @@ export function syncCleanTabsWithWorkspace(
     return tab;
   });
   return changed ? { ...state, tabs } : state;
+}
+
+export function tabToPersistedRef(tab: WorkbenchTab): PersistedTabRef | null {
+  if (tab.kind === "request") {
+    if (!tab.collectionId) return null;
+    return {
+      kind: "request",
+      entity_id: tab.draft.id,
+      collection_id: tab.collectionId,
+      pinned: tab.pinned,
+    };
+  }
+  if (tab.kind === "container") {
+    if (tab.target === "collection") {
+      return {
+        kind: "collection",
+        entity_id: tab.collectionId,
+        collection_id: null,
+        pinned: tab.pinned,
+      };
+    }
+    if (!tab.folderId) return null;
+    return {
+      kind: "folder",
+      entity_id: tab.folderId,
+      collection_id: tab.collectionId,
+      pinned: tab.pinned,
+    };
+  }
+  return {
+    kind: "environment",
+    entity_id: tab.environmentId,
+    collection_id: null,
+    pinned: tab.pinned,
+  };
+}
+
+export function serializeWorkspaceSession(state: WorkbenchState): WorkspaceSession {
+  const open_tabs: PersistedTabRef[] = [];
+  const seen = new Set<string>();
+  for (const tab of state.tabs) {
+    const ref = tabToPersistedRef(tab);
+    if (!ref) continue;
+    const dedupeKey = `${ref.kind}:${ref.entity_id}`;
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+    open_tabs.push(ref);
+  }
+  const active = getActiveTab(state);
+  const activeRef = active ? tabToPersistedRef(active) : null;
+  const active_tab_key = activeRef ? `${activeRef.kind}:${activeRef.entity_id}` : null;
+  return { open_tabs, active_tab_key };
+}
+
+export function restoreWorkspaceSession(
+  session: WorkspaceSession | null | undefined,
+  collections: Collection[],
+  environments: Environment[],
+): WorkbenchState {
+  if (!session || !Array.isArray(session.open_tabs) || session.open_tabs.length === 0) {
+    return createWorkbenchState();
+  }
+
+  const tabs: WorkbenchTab[] = [];
+  const seen = new Set<string>();
+
+  for (const ref of session.open_tabs) {
+    const entityKey = `${ref.kind}:${ref.entity_id}`;
+    if (seen.has(entityKey)) continue;
+
+    if (ref.kind === "request") {
+      const col = ref.collection_id
+        ? collections.find((c) => c.id === ref.collection_id)
+        : collections.find((c) => Boolean(findRequestInCollection(c, ref.entity_id)));
+      if (!col) continue;
+      const req = findRequestInCollection(col, ref.entity_id);
+      if (!req) continue;
+      seen.add(entityKey);
+      tabs.push(createCollectionRequestTab(col, req, Boolean(ref.pinned)));
+    } else if (ref.kind === "collection") {
+      const col = collections.find((c) => c.id === ref.entity_id);
+      if (!col) continue;
+      seen.add(entityKey);
+      tabs.push(createCollectionTab(col, Boolean(ref.pinned)));
+    } else if (ref.kind === "folder") {
+      const col = ref.collection_id
+        ? collections.find((c) => c.id === ref.collection_id)
+        : collections.find((c) => Boolean(findFolderInCollection(c, ref.entity_id)));
+      if (!col) continue;
+      const folder = findFolderInCollection(col, ref.entity_id);
+      if (!folder) continue;
+      seen.add(entityKey);
+      tabs.push(createFolderTab(col, folder, Boolean(ref.pinned)));
+    } else if (ref.kind === "environment") {
+      const env = environments.find((e) => e.id === ref.entity_id);
+      if (!env) continue;
+      seen.add(entityKey);
+      tabs.push(createEnvironmentTab(env, Boolean(ref.pinned)));
+    }
+  }
+
+  const ordered = partitionPinnedFirst(tabs);
+  if (ordered.length === 0) {
+    return createWorkbenchState();
+  }
+
+  const activeMatch = session.active_tab_key
+    ? ordered.find((tab) => tab.entityKey === session.active_tab_key)
+    : null;
+  return {
+    tabs: ordered,
+    activeTabId: activeMatch ? activeMatch.id : ordered[0].id,
+  };
 }

@@ -275,7 +275,7 @@ describe("R2 多标签工作台、并发请求隔离、可拖拽分栏与批量�
     fireEvent.change(screen.getByLabelText("请求 URL"), { target: { value: "/1-dirty" } });
 
     fireEvent.click(screen.getByRole("button", { name: /^GET\s+请求2$/ }));
-    fireEvent.click(screen.getByRole("button", { name: /📁 目录1/ }));
+    fireEvent.click(screen.getByRole("button", { name: "文件夹 目录1" }));
     fireEvent.click(screen.getByRole("button", { name: /^GET\s+请求3$/ }));
 
     expect(screen.getAllByTestId("workbench-tab")).toHaveLength(4);
@@ -399,7 +399,7 @@ describe("R3 全局命令面板与统一快捷键中心", () => {
     await waitFor(() => {
       expect(backend.settings.active_environment_id).toBe(prod.id);
     });
-    expect((screen.getByLabelText("环境切换器") as HTMLSelectElement).value).toBe(prod.id);
+    expect(screen.getByRole("combobox", { name: "环境切换器" })).toHaveAttribute("data-value", prod.id);
 
     // Open environment in a workbench tab via command palette.
     fireEvent.keyDown(window, { key: "k", ctrlKey: true });

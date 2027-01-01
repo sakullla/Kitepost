@@ -358,7 +358,8 @@ describe("R8 集合树拖拽、右键菜单、展开折叠、方法与历史状�
     fireEvent.click(screen.getByRole("button", { name: "全部展开" }));
     expect(screen.getByRole("button", { name: /^POST\s+请求B$/ })).toBeInTheDocument();
 
-    fireEvent.change(screen.getByLabelText("按 HTTP 方法筛选"), { target: { value: "POST" } });
+    fireEvent.click(screen.getByRole("combobox", { name: "按 HTTP 方法筛选" }));
+    fireEvent.click(screen.getByRole("option", { name: "POST" }));
     expect(screen.getByRole("button", { name: /^POST\s+请求B$/ })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /^DELETE\s+外部请求$/ })).not.toBeInTheDocument();
   });

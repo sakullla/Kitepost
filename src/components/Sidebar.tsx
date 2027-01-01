@@ -1,12 +1,10 @@
 import {
   memo,
-  useEffect,
   useMemo,
   useRef,
   useState,
   type DragEvent,
   type MouseEvent,
-  type ReactNode,
 } from "react";
 
 import { formatTimestamp, statusCodeClass } from "../lib";
@@ -21,6 +19,32 @@ import {
   type Request,
 } from "../types";
 import { EnvironmentPanel } from "./EnvironmentPanel";
+import {
+  BookmarkPlus,
+  ChevronDown,
+  ChevronRight,
+  ChevronsDownUp,
+  ChevronsUpDown,
+  Copy,
+  FilePlus2,
+  Folder as FolderIcon,
+  FolderInput,
+  FolderOpen,
+  FolderPlus,
+  Layers,
+  MoreHorizontal,
+  Pencil,
+  Play,
+  Plus,
+  Search,
+  Trash2,
+} from "./ui/Icons";
+import {
+  PopoverMenu,
+  PopoverMenuSurface,
+  type PopoverMenuEntry,
+} from "./ui/PopoverMenu";
+import { SelectMenu, type SelectOption } from "./ui/SelectMenu";
 
 export type SidebarTab = "collections" | "history" | "environments";
 type HistoryStatusFilter = "all" | "2xx" | "3xx" | "4xx" | "5xx" | "failed";
@@ -64,9 +88,60 @@ type ContextMenuState =
       folderPath: string | null;
     };
 
+export type HistoryDateBucket = "today" | "yesterday" | "week" | "older";
+
+export interface HistoryGroup {
+  id: HistoryDateBucket;
+  label: string;
+  entries: HistoryEntry[];
+}
+
+export function groupHistoryByDate(
+  entries: HistoryEntry[],
+  nowMs: number = Date.now(),
+): HistoryGroup[] {
+  const now = new Date(nowMs);
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const startOfYesterday = startOfToday - 24 * 60 * 60 * 1000;
+  const startOfWeek = startOfToday - 6 * 24 * 60 * 60 * 1000;
+
+  const buckets: Record<HistoryDateBucket, HistoryEntry[]> = {
+    today: [],
+    yesterday: [],
+    week: [],
+    older: [],
+  };
+
+  for (const entry of entries) {
+    if (entry.sent_at_ms >= startOfToday) {
+      buckets.today.push(entry);
+    } else if (entry.sent_at_ms >= startOfYesterday) {
+      buckets.yesterday.push(entry);
+    } else if (entry.sent_at_ms >= startOfWeek) {
+      buckets.week.push(entry);
+    } else {
+      buckets.older.push(entry);
+    }
+  }
+
+  const order: Array<{ id: HistoryDateBucket; label: string }> = [
+    { id: "today", label: "今天" },
+    { id: "yesterday", label: "昨天" },
+    { id: "week", label: "7 天内" },
+    { id: "older", label: "更早" },
+  ];
+
+  return order
+    .filter((group) => buckets[group.id].length > 0)
+    .map((group) => ({
+      id: group.id,
+      label: group.label,
+      entries: buckets[group.id],
+    }));
+}
+
 interface SidebarProps {
   activeTab: SidebarTab;
-  onTabChange: (tab: SidebarTab) => void;
   collections: Collection[];
   environments: Environment[];
   activeEnvironmentId: string | null;
@@ -99,6 +174,7 @@ interface SidebarProps {
   onDeleteItem: (collectionId: string, item: Item) => Promise<void>;
   onRunCollection?: (collectionId: string, folderPath: string | null) => void;
   onOpenHistory: (entry: HistoryEntry) => void;
+  onSaveHistoryAsRequest?: (entry: HistoryEntry) => void;
   onClearHistory: () => Promise<void>;
   onCreateEnvironment: (name: string) => Promise<boolean>;
   onSaveEnvironment: (environment: Environment) => Promise<boolean>;
@@ -228,106 +304,101 @@ function matchesHistoryStatus(entry: HistoryEntry, filter: HistoryStatusFilter):
   }
 }
 
-function RowActions({ name, children }: { name: string; children: ReactNode }) {
-  const [open, setOpen] = useState(false);
-  const trigger = useRef<HTMLButtonElement>(null);
-  return (
-    <span
-      className="row-actions"
-      onBlur={(event) => {
-        if (!event.currentTarget.contains(event.relatedTarget)) setOpen(false);
-      }}
-      onKeyDown={(event) => {
-        if (event.key === "Escape") {
-          setOpen(false);
-          trigger.current?.focus();
-        }
-      }}
-    >
-      <button
-        ref={trigger}
-        type="button"
-        className="more-button"
-        aria-label={`更多操作 ${name}`}
-        aria-expanded={open}
-        onClick={() => setOpen(!open)}
-      >
-        ⋯
-      </button>
-      {open && (
-        <span className="row-options" onClick={() => setOpen(false)}>
-          {children}
-        </span>
-      )}
-    </span>
-  );
-}
-
-function ItemActionButtons({
-  collection,
-  item,
-  onAction,
-  onDuplicateItem,
-  onDeleteItem,
-}: {
-  collection: Collection;
-  item: Item;
-  onAction: (action: PendingAction, initial?: string) => void;
-  onDuplicateItem: (collectionId: string, itemId: string) => Promise<void>;
-  onDeleteItem: (collectionId: string, item: Item) => Promise<void>;
-}) {
-  return (
-    <span className="item-actions">
-      <button
-        type="button"
-        className="link-button"
-        aria-label={`复制 ${item.name}`}
-        onClick={() => void onDuplicateItem(collection.id, item.id)}
-      >
-        复制
-      </button>
-      <button
-        type="button"
-        className="link-button"
-        aria-label={`重命名 ${item.name}`}
-        onClick={() =>
-          onAction(
-            {
-              kind: "renameItem",
-              collectionId: collection.id,
-              item,
-              initial: item.name,
-            },
-            item.name,
-          )
-        }
-      >
-        重命名
-      </button>
-      <button
-        type="button"
-        className="link-button"
-        aria-label={`移动 ${item.name}`}
-        onClick={() =>
+function buildItemMenuEntries(
+  collection: Collection,
+  item: Item,
+  folderPath: string | null,
+  onAction: (action: PendingAction, initial?: string) => void,
+  onDuplicateItem: (collectionId: string, itemId: string) => Promise<void>,
+  onDeleteItem: (collectionId: string, item: Item) => Promise<void>,
+  onRunCollection?: (collectionId: string, folderPath: string | null) => void,
+): PopoverMenuEntry[] {
+  const entries: PopoverMenuEntry[] = [];
+  if (item.type === "folder") {
+    if (onRunCollection) {
+      entries.push({
+        id: "run-folder",
+        label: "运行此文件夹",
+        icon: <Play size={13} strokeWidth={1.85} aria-hidden="true" />,
+        onSelect: () => onRunCollection(collection.id, folderPath),
+      });
+    }
+    entries.push(
+      {
+        id: "new-req",
+        label: "新建请求",
+        ariaLabel: `在文件夹 ${item.name} 新建请求`,
+        icon: <FilePlus2 size={13} strokeWidth={1.85} aria-hidden="true" />,
+        onSelect: () =>
           onAction({
-            kind: "moveItem",
+            kind: "newRequest",
+            collectionId: collection.id,
+            parentFolderId: item.id,
+          }),
+      },
+      {
+        id: "new-folder",
+        label: "新建文件夹",
+        ariaLabel: `在文件夹 ${item.name} 新建文件夹`,
+        icon: <FolderPlus size={13} strokeWidth={1.85} aria-hidden="true" />,
+        onSelect: () =>
+          onAction({
+            kind: "newFolder",
+            collectionId: collection.id,
+            parentFolderId: item.id,
+          }),
+      },
+      { type: "divider", id: "div-folder" },
+    );
+  }
+
+  entries.push(
+    {
+      id: "duplicate",
+      label: "复制",
+      ariaLabel: `复制 ${item.name}`,
+      icon: <Copy size={13} strokeWidth={1.85} aria-hidden="true" />,
+      onSelect: () => void onDuplicateItem(collection.id, item.id),
+    },
+    {
+      id: "rename",
+      label: "重命名",
+      ariaLabel: `重命名 ${item.name}`,
+      icon: <Pencil size={13} strokeWidth={1.85} aria-hidden="true" />,
+      onSelect: () =>
+        onAction(
+          {
+            kind: "renameItem",
             collectionId: collection.id,
             item,
-          })
-        }
-      >
-        移动
-      </button>
-      <button
-        type="button"
-        className="link-button danger"
-        aria-label={`删除 ${item.name}`}
-        onClick={() => void onDeleteItem(collection.id, item)}
-      >
-        删除
-      </button>
-    </span>
+            initial: item.name,
+          },
+          item.name,
+        ),
+    },
+    {
+      id: "move",
+      label: "移动",
+      ariaLabel: `移动 ${item.name}`,
+      icon: <FolderInput size={13} strokeWidth={1.85} aria-hidden="true" />,
+      onSelect: () =>
+        onAction({
+          kind: "moveItem",
+          collectionId: collection.id,
+          item,
+        }),
+    },
+    { type: "divider", id: "div-danger" },
+    {
+      id: "delete",
+      label: "删除",
+      ariaLabel: `删除 ${item.name}`,
+      icon: <Trash2 size={13} strokeWidth={1.85} aria-hidden="true" />,
+      danger: true,
+      onSelect: () => void onDeleteItem(collection.id, item),
+    },
   );
+  return entries;
 }
 
 interface TreeRowProps {
@@ -394,7 +465,6 @@ function TreeRow({
   onDropItem,
 }: TreeRowProps) {
   if (matches && !matches.has(item.id)) return null;
-  const indent = { paddingLeft: `${Math.min(depth, 5) * 12}px` };
   const isDragging = dragState?.itemId === item.id;
   const dropClass =
     dropIndicator &&
@@ -420,11 +490,20 @@ function TreeRow({
     const folderPathSegments = [...parentFolderPath, item.name];
     const folderPath = folderPathSegments.join("/");
 
+    const menuEntries = buildItemMenuEntries(
+      collection,
+      item,
+      folderPath,
+      onAction,
+      onDuplicateItem,
+      onDeleteItem,
+      onRunCollection,
+    );
+
     return (
       <li className="tree-node">
         <div
-          className={`tree-row${selectedKey === key ? " selected" : ""}${isDragging ? " dragging" : ""}${dropClass}`}
-          style={indent}
+          className={`tree-row folder-row${selectedKey === key ? " selected" : ""}${isDragging ? " dragging" : ""}${dropClass}`}
           draggable
           data-testid={`tree-row-folder-${item.id}`}
           onDragStart={handleDragStart}
@@ -451,65 +530,56 @@ function TreeRow({
             aria-label={`${isCollapsed ? "展开" : "折叠"} ${item.name}`}
             onClick={() => toggleCollapse(item.id)}
           >
-            {isCollapsed ? "▸" : "▾"}
+            {isCollapsed ? (
+              <ChevronRight size={13} strokeWidth={2} aria-hidden="true" />
+            ) : (
+              <ChevronDown size={13} strokeWidth={2} aria-hidden="true" />
+            )}
           </button>
           <button
             type="button"
             className="tree-label folder-label"
             title={item.name}
+            aria-label={`文件夹 ${item.name}`}
             onClick={() => onSelectFolder(collection, item)}
           >
-            📁 <HighlightedLabel text={item.name} term={term} />
-          </button>
-          <RowActions name={item.name}>
-            {onRunCollection && (
-              <button
-                type="button"
-                aria-label={`运行文件夹 ${item.name}`}
-                onClick={() => onRunCollection(collection.id, folderPath)}
-              >
-                运行此文件夹
-              </button>
+            {isCollapsed ? (
+              <FolderIcon size={13} strokeWidth={1.85} className="tree-node-icon" aria-hidden="true" />
+            ) : (
+              <FolderOpen size={13} strokeWidth={1.85} className="tree-node-icon" aria-hidden="true" />
             )}
+            <span className="tree-label-text">
+              <HighlightedLabel text={item.name} term={term} />
+            </span>
+          </button>
+          <span className="tree-hover-actions">
             <button
               type="button"
-              aria-label={`在文件夹 ${item.name} 新建请求`}
+              className="tree-quick-add"
+              aria-label={`快捷在 ${item.name} 新建请求`}
               title="新建请求"
-              onClick={() =>
+              onClick={(event) => {
+                event.stopPropagation();
                 onAction({
                   kind: "newRequest",
                   collectionId: collection.id,
                   parentFolderId: item.id,
-                })
-              }
+                });
+              }}
             >
-              新建请求
+              <Plus size={13} strokeWidth={2} aria-hidden="true" />
             </button>
-            <button
-              type="button"
-              aria-label={`在文件夹 ${item.name} 新建文件夹`}
-              title="新建文件夹"
-              onClick={() =>
-                onAction({
-                  kind: "newFolder",
-                  collectionId: collection.id,
-                  parentFolderId: item.id,
-                })
-              }
-            >
-              新建文件夹
-            </button>
-            <ItemActionButtons
-              collection={collection}
-              item={item}
-              onAction={onAction}
-              onDuplicateItem={onDuplicateItem}
-              onDeleteItem={onDeleteItem}
+            <PopoverMenu
+              ariaLabel={`更多操作 ${item.name}`}
+              menuLabel={`文件夹 ${item.name} 操作`}
+              triggerClassName="more-button"
+              triggerContent={<MoreHorizontal size={13} strokeWidth={2} aria-hidden="true" />}
+              entries={menuEntries}
             />
-          </RowActions>
+          </span>
         </div>
         {!isCollapsed && (
-          <ul className="tree-list">
+          <ul className="tree-list tree-children" data-depth={depth}>
             {item.items.map((child, idx) => (
               <TreeRow
                 key={child.id}
@@ -546,11 +616,20 @@ function TreeRow({
   }
 
   const key = `request:${item.id}`;
+  const itemMenuEntries = buildItemMenuEntries(
+    collection,
+    item,
+    null,
+    onAction,
+    onDuplicateItem,
+    onDeleteItem,
+    onRunCollection,
+  );
+
   return (
     <li className="tree-node">
       <div
-        className={`tree-row${selectedKey === key ? " selected" : ""}${isDragging ? " dragging" : ""}${dropClass}`}
-        style={indent}
+        className={`tree-row request-row${selectedKey === key ? " selected" : ""}${isDragging ? " dragging" : ""}${dropClass}`}
         draggable
         data-testid={`tree-row-request-${item.id}`}
         onDragStart={handleDragStart}
@@ -572,22 +651,24 @@ function TreeRow({
         <button
           type="button"
           className="tree-label request-label"
-          title={item.name}
+          title={`${item.method} ${item.name}${item.url ? ` · ${item.url}` : ""}`}
           aria-label={`${item.method} ${item.name}`}
           onClick={() => onOpenRequest(collection, item)}
         >
           <span className={`method-tag method-${item.method.toLowerCase()}`}>{item.method}</span>
-          <HighlightedLabel text={item.name} term={term} />
+          <span className="tree-label-text">
+            <HighlightedLabel text={item.name} term={term} />
+          </span>
         </button>
-        <RowActions name={item.name}>
-          <ItemActionButtons
-            collection={collection}
-            item={item}
-            onAction={onAction}
-            onDuplicateItem={onDuplicateItem}
-            onDeleteItem={onDeleteItem}
+        <span className="tree-hover-actions">
+          <PopoverMenu
+            ariaLabel={`更多操作 ${item.name}`}
+            menuLabel={`请求 ${item.name} 操作`}
+            triggerClassName="more-button"
+            triggerContent={<MoreHorizontal size={13} strokeWidth={2} aria-hidden="true" />}
+            entries={itemMenuEntries}
           />
-        </RowActions>
+        </span>
       </div>
     </li>
   );
@@ -598,7 +679,6 @@ const HISTORY_PAGE_SIZE = 100;
 export const Sidebar = memo(function Sidebar(props: SidebarProps) {
   const {
     activeTab,
-    onTabChange,
     collections,
     environments,
     activeEnvironmentId,
@@ -618,6 +698,7 @@ export const Sidebar = memo(function Sidebar(props: SidebarProps) {
     onDeleteItem,
     onRunCollection,
     onOpenHistory,
+    onSaveHistoryAsRequest,
     onClearHistory,
     onCreateEnvironment,
     onSaveEnvironment,
@@ -656,6 +737,11 @@ export const Sidebar = memo(function Sidebar(props: SidebarProps) {
     [activeTab, history, historyStatusFilter, term],
   );
 
+  const groupedHistory = useMemo(
+    () => groupHistoryByDate(visibleHistory.slice(0, historyLimit)),
+    [historyLimit, visibleHistory],
+  );
+
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   const [pending, setPending] = useState<PendingAction | null>(null);
   const [nameInput, setNameInput] = useState("");
@@ -669,28 +755,6 @@ export const Sidebar = memo(function Sidebar(props: SidebarProps) {
 
   // Right-click context menu state
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
-  const contextMenuRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    if (!contextMenu) return;
-    const handlePointerDown = (event: globalThis.MouseEvent) => {
-      if (contextMenuRef.current && !contextMenuRef.current.contains(event.target as Node)) {
-        setContextMenu(null);
-      }
-    };
-    const handleKeyDown = (event: globalThis.KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        setContextMenu(null);
-      }
-    };
-    window.addEventListener("mousedown", handlePointerDown);
-    window.addEventListener("keydown", handleKeyDown);
-    return () => {
-      window.removeEventListener("mousedown", handlePointerDown);
-      window.removeEventListener("keydown", handleKeyDown);
-    };
-  }, [contextMenu]);
 
   const toggleCollapse = (id: string) => {
     setCollapsed((current) => {
@@ -763,7 +827,6 @@ export const Sidebar = memo(function Sidebar(props: SidebarProps) {
       }
       return ratio < 0.5 ? "before" : "after";
     }
-    // Deterministic fallback when layout geometry is unavailable (e.g. jsdom tests).
     if (isFolder) return "inside";
     return event.clientY > 0 ? "after" : "before";
   };
@@ -886,9 +949,7 @@ export const Sidebar = memo(function Sidebar(props: SidebarProps) {
   };
 
   const pendingLabel = (() => {
-    if (!pending) {
-      return "";
-    }
+    if (!pending) return "";
     switch (pending.kind) {
       case "newCollection":
         return "新建集合";
@@ -909,7 +970,8 @@ export const Sidebar = memo(function Sidebar(props: SidebarProps) {
     pending?.kind === "moveItem"
       ? collections.find((collection) => collection.id === pending.collectionId) ?? null
       : null;
-  const moveOptions = (() => {
+
+  const moveSelectOptions = useMemo<SelectOption[]>(() => {
     if (!pending || pending.kind !== "moveItem" || !moveCollection) {
       return [];
     }
@@ -920,100 +982,189 @@ export const Sidebar = memo(function Sidebar(props: SidebarProps) {
         excluded.add(id);
       }
     }
-    return flattenFolders(moveCollection).filter(({ folder }) => !excluded.has(folder.id));
-  })();
+    const opts: SelectOption[] = [{ value: "", label: "根目录" }];
+    for (const { folder, depth } of flattenFolders(moveCollection)) {
+      if (!excluded.has(folder.id)) {
+        opts.push({ value: folder.id, label: `${"　".repeat(depth)}${folder.name}` });
+      }
+    }
+    return opts;
+  }, [moveCollection, pending]);
+
+  const methodFilterOptions = useMemo<SelectOption<HttpMethod | "">[]>(
+    () => [
+      { value: "", label: "全部" },
+      ...HTTP_METHODS.map((method) => ({
+        value: method,
+        label: method,
+        className: `method-option-${method.toLowerCase()}`,
+      })),
+    ],
+    [],
+  );
+
+  const buildCollectionMenuEntries = (collection: Collection): PopoverMenuEntry[] => {
+    const entries: PopoverMenuEntry[] = [];
+    if (onRunCollection) {
+      entries.push({
+        id: "run-col",
+        label: "运行此集合",
+        icon: <Play size={13} strokeWidth={1.85} aria-hidden="true" />,
+        onSelect: () => onRunCollection(collection.id, null),
+      });
+    }
+    entries.push(
+      {
+        id: "new-req",
+        label: "新建请求",
+        ariaLabel: `在 ${collection.name} 新建请求`,
+        icon: <FilePlus2 size={13} strokeWidth={1.85} aria-hidden="true" />,
+        onSelect: () =>
+          startAction({
+            kind: "newRequest",
+            collectionId: collection.id,
+            parentFolderId: null,
+          }),
+      },
+      {
+        id: "new-folder",
+        label: "新建文件夹",
+        ariaLabel: `在 ${collection.name} 新建文件夹`,
+        icon: <FolderPlus size={13} strokeWidth={1.85} aria-hidden="true" />,
+        onSelect: () =>
+          startAction({
+            kind: "newFolder",
+            collectionId: collection.id,
+            parentFolderId: null,
+          }),
+      },
+      { type: "divider", id: "div-col" },
+      {
+        id: "rename-col",
+        label: "重命名",
+        ariaLabel: `重命名集合 ${collection.name}`,
+        icon: <Pencil size={13} strokeWidth={1.85} aria-hidden="true" />,
+        onSelect: () =>
+          startAction(
+            {
+              kind: "renameCollection",
+              collectionId: collection.id,
+              initial: collection.name,
+            },
+            collection.name,
+          ),
+      },
+      {
+        id: "delete-col",
+        label: "删除",
+        ariaLabel: `删除集合 ${collection.name}`,
+        icon: <Trash2 size={13} strokeWidth={1.85} aria-hidden="true" />,
+        danger: true,
+        onSelect: () => void onDeleteCollection(collection.id),
+      },
+    );
+    return entries;
+  };
+
+  const viewTitle =
+    activeTab === "collections" ? "集合" : activeTab === "history" ? "历史" : "环境";
+
+  const contextMenuEntries: PopoverMenuEntry[] = contextMenu
+    ? contextMenu.kind === "collection"
+      ? buildCollectionMenuEntries(contextMenu.collection)
+      : buildItemMenuEntries(
+          contextMenu.collection,
+          contextMenu.item,
+          contextMenu.folderPath,
+          (action, initial) => startAction(action, initial),
+          onDuplicateItem,
+          onDeleteItem,
+          onRunCollection,
+        )
+    : [];
 
   return (
-    <aside className="sidebar">
-      <div className="sidebar-tabs" role="tablist" aria-label="工作区导航">
-        {(
-          [
-            ["collections", "集合"],
-            ["history", "历史"],
-            ["environments", "环境"],
-          ] as [SidebarTab, string][]
-        ).map(([tab, label]) => (
+    <aside className="sidebar" data-testid="app-sidebar">
+      <div className="sidebar-header">
+        <span className="sidebar-header-title">{viewTitle}</span>
+        {activeTab === "collections" && (
+          <div className="sidebar-header-actions">
+            {collections.length > 0 && (
+              <>
+                <button
+                  type="button"
+                  className="icon-ghost-button"
+                  aria-label="全部展开"
+                  title="全部展开"
+                  onClick={expandAll}
+                >
+                  <ChevronsUpDown size={14} strokeWidth={1.8} aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  className="icon-ghost-button"
+                  aria-label="全部折叠"
+                  title="全部折叠"
+                  onClick={collapseAll}
+                >
+                  <ChevronsDownUp size={14} strokeWidth={1.8} aria-hidden="true" />
+                </button>
+              </>
+            )}
+            <button
+              type="button"
+              className="primary-button small sidebar-new-col-btn"
+              onClick={() => startAction({ kind: "newCollection" })}
+            >
+              <Plus size={13} strokeWidth={2} aria-hidden="true" />
+              新建集合
+            </button>
+          </div>
+        )}
+        {activeTab === "history" && (
           <button
-            key={tab}
             type="button"
-            role="tab"
-            aria-selected={activeTab === tab}
-            className={`sidebar-tab ${activeTab === tab ? "active" : ""}`}
-            onClick={() => {
-              updateSearch("");
-              setMethodFilter("");
-              setHistoryStatusFilter("all");
-              onTabChange(tab);
-            }}
+            className="secondary-button small danger-outline"
+            disabled={!history.length}
+            onClick={() => void onClearHistory()}
           >
-            {label}
+            清空历史
           </button>
-        ))}
+        )}
       </div>
 
       {activeTab !== "environments" && (
         <div className="sidebar-filter-bar">
-          <input
-            type="search"
-            className="sidebar-search"
-            aria-label={activeTab === "history" ? "搜索历史" : "搜索集合"}
-            placeholder={activeTab === "history" ? "搜索名称、URL、状态码" : "搜索名称、方法、URL"}
-            value={search}
-            onChange={(event) => updateSearch(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === "Escape") updateSearch("");
-            }}
-          />
+          <div className="sidebar-search-wrap">
+            <Search size={13} strokeWidth={1.8} className="sidebar-search-icon" aria-hidden="true" />
+            <input
+              type="search"
+              className="sidebar-search"
+              aria-label={activeTab === "history" ? "搜索历史" : "搜索集合"}
+              placeholder={activeTab === "history" ? "搜索名称、URL、状态码" : "搜索名称、方法、URL"}
+              value={search}
+              onChange={(event) => updateSearch(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Escape") updateSearch("");
+              }}
+            />
+          </div>
           {activeTab === "collections" && (
-            <select
-              className="sidebar-method-filter"
-              aria-label="按 HTTP 方法筛选"
+            <SelectMenu<HttpMethod | "">
+              ariaLabel="按 HTTP 方法筛选"
               value={methodFilter}
-              onChange={(event) => setMethodFilter(event.target.value as HttpMethod | "")}
-            >
-              <option value="">全部方法</option>
-              {HTTP_METHODS.map((method) => (
-                <option key={method} value={method}>
-                  {method}
-                </option>
-              ))}
-            </select>
+              options={methodFilterOptions}
+              size="sm"
+              align="right"
+              className="sidebar-method-filter"
+              onChange={setMethodFilter}
+            />
           )}
         </div>
       )}
 
       {activeTab === "collections" && (
         <div className="sidebar-content" role="tabpanel" aria-label="集合">
-          <div className="sidebar-toolbar">
-            <button
-              type="button"
-              className="primary-button small"
-              onClick={() => startAction({ kind: "newCollection" })}
-            >
-              新建集合
-            </button>
-            {collections.length > 0 && (
-              <div className="button-row">
-                <button
-                  type="button"
-                  className="secondary-button small"
-                  aria-label="全部展开"
-                  onClick={expandAll}
-                >
-                  全部展开
-                </button>
-                <button
-                  type="button"
-                  className="secondary-button small"
-                  aria-label="全部折叠"
-                  onClick={collapseAll}
-                >
-                  全部折叠
-                </button>
-              </div>
-            )}
-          </div>
-
           {pending && (
             <form
               className="inline-form"
@@ -1024,18 +1175,13 @@ export const Sidebar = memo(function Sidebar(props: SidebarProps) {
             >
               <label className="inline-form-label">{pendingLabel}</label>
               {pending.kind === "moveItem" ? (
-                <select
-                  aria-label="目标文件夹"
+                <SelectMenu
+                  ariaLabel="目标文件夹"
                   value={moveTarget}
-                  onChange={(event) => setMoveTarget(event.target.value)}
-                >
-                  <option value="">根目录</option>
-                  {moveOptions.map(({ folder, depth }) => (
-                    <option key={folder.id} value={folder.id}>
-                      {`${"　".repeat(depth)}${folder.name}`}
-                    </option>
-                  ))}
-                </select>
+                  options={moveSelectOptions}
+                  size="sm"
+                  onChange={setMoveTarget}
+                />
               ) : (
                 <input
                   autoFocus
@@ -1064,11 +1210,17 @@ export const Sidebar = memo(function Sidebar(props: SidebarProps) {
             </form>
           )}
 
-          {collections.length === 0 && <p className="muted">暂无集合，点击“新建集合”开始。</p>}
+          {collections.length === 0 && (
+            <div className="sidebar-empty">
+              <Layers size={22} strokeWidth={1.5} aria-hidden="true" />
+              <p className="muted">暂无集合，点击“新建集合”开始组织请求。</p>
+            </div>
+          )}
 
           {collections.length > 0 && matches?.size === 0 && (
-            <p className="muted">没有匹配的集合或请求</p>
+            <p className="muted sidebar-empty-note">没有匹配的集合或请求</p>
           )}
+
           <ul className="collection-tree">
             {collections.map((collection) => {
               if (matches && !matches.has(collection.id)) return null;
@@ -1103,84 +1255,53 @@ export const Sidebar = memo(function Sidebar(props: SidebarProps) {
                       aria-label={`${isCollapsed ? "展开" : "折叠"}集合 ${collection.name}`}
                       onClick={() => toggleCollapse(collection.id)}
                     >
-                      {isCollapsed ? "▸" : "▾"}
+                      {isCollapsed ? (
+                        <ChevronRight size={13} strokeWidth={2} aria-hidden="true" />
+                      ) : (
+                        <ChevronDown size={13} strokeWidth={2} aria-hidden="true" />
+                      )}
                     </button>
                     <button
                       type="button"
                       className="tree-label collection-label"
                       title={collection.name}
+                      aria-label={`集合 ${collection.name}`}
                       onClick={() => onSelectCollection(collection)}
                     >
-                      📦 <HighlightedLabel text={collection.name} term={term} />
+                      <Layers size={13} strokeWidth={1.85} className="tree-node-icon accent" aria-hidden="true" />
+                      <span className="tree-label-text">
+                        <HighlightedLabel text={collection.name} term={term} />
+                      </span>
                     </button>
-                    <RowActions name={collection.name}>
-                      {onRunCollection && (
-                        <button
-                          type="button"
-                          aria-label={`运行集合 ${collection.name}`}
-                          onClick={() => onRunCollection(collection.id, null)}
-                        >
-                          运行此集合
-                        </button>
-                      )}
+                    <span className="tree-hover-actions">
                       <button
                         type="button"
-                        aria-label={`在 ${collection.name} 新建请求`}
+                        className="tree-quick-add"
+                        aria-label={`快捷在 ${collection.name} 新建请求`}
                         title="新建请求"
-                        onClick={() =>
+                        onClick={(event) => {
+                          event.stopPropagation();
                           startAction({
                             kind: "newRequest",
                             collectionId: collection.id,
                             parentFolderId: null,
-                          })
-                        }
+                          });
+                        }}
                       >
-                        新建请求
+                        <Plus size={13} strokeWidth={2} aria-hidden="true" />
                       </button>
-                      <button
-                        type="button"
-                        aria-label={`在 ${collection.name} 新建文件夹`}
-                        title="新建文件夹"
-                        onClick={() =>
-                          startAction({
-                            kind: "newFolder",
-                            collectionId: collection.id,
-                            parentFolderId: null,
-                          })
-                        }
-                      >
-                        新建文件夹
-                      </button>
-                      <button
-                        type="button"
-                        className="link-button"
-                        aria-label={`重命名集合 ${collection.name}`}
-                        onClick={() =>
-                          startAction(
-                            {
-                              kind: "renameCollection",
-                              collectionId: collection.id,
-                              initial: collection.name,
-                            },
-                            collection.name,
-                          )
-                        }
-                      >
-                        重命名
-                      </button>
-                      <button
-                        type="button"
-                        className="link-button danger"
-                        aria-label={`删除集合 ${collection.name}`}
-                        onClick={() => void onDeleteCollection(collection.id)}
-                      >
-                        删除
-                      </button>
-                    </RowActions>
+                      <PopoverMenu
+                        ariaLabel={`更多操作 ${collection.name}`}
+                        menuLabel={`集合 ${collection.name} 操作`}
+                        triggerClassName="more-button"
+                        triggerContent={<MoreHorizontal size={13} strokeWidth={2} aria-hidden="true" />}
+                        entries={buildCollectionMenuEntries(collection)}
+                      />
+                    </span>
                   </div>
 
                   {!isCollapsed && (
-                    <ul className="tree-list collection-items">
+                    <ul className="tree-list tree-children collection-items" data-depth={0}>
                       {collection.items.map((item, idx) => (
                         <TreeRow
                           key={item.id}
@@ -1221,76 +1342,106 @@ export const Sidebar = memo(function Sidebar(props: SidebarProps) {
 
       {activeTab === "history" && (
         <div className="sidebar-content" role="tabpanel" aria-label="历史">
-          <div className="sidebar-toolbar">
-            <div className="history-status-filters" role="group" aria-label="按状态码筛选历史">
-              {(
-                [
-                  ["all", "全部"],
-                  ["2xx", "2xx"],
-                  ["3xx", "3xx"],
-                  ["4xx", "4xx"],
-                  ["5xx", "5xx"],
-                  ["failed", "失败"],
-                ] as [HistoryStatusFilter, string][]
-              ).map(([filterId, label]) => (
-                <button
-                  key={filterId}
-                  type="button"
-                  className={`filter-chip${historyStatusFilter === filterId ? " active" : ""}`}
-                  aria-pressed={historyStatusFilter === filterId}
-                  onClick={() => {
-                    setHistoryStatusFilter(filterId);
-                    setHistoryLimit(HISTORY_PAGE_SIZE);
-                  }}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-            <button
-              type="button"
-              className="secondary-button small danger-outline"
-              disabled={!history.length}
-              onClick={() => void onClearHistory()}
-            >
-              清空历史
-            </button>
-          </div>
-          {history.length === 0 && <p className="muted">暂无历史记录</p>}
-          {history.length > 0 && !visibleHistory.length && (
-            <p className="muted">没有匹配的历史记录</p>
-          )}
-          <ul className="history-list">
-            {visibleHistory.slice(0, historyLimit).map((entry) => (
-              <li key={entry.id}>
-                <button
-                  type="button"
-                  className="history-item"
-                  onClick={() => onOpenHistory(entry)}
-                >
-                  <span className={`method-tag method-${entry.request.method.toLowerCase()}`}>
-                    {entry.request.method}
-                  </span>
-                  <span className="history-path">{entry.request_path}</span>
-                  <span className="history-meta">
-                    {entry.status_code ? (
-                      <span className={`history-status-code ${statusCodeClass(entry.status_code)}`}>
-                        状态 {entry.status_code}
-                      </span>
-                    ) : (
-                      <span className="history-status-code status-5xx">未收到响应</span>
-                    )}
-                    {" · "}
-                    {formatTimestamp(entry.sent_at_ms)}
-                  </span>
-                </button>
-              </li>
+          <div className="history-status-filters" role="group" aria-label="按状态码筛选历史">
+            {(
+              [
+                ["all", "全部"],
+                ["2xx", "2xx"],
+                ["3xx", "3xx"],
+                ["4xx", "4xx"],
+                ["5xx", "5xx"],
+                ["failed", "失败"],
+              ] as [HistoryStatusFilter, string][]
+            ).map(([filterId, label]) => (
+              <button
+                key={filterId}
+                type="button"
+                className={`filter-chip${historyStatusFilter === filterId ? " active" : ""}`}
+                aria-pressed={historyStatusFilter === filterId}
+                onClick={() => {
+                  setHistoryStatusFilter(filterId);
+                  setHistoryLimit(HISTORY_PAGE_SIZE);
+                }}
+              >
+                {label}
+              </button>
             ))}
-          </ul>
+          </div>
+
+          {history.length === 0 && <p className="muted sidebar-empty-note">暂无历史记录</p>}
+          {history.length > 0 && !visibleHistory.length && (
+            <p className="muted sidebar-empty-note">没有匹配的历史记录</p>
+          )}
+
+          <div className="history-groups">
+            {groupedHistory.map((group) => (
+              <section
+                key={group.id}
+                className="history-group"
+                data-testid={`history-group-${group.id}`}
+                aria-label={group.label}
+              >
+                <h4 className="history-group-heading">
+                  <span>{group.label}</span>
+                  <span className="history-group-count">{group.entries.length}</span>
+                </h4>
+                <ul className="history-list">
+                  {group.entries.map((entry) => (
+                    <li key={entry.id} className="history-row">
+                      <button
+                        type="button"
+                        className="history-item"
+                        onClick={() => onOpenHistory(entry)}
+                      >
+                        <span className="history-item-top">
+                          <span className={`method-tag method-${entry.request.method.toLowerCase()}`}>
+                            {entry.request.method}
+                          </span>
+                          <span className="history-path" title={entry.request_path}>
+                            {entry.request_path}
+                          </span>
+                        </span>
+                        <span className="history-meta">
+                          {entry.status_code ? (
+                            <span
+                              className={`history-status-code ${statusCodeClass(entry.status_code)}`}
+                            >
+                              状态 {entry.status_code}
+                            </span>
+                          ) : (
+                            <span className="history-status-code status-5xx">未收到响应</span>
+                          )}
+                          {entry.duration_ms != null && (
+                            <span className="history-duration">{entry.duration_ms}ms</span>
+                          )}
+                          <span className="history-time">{formatTimestamp(entry.sent_at_ms)}</span>
+                        </span>
+                      </button>
+                      {onSaveHistoryAsRequest && (
+                        <button
+                          type="button"
+                          className="history-save-btn"
+                          aria-label="保存为集合请求"
+                          title="保存为集合请求"
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            onSaveHistoryAsRequest(entry);
+                          }}
+                        >
+                          <BookmarkPlus size={13} strokeWidth={1.85} aria-hidden="true" />
+                        </button>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              </section>
+            ))}
+          </div>
+
           {visibleHistory.length > historyLimit && (
             <button
               type="button"
-              className="secondary-button small"
+              className="secondary-button small history-load-more"
               onClick={() => setHistoryLimit((limit) => limit + HISTORY_PAGE_SIZE)}
             >
               显示更多（剩余 {visibleHistory.length - historyLimit} 条）
@@ -1314,193 +1465,23 @@ export const Sidebar = memo(function Sidebar(props: SidebarProps) {
       />
 
       {contextMenu && (
-        <div
-          ref={contextMenuRef}
-          className="tree-context-menu"
-          role="menu"
-          aria-label={
+        <PopoverMenuSurface
+          ariaLabel={
             contextMenu.kind === "collection"
               ? "集合操作"
               : contextMenu.item.type === "folder"
                 ? "文件夹操作"
                 : "请求操作"
           }
+          entries={contextMenuEntries}
+          onClose={() => setContextMenu(null)}
+          className="tree-context-menu"
           style={{
-            left: `${Math.max(8, Math.min(contextMenu.x, (typeof window !== "undefined" ? window.innerWidth : 1024) - 180))}px`,
-            top: `${Math.max(8, Math.min(contextMenu.y, (typeof window !== "undefined" ? window.innerHeight : 768) - 240))}px`,
+            position: "fixed",
+            left: `${Math.max(8, Math.min(contextMenu.x, (typeof window !== "undefined" ? window.innerWidth : 1024) - 190))}px`,
+            top: `${Math.max(8, Math.min(contextMenu.y, (typeof window !== "undefined" ? window.innerHeight : 768) - 250))}px`,
           }}
-        >
-          {contextMenu.kind === "collection" && (
-            <>
-              {onRunCollection && (
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    onRunCollection(contextMenu.collection.id, null);
-                    setContextMenu(null);
-                  }}
-                >
-                  运行此集合
-                </button>
-              )}
-              <button
-                type="button"
-                role="menuitem"
-                onClick={() =>
-                  startAction({
-                    kind: "newRequest",
-                    collectionId: contextMenu.collection.id,
-                    parentFolderId: null,
-                  })
-                }
-              >
-                新建请求
-              </button>
-              <button
-                type="button"
-                role="menuitem"
-                onClick={() =>
-                  startAction({
-                    kind: "newFolder",
-                    collectionId: contextMenu.collection.id,
-                    parentFolderId: null,
-                  })
-                }
-              >
-                新建文件夹
-              </button>
-              <button
-                type="button"
-                role="menuitem"
-                onClick={() =>
-                  startAction(
-                    {
-                      kind: "renameCollection",
-                      collectionId: contextMenu.collection.id,
-                      initial: contextMenu.collection.name,
-                    },
-                    contextMenu.collection.name,
-                  )
-                }
-              >
-                重命名
-              </button>
-              <button
-                type="button"
-                role="menuitem"
-                className="danger"
-                onClick={() => {
-                  const id = contextMenu.collection.id;
-                  setContextMenu(null);
-                  void onDeleteCollection(id);
-                }}
-              >
-                删除
-              </button>
-            </>
-          )}
-
-          {contextMenu.kind === "item" && (
-            <>
-              {contextMenu.item.type === "folder" && onRunCollection && (
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    onRunCollection(contextMenu.collection.id, contextMenu.folderPath);
-                    setContextMenu(null);
-                  }}
-                >
-                  运行此文件夹
-                </button>
-              )}
-              {contextMenu.item.type === "folder" && (
-                <>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    onClick={() =>
-                      startAction({
-                        kind: "newRequest",
-                        collectionId: contextMenu.collection.id,
-                        parentFolderId: contextMenu.item.id,
-                      })
-                    }
-                  >
-                    新建请求
-                  </button>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    onClick={() =>
-                      startAction({
-                        kind: "newFolder",
-                        collectionId: contextMenu.collection.id,
-                        parentFolderId: contextMenu.item.id,
-                      })
-                    }
-                  >
-                    新建文件夹
-                  </button>
-                </>
-              )}
-              <button
-                type="button"
-                role="menuitem"
-                onClick={() => {
-                  const { collection, item } = contextMenu;
-                  setContextMenu(null);
-                  void onDuplicateItem(collection.id, item.id);
-                }}
-              >
-                复制
-              </button>
-              <button
-                type="button"
-                role="menuitem"
-                onClick={() =>
-                  startAction(
-                    {
-                      kind: "renameItem",
-                      collectionId: contextMenu.collection.id,
-                      item: contextMenu.item,
-                      initial: contextMenu.item.name,
-                    },
-                    contextMenu.item.name,
-                  )
-                }
-              >
-                重命名
-              </button>
-              <button
-                type="button"
-                role="menuitem"
-                onClick={() =>
-                  startAction({
-                    kind: "moveItem",
-                    collectionId: contextMenu.collection.id,
-                    item: contextMenu.item,
-                  })
-                }
-              >
-                移动
-              </button>
-              <button
-                type="button"
-                role="menuitem"
-                className="danger"
-                onClick={() => {
-                  const { collection, item } = contextMenu;
-                  setContextMenu(null);
-                  void onDeleteItem(collection.id, item);
-                }}
-              >
-                删除
-              </button>
-            </>
-          )}
-        </div>
+        />
       )}
     </aside>
   );

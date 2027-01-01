@@ -1,0 +1,398 @@
+/* ==========================================================================
+   Kitepost Themes — 5 Curated Linear/Yaak Presets
+   porcelain (light), obsidian (dark), nord, tokyo_night, catppuccin
+   ========================================================================== */
+
+/* 1. Porcelain — Clean Crisp Light (default) */
+:root,
+:root[data-theme="light"],
+:root[data-theme-preset="porcelain"] {
+  --bg-canvas: #f6f7f9;
+  --bg-surface: #ffffff;
+  --bg-elevated: #ffffff;
+  --bg-subtle: #f1f3f7;
+  --bg-input: #ffffff;
+  --bg-hover: rgba(15, 23, 42, 0.05);
+  --bg-active: rgba(79, 70, 229, 0.08);
+  --bg-rail: #eef0f5;
+  --bg-code: #f8fafc;
+
+  --border: rgba(15, 23, 42, 0.1);
+  --border-subtle: rgba(15, 23, 42, 0.06);
+  --border-strong: rgba(15, 23, 42, 0.18);
+  --border-code: rgba(15, 23, 42, 0.09);
+
+  --text-primary: #0f172a;
+  --text-secondary: #475569;
+  --text-muted: #64748b;
+  --text-inverse: #ffffff;
+  --text-code: #1e293b;
+
+  --accent: #4f46e5;
+  --accent-hover: #4338ca;
+  --accent-soft: rgba(79, 70, 229, 0.09);
+  --accent-soft-strong: #818cf8;
+  --accent-border: rgba(79, 70, 229, 0.28);
+  --focus-ring: rgba(79, 70, 229, 0.16);
+  --focus-ring-solid: #4f46e5;
+
+  --ok: #15803d;
+  --success: #16a34a;
+  --ok-bg: rgba(22, 163, 74, 0.1);
+  --ok-border: rgba(22, 163, 74, 0.26);
+
+  --redirect: #0369a1;
+  --redirect-bg: rgba(2, 132, 199, 0.1);
+  --redirect-border: rgba(2, 132, 199, 0.26);
+
+  --warn: #b45309;
+  --warn-bg: rgba(217, 119, 6, 0.11);
+  --warn-border: rgba(217, 119, 6, 0.28);
+
+  --danger: #dc2626;
+  --danger-bg: rgba(220, 38, 38, 0.09);
+  --danger-border: rgba(220, 38, 38, 0.25);
+
+  --info: #1d4ed8;
+  --info-bg: rgba(37, 99, 235, 0.09);
+  --info-border: rgba(37, 99, 235, 0.24);
+
+  --neutral-bg: rgba(15, 23, 42, 0.06);
+  --neutral-fg: #475569;
+
+  --method-get-bg: rgba(16, 185, 129, 0.13);
+  --method-get-fg: #047857;
+  --method-post-bg: rgba(245, 158, 11, 0.15);
+  --method-post-fg: #b45309;
+  --method-put-bg: rgba(59, 130, 246, 0.14);
+  --method-put-fg: #1d4ed8;
+  --method-patch-bg: rgba(139, 92, 246, 0.14);
+  --method-patch-fg: #6d28d9;
+  --method-delete-bg: rgba(239, 68, 68, 0.13);
+  --method-delete-fg: #b91c1c;
+  --method-head-bg: rgba(6, 182, 212, 0.14);
+  --method-head-fg: #0e7490;
+  --method-options-bg: rgba(100, 116, 139, 0.14);
+  --method-options-fg: #475569;
+
+  --var-resolved-bg: rgba(79, 70, 229, 0.1);
+  --var-resolved-fg: #4338ca;
+  --var-secret-bg: rgba(147, 51, 234, 0.11);
+  --var-secret-fg: #7e22ce;
+  --var-missing-bg: rgba(220, 38, 38, 0.1);
+  --var-missing-fg: #dc2626;
+  --var-dynamic-bg: rgba(6, 182, 212, 0.12);
+  --var-dynamic-fg: #0e7490;
+
+  --search-match-bg: #fde68a;
+  --search-match-fg: #111827;
+
+  --scrollbar-thumb: rgba(15, 23, 42, 0.16);
+  --scrollbar-thumb-hover: rgba(15, 23, 42, 0.28);
+  --backdrop: rgba(15, 23, 42, 0.36);
+
+  --shadow-xs: 0 1px 2px rgba(15, 23, 42, 0.05);
+  --shadow-sm: 0 2px 6px rgba(15, 23, 42, 0.06);
+  --shadow-md: 0 8px 24px rgba(15, 23, 42, 0.11), 0 1px 2px rgba(15, 23, 42, 0.05);
+  --shadow-lg: 0 20px 50px rgba(15, 23, 42, 0.16), 0 2px 6px rgba(15, 23, 42, 0.06);
+
+  /* CodeMirror syntax tokens */
+  --cm-bg: #ffffff;
+  --cm-gutter-bg: #f8fafc;
+  --cm-gutter-fg: #94a3b8;
+  --cm-active-line: rgba(79, 70, 229, 0.045);
+  --cm-selection: rgba(79, 70, 229, 0.16);
+  --cm-syntax-keyword: #7c3aed;
+  --cm-syntax-string: #059669;
+  --cm-syntax-number: #d97706;
+  --cm-syntax-property: #1d4ed8;
+  --cm-syntax-comment: #94a3b8;
+  --cm-syntax-atom: #c026d3;
+  --cm-syntax-tag: #dc2626;
+  --cm-syntax-attr: #b45309;
+  --cm-syntax-operator: #64748b;
+  --cm-syntax-variable: #0f172a;
+}
+
+/* 2. Obsidian — Linear / Yaak Refined Deep Dark */
+:root[data-theme="dark"],
+:root[data-theme-preset="obsidian"] {
+  --bg-canvas: #0c0e12;
+  --bg-surface: #12151c;
+  --bg-elevated: #181c26;
+  --bg-subtle: #161a23;
+  --bg-input: #0f1218;
+  --bg-hover: rgba(255, 255, 255, 0.055);
+  --bg-active: rgba(129, 140, 248, 0.13);
+  --bg-rail: #090b0f;
+  --bg-code: #0e1117;
+
+  --border: rgba(255, 255, 255, 0.085);
+  --border-subtle: rgba(255, 255, 255, 0.05);
+  --border-strong: rgba(255, 255, 255, 0.15);
+  --border-code: rgba(255, 255, 255, 0.08);
+
+  --text-primary: #eceff4;
+  --text-secondary: #a1a9b8;
+  --text-muted: #6e7687;
+  --text-inverse: #ffffff;
+  --text-code: #e2e8f0;
+
+  --accent: #6366f1;
+  --accent-hover: #7577f5;
+  --accent-soft: rgba(99, 102, 241, 0.16);
+  --accent-soft-strong: #818cf8;
+  --accent-border: rgba(129, 140, 248, 0.36);
+  --focus-ring: rgba(99, 102, 241, 0.28);
+  --focus-ring-solid: #818cf8;
+
+  --ok: #4ade80;
+  --success: #22c55e;
+  --ok-bg: rgba(34, 197, 94, 0.14);
+  --ok-border: rgba(74, 222, 128, 0.28);
+
+  --redirect: #38bdf8;
+  --redirect-bg: rgba(56, 189, 248, 0.14);
+  --redirect-border: rgba(56, 189, 248, 0.28);
+
+  --warn: #fbbf24;
+  --warn-bg: rgba(245, 158, 11, 0.14);
+  --warn-border: rgba(251, 191, 36, 0.3);
+
+  --danger: #f87171;
+  --danger-bg: rgba(239, 68, 68, 0.15);
+  --danger-border: rgba(248, 113, 113, 0.3);
+
+  --info: #60a5fa;
+  --info-bg: rgba(59, 130, 246, 0.14);
+  --info-border: rgba(96, 165, 250, 0.3);
+
+  --neutral-bg: rgba(255, 255, 255, 0.07);
+  --neutral-fg: #a1a9b8;
+
+  --method-get-bg: rgba(34, 197, 94, 0.15);
+  --method-get-fg: #4ade80;
+  --method-post-bg: rgba(245, 158, 11, 0.17);
+  --method-post-fg: #fbbf24;
+  --method-put-bg: rgba(59, 130, 246, 0.17);
+  --method-put-fg: #60a5fa;
+  --method-patch-bg: rgba(168, 85, 247, 0.18);
+  --method-patch-fg: #c084fc;
+  --method-delete-bg: rgba(239, 68, 68, 0.16);
+  --method-delete-fg: #f87171;
+  --method-head-bg: rgba(6, 182, 212, 0.16);
+  --method-head-fg: #22d3ee;
+  --method-options-bg: rgba(148, 163, 184, 0.16);
+  --method-options-fg: #cbd5e1;
+
+  --var-resolved-bg: rgba(99, 102, 241, 0.2);
+  --var-resolved-fg: #a5b4fc;
+  --var-secret-bg: rgba(168, 85, 247, 0.22);
+  --var-secret-fg: #d8b4fe;
+  --var-missing-bg: rgba(239, 68, 68, 0.18);
+  --var-missing-fg: #fca5a5;
+  --var-dynamic-bg: rgba(6, 182, 212, 0.18);
+  --var-dynamic-fg: #67e8f9;
+
+  --search-match-bg: rgba(250, 204, 21, 0.34);
+  --search-match-fg: #fef9c3;
+
+  --scrollbar-thumb: rgba(255, 255, 255, 0.13);
+  --scrollbar-thumb-hover: rgba(255, 255, 255, 0.24);
+  --backdrop: rgba(0, 0, 0, 0.62);
+
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.3);
+  --shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.34);
+  --shadow-md: 0 10px 30px rgba(0, 0, 0, 0.45), 0 0 0 1px rgba(255, 255, 255, 0.04);
+  --shadow-lg: 0 24px 60px rgba(0, 0, 0, 0.62), 0 0 0 1px rgba(255, 255, 255, 0.06);
+
+  --cm-bg: #0f1218;
+  --cm-gutter-bg: #0c0e13;
+  --cm-gutter-fg: #545c6e;
+  --cm-active-line: rgba(255, 255, 255, 0.035);
+  --cm-selection: rgba(99, 102, 241, 0.28);
+  --cm-syntax-keyword: #c084fc;
+  --cm-syntax-string: #4ade80;
+  --cm-syntax-number: #fbbf24;
+  --cm-syntax-property: #7dd3fc;
+  --cm-syntax-comment: #64748b;
+  --cm-syntax-atom: #f472b6;
+  --cm-syntax-tag: #f87171;
+  --cm-syntax-attr: #fbbf24;
+  --cm-syntax-operator: #94a3b8;
+  --cm-syntax-variable: #e2e8f0;
+}
+
+/* 3. Nord — Arctic Calm Low-Glare Dark */
+:root[data-theme-preset="nord"] {
+  --bg-canvas: #242933;
+  --bg-surface: #2e3440;
+  --bg-elevated: #363e4d;
+  --bg-subtle: #2a303c;
+  --bg-input: #252b36;
+  --bg-hover: rgba(216, 222, 233, 0.07);
+  --bg-active: rgba(136, 192, 208, 0.14);
+  --bg-rail: #1f242d;
+  --bg-code: #252a34;
+
+  --border: rgba(216, 222, 233, 0.11);
+  --border-subtle: rgba(216, 222, 233, 0.06);
+  --border-strong: rgba(216, 222, 233, 0.2);
+  --border-code: rgba(216, 222, 233, 0.1);
+
+  --text-primary: #eceff4;
+  --text-secondary: #c2cad8;
+  --text-muted: #8490a6;
+  --text-inverse: #1f242d;
+  --text-code: #e5e9f0;
+
+  --accent: #88c0d0;
+  --accent-hover: #9cd0df;
+  --accent-soft: rgba(136, 192, 208, 0.16);
+  --accent-soft-strong: #81a1c1;
+  --accent-border: rgba(136, 192, 208, 0.38);
+  --focus-ring: rgba(136, 192, 208, 0.25);
+  --focus-ring-solid: #88c0d0;
+
+  --ok: #a3be8c;
+  --success: #a3be8c;
+  --ok-bg: rgba(163, 190, 140, 0.16);
+  --ok-border: rgba(163, 190, 140, 0.32);
+
+  --warn: #ebcb8b;
+  --warn-bg: rgba(235, 203, 139, 0.16);
+  --warn-border: rgba(235, 203, 139, 0.32);
+
+  --danger: #bf616a;
+  --danger-bg: rgba(191, 97, 106, 0.2);
+  --danger-border: rgba(191, 97, 106, 0.38);
+
+  --cm-bg: #252b36;
+  --cm-gutter-bg: #222731;
+  --cm-gutter-fg: #6b768c;
+  --cm-selection: rgba(136, 192, 208, 0.25);
+  --cm-syntax-keyword: #81a1c1;
+  --cm-syntax-string: #a3be8c;
+  --cm-syntax-number: #b48ead;
+  --cm-syntax-property: #88c0d0;
+  --cm-syntax-comment: #6e7b91;
+  --cm-syntax-atom: #d08770;
+  --cm-syntax-tag: #81a1c1;
+  --cm-syntax-attr: #ebcb8b;
+}
+
+/* 4. Tokyo Night — High-Contrast Indigo Neon Dark */
+:root[data-theme-preset="tokyo_night"] {
+  --bg-canvas: #16161e;
+  --bg-surface: #1a1b26;
+  --bg-elevated: #222436;
+  --bg-subtle: #1e2030;
+  --bg-input: #151620;
+  --bg-hover: rgba(169, 177, 214, 0.08);
+  --bg-active: rgba(122, 162, 247, 0.15);
+  --bg-rail: #12131a;
+  --bg-code: #14151e;
+
+  --border: rgba(169, 177, 214, 0.11);
+  --border-subtle: rgba(169, 177, 214, 0.06);
+  --border-strong: rgba(169, 177, 214, 0.2);
+  --border-code: rgba(169, 177, 214, 0.1);
+
+  --text-primary: #c0caf5;
+  --text-secondary: #9aa5ce;
+  --text-muted: #5f688a;
+  --text-inverse: #151620;
+  --text-code: #c0caf5;
+
+  --accent: #7aa2f7;
+  --accent-hover: #8db0f8;
+  --accent-soft: rgba(122, 162, 247, 0.16);
+  --accent-soft-strong: #bb9af7;
+  --accent-border: rgba(122, 162, 247, 0.36);
+  --focus-ring: rgba(122, 162, 247, 0.25);
+  --focus-ring-solid: #7aa2f7;
+
+  --ok: #9ece6a;
+  --success: #9ece6a;
+  --ok-bg: rgba(158, 206, 106, 0.15);
+  --ok-border: rgba(158, 206, 106, 0.32);
+
+  --warn: #e0af68;
+  --warn-bg: rgba(224, 175, 104, 0.15);
+  --warn-border: rgba(224, 175, 104, 0.32);
+
+  --danger: #f7768e;
+  --danger-bg: rgba(247, 118, 142, 0.16);
+  --danger-border: rgba(247, 118, 142, 0.34);
+
+  --cm-bg: #151620;
+  --cm-gutter-bg: #12131b;
+  --cm-gutter-fg: #545c7e;
+  --cm-selection: rgba(122, 162, 247, 0.26);
+  --cm-syntax-keyword: #bb9af7;
+  --cm-syntax-string: #9ece6a;
+  --cm-syntax-number: #ff9e64;
+  --cm-syntax-property: #7dcfff;
+  --cm-syntax-comment: #565f89;
+  --cm-syntax-atom: #f7768e;
+  --cm-syntax-tag: #f7768e;
+  --cm-syntax-attr: #e0af68;
+}
+
+/* 5. Catppuccin Mocha — Soft Warm Mauve Dark */
+:root[data-theme-preset="catppuccin"] {
+  --bg-canvas: #181825;
+  --bg-surface: #1e1e2e;
+  --bg-elevated: #26263a;
+  --bg-subtle: #232334;
+  --bg-input: #171724;
+  --bg-hover: rgba(205, 214, 244, 0.07);
+  --bg-active: rgba(203, 166, 247, 0.15);
+  --bg-rail: #13131e;
+  --bg-code: #161622;
+
+  --border: rgba(205, 214, 244, 0.1);
+  --border-subtle: rgba(205, 214, 244, 0.055);
+  --border-strong: rgba(205, 214, 244, 0.18);
+  --border-code: rgba(205, 214, 244, 0.09);
+
+  --text-primary: #cdd6f4;
+  --text-secondary: #a6adc8;
+  --text-muted: #6c7086;
+  --text-inverse: #181825;
+  --text-code: #cdd6f4;
+
+  --accent: #cba6f7;
+  --accent-hover: #d7b8fa;
+  --accent-soft: rgba(203, 166, 247, 0.16);
+  --accent-soft-strong: #89b4fa;
+  --accent-border: rgba(203, 166, 247, 0.36);
+  --focus-ring: rgba(203, 166, 247, 0.25);
+  --focus-ring-solid: #cba6f7;
+
+  --ok: #a6e3a1;
+  --success: #a6e3a1;
+  --ok-bg: rgba(166, 227, 161, 0.15);
+  --ok-border: rgba(166, 227, 161, 0.3);
+
+  --warn: #f9e2af;
+  --warn-bg: rgba(249, 226, 175, 0.15);
+  --warn-border: rgba(249, 226, 175, 0.3);
+
+  --danger: #f38ba8;
+  --danger-bg: rgba(243, 139, 168, 0.16);
+  --danger-border: rgba(243, 139, 168, 0.32);
+
+  --cm-bg: #171724;
+  --cm-gutter-bg: #141420;
+  --cm-gutter-fg: #585b70;
+  --cm-selection: rgba(203, 166, 247, 0.24);
+  --cm-syntax-keyword: #cba6f7;
+  --cm-syntax-string: #a6e3a1;
+  --cm-syntax-number: #fab387;
+  --cm-syntax-property: #89b4fa;
+  --cm-syntax-comment: #6c7086;
+  --cm-syntax-atom: #f5c2e7;
+  --cm-syntax-tag: #f38ba8;
+  --cm-syntax-attr: #f9e2af;
+}

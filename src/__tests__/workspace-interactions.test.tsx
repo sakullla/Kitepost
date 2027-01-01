@@ -121,13 +121,14 @@ describe("集合、历史、环境与鉴权交互", () => {
     fireEvent.click(screen.getByRole("button", { name: "隐藏变量值 2" }));
     expect(screen.queryByDisplayValue("dev-secret-value")).not.toBeInTheDocument();
 
-    const envSelect = screen.getByLabelText("环境切换器") as HTMLSelectElement;
-    expect(envSelect.value).toBe(dev.id);
-    fireEvent.change(envSelect, { target: { value: prod.id } });
+    const envSelect = screen.getByRole("combobox", { name: "环境切换器" });
+    expect(envSelect).toHaveAttribute("data-value", dev.id);
+    fireEvent.click(envSelect);
+    fireEvent.click(screen.getByRole("option", { name: "生产" }));
     await waitFor(() => {
       expect(backend.callsFor("setActiveEnvironment")[0]?.args[0]).toBe(prod.id);
     });
-    expect((screen.getByLabelText("环境切换器") as HTMLSelectElement).value).toBe(prod.id);
+    expect(screen.getByRole("combobox", { name: "环境切换器" })).toHaveAttribute("data-value", prod.id);
 
     fireEvent.click(screen.getByRole("tab", { name: /查询用户/ }));
     fireEvent.click(screen.getByRole("button", { name: "发送" }));
@@ -198,28 +199,28 @@ describe("集合、历史、环境与鉴权交互", () => {
     fireEvent.click(screen.getByRole("button", { name: "新建集合" }));
     fireEvent.change(screen.getByLabelText("名称输入"), { target: { value: "我的集合" } });
     fireEvent.click(screen.getByRole("button", { name: "确定" }));
-    expect(await screen.findByRole("button", { name: /📦 我的集合/ })).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "集合 我的集合" })).toBeInTheDocument();
 
     // Save collection via container editor
-    fireEvent.click(screen.getByRole("button", { name: /📦 我的集合/ }));
+    fireEvent.click(screen.getByRole("button", { name: "集合 我的集合" }));
     expect(screen.getByLabelText("集合设置")).toBeInTheDocument();
     fireEvent.change(screen.getByLabelText("容器名称"), { target: { value: "集合改名" } });
     fireEvent.click(screen.getByRole("button", { name: "保存集合" }));
     expect(
-      await screen.findByRole("button", { name: /📦 集合改名/ }),
+      await screen.findByRole("button", { name: "集合 集合改名" }),
     ).toBeInTheDocument();
     expect(backend.collections[0].name).toBe("集合改名");
 
     // New folder
     fireEvent.click(screen.getByRole("button", { name: "更多操作 集合改名" }));
-    fireEvent.click(screen.getByRole("button", { name: "在 集合改名 新建文件夹" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "在 集合改名 新建文件夹" }));
     fireEvent.change(screen.getByLabelText("名称输入"), { target: { value: "文件夹A" } });
     fireEvent.click(screen.getByRole("button", { name: "确定" }));
-    expect(await screen.findByText(/📁 文件夹A/)).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "文件夹 文件夹A" })).toBeInTheDocument();
 
     // New request + save
     fireEvent.click(screen.getByRole("button", { name: "更多操作 集合改名" }));
-    fireEvent.click(screen.getByRole("button", { name: "在 集合改名 新建请求" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "在 集合改名 新建请求" }));
     fireEvent.change(screen.getByLabelText("名称输入"), { target: { value: "请求1" } });
     fireEvent.click(screen.getByRole("button", { name: "确定" }));
     expect(await screen.findByLabelText("请求名称")).toHaveValue("请求1");
@@ -232,7 +233,7 @@ describe("集合、历史、环境与鉴权交互", () => {
 
     // Duplicate
     fireEvent.click(screen.getByRole("button", { name: "更多操作 请求已改名" }));
-    fireEvent.click(screen.getByRole("button", { name: "复制 请求已改名" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "复制 请求已改名" }));
     expect(
       await screen.findByRole("button", { name: /^GET\s+请求已改名 副本$/ }),
     ).toBeInTheDocument();
@@ -240,13 +241,9 @@ describe("集合、历史、环境与鉴权交互", () => {
 
     // Move request into folder
     fireEvent.click(screen.getByRole("button", { name: "更多操作 请求已改名" }));
-    fireEvent.click(screen.getByRole("button", { name: "移动 请求已改名" }));
-    const folderSelect = screen.getByLabelText("目标文件夹") as HTMLSelectElement;
-    const folderOption = Array.from(folderSelect.options).find((option) =>
-      option.textContent?.includes("文件夹A"),
-    );
-    expect(folderOption).toBeTruthy();
-    fireEvent.change(folderSelect, { target: { value: folderOption?.value ?? "" } });
+    fireEvent.click(screen.getByRole("menuitem", { name: "移动 请求已改名" }));
+    fireEvent.click(screen.getByRole("combobox", { name: "目标文件夹" }));
+    fireEvent.click(screen.getByRole("option", { name: /文件夹A/ }));
     fireEvent.click(screen.getByRole("button", { name: "确定" }));
     await waitFor(() => {
       expect(backend.callsFor("moveItem")).toHaveLength(1);
@@ -258,14 +255,14 @@ describe("集合、历史、环境与鉴权交互", () => {
 
     // Rename folder from tree
     fireEvent.click(screen.getByRole("button", { name: "更多操作 文件夹A" }));
-    fireEvent.click(screen.getByRole("button", { name: "重命名 文件夹A" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "重命名 文件夹A" }));
     fireEvent.change(screen.getByLabelText("名称输入"), { target: { value: "文件夹B" } });
     fireEvent.click(screen.getByRole("button", { name: "确定" }));
-    expect(await screen.findByText(/📁 文件夹B/)).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "文件夹 文件夹B" })).toBeInTheDocument();
 
     // Delete duplicated request
     fireEvent.click(screen.getByRole("button", { name: "更多操作 请求已改名 副本" }));
-    fireEvent.click(screen.getByRole("button", { name: "删除 请求已改名 副本" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "删除 请求已改名 副本" }));
     fireEvent.click(screen.getByRole("button", { name: "确认删除" }));
     await waitFor(() => {
       expect(
@@ -275,7 +272,7 @@ describe("集合、历史、环境与鉴权交互", () => {
 
     // Delete folder
     fireEvent.click(screen.getByRole("button", { name: "更多操作 文件夹B" }));
-    fireEvent.click(screen.getByRole("button", { name: "删除 文件夹B" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "删除 文件夹B" }));
     fireEvent.click(screen.getByRole("button", { name: "确认删除" }));
     await waitFor(() => {
       expect(backend.collections[0].items.some((item) => item.type === "folder")).toBe(false);
@@ -283,7 +280,7 @@ describe("集合、历史、环境与鉴权交互", () => {
 
     // Delete collection
     fireEvent.click(screen.getByRole("button", { name: "更多操作 集合改名" }));
-    fireEvent.click(screen.getByRole("button", { name: "删除集合 集合改名" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "删除集合 集合改名" }));
     fireEvent.click(screen.getByRole("button", { name: "确认删除" }));
     await waitFor(() => {
       expect(backend.collections).toHaveLength(0);

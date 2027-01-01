@@ -2,6 +2,7 @@ import { useState } from "react";
 
 import type { Environment } from "../types";
 import { VariablesEditor } from "./KeyValueEditor";
+import { Check, Copy, Globe, Save, Search, Trash2 } from "./ui/Icons";
 
 export interface EnvironmentWorkspaceProps {
   environment: Environment;
@@ -36,6 +37,7 @@ export function EnvironmentWorkspace({
     <section className="container-editor env-workspace" aria-label="环境设置">
       <div className="editor-header">
         <div className="env-workspace-title">
+          <Globe size={17} strokeWidth={1.8} className="header-accent-icon" aria-hidden="true" />
           <h2>环境管理</h2>
           {isActive && <span className="badge ok">当前活动环境</span>}
           {dirty && <span className="dirty-pill">未保存修改</span>}
@@ -48,6 +50,7 @@ export function EnvironmentWorkspace({
               disabled={saving}
               onClick={() => void onSetActive()}
             >
+              <Check size={14} strokeWidth={1.9} aria-hidden="true" />
               设为当前环境
             </button>
           )}
@@ -57,6 +60,7 @@ export function EnvironmentWorkspace({
             disabled={saving}
             onClick={() => void onDuplicate()}
           >
+            <Copy size={14} strokeWidth={1.8} aria-hidden="true" />
             复制环境
           </button>
           <button
@@ -66,6 +70,7 @@ export function EnvironmentWorkspace({
             title="Ctrl / ⌘ + S"
             onClick={() => void onSave()}
           >
+            <Save size={14} strokeWidth={1.85} aria-hidden="true" />
             保存环境
           </button>
           <button
@@ -74,6 +79,7 @@ export function EnvironmentWorkspace({
             disabled={saving}
             onClick={() => void onDelete()}
           >
+            <Trash2 size={14} strokeWidth={1.8} aria-hidden="true" />
             删除环境
           </button>
         </div>
@@ -92,16 +98,19 @@ export function EnvironmentWorkspace({
 
         <label className="field env-search-field">
           <span>筛选变量</span>
-          <input
-            type="search"
-            aria-label="搜索环境变量"
-            value={filterQuery}
-            placeholder="按变量名或非敏感值筛选…"
-            onChange={(event) => setFilterQuery(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === "Escape") setFilterQuery("");
-            }}
-          />
+          <div className="input-with-icon">
+            <Search size={13} strokeWidth={1.8} className="input-leading-icon" aria-hidden="true" />
+            <input
+              type="search"
+              aria-label="搜索环境变量"
+              value={filterQuery}
+              placeholder="按变量名或非敏感值筛选…"
+              onChange={(event) => setFilterQuery(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Escape") setFilterQuery("");
+              }}
+            />
+          </div>
         </label>
       </div>
 

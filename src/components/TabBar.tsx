@@ -1,17 +1,46 @@
-import { useEffect, useRef, useState, type KeyboardEvent, type MouseEvent } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type DragEvent,
+  type KeyboardEvent,
+  type MouseEvent,
+} from "react";
 
-import { formatShortcut, isImeComposing } from "../hooks/useShortcuts";
-import { getTabTitle, type CloseTabScope, type WorkbenchTab } from "../state/workbench";
-import type { SplitDirection } from "../types";
+import { formatShortcut } from "../hooks/useShortcuts";
+import {
+  getTabTitle,
+  getTabTooltip,
+  type CloseTabScope,
+  type WorkbenchTab,
+} from "../state/workbench";
+import type { Collection, SplitDirection } from "../types";
+import {
+  Columns2,
+  Copy,
+  Folder,
+  Globe,
+  Layers,
+  Pin,
+  PinOff,
+  Plus,
+  Rows2,
+  X,
+} from "./ui/Icons";
+import { PopoverMenuSurface, type PopoverMenuEntry } from "./ui/PopoverMenu";
 
 interface TabBarProps {
   tabs: WorkbenchTab[];
+  collections: Collection[];
   activeTabId: string | null;
   splitDirection: SplitDirection;
   showSplitToggle: boolean;
   onActivate: (tabId: string) => void;
   onNewRequest: () => void;
   onRequestClose: (scope: CloseTabScope, tabId?: string) => void;
+  onTogglePin: (tabId: string) => void;
+  onDuplicateTab: (tabId: string) => void;
+  onReorderTab: (fromTabId: string, toTabId: string, position: "before" | "after") => void;
   onToggleSplitDirection: () => void;
 }
 
@@ -21,18 +50,29 @@ interface ContextMenuState {
   y: number;
 }
 
+interface DropIndicator {
+  tabId: string;
+  position: "before" | "after";
+}
+
 export function TabBar({
   tabs,
+  collections,
   activeTabId,
   splitDirection,
   showSplitToggle,
   onActivate,
   onNewRequest,
   onRequestClose,
+  onTogglePin,
+  onDuplicateTab,
+  onReorderTab,
   onToggleSplitDirection,
 }: TabBarProps) {
   const [menu, setMenu] = useState<ContextMenuState | null>(null);
-  const menuRef = useRef<HTMLDivElement>(null);
+  const [draggingId, setDraggingId] = useState<string | null>(null);
+  const [dropIndicator, setDropIndicator] = useState<DropIndicator | null>(null);
+  const dragIdRef = useRef<string | null>(null);
   const tabButtonRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
 
   const closeMenu = (restoreFocus = false) => {
@@ -44,48 +84,17 @@ export function TabBar({
   };
 
   useEffect(() => {
-    if (!menu) return;
-    const handlePointerDown = (event: globalThis.MouseEvent) => {
-      if (menuRef.current && !menuRef.current.contains(event.target as Node)) {
-        setMenu(null);
-      }
-    };
-    const handleKeyDown = (event: globalThis.KeyboardEvent) => {
-      if (isImeComposing(event)) return;
-      if (event.key === "Escape") {
-        event.preventDefault();
-        event.stopPropagation();
-        const targetTabId = menu.tabId;
-        setMenu(null);
-        tabButtonRefs.current.get(targetTabId)?.focus();
-      }
-    };
-    window.addEventListener("mousedown", handlePointerDown);
-    window.addEventListener("keydown", handleKeyDown);
-    return () => {
-      window.removeEventListener("mousedown", handlePointerDown);
-      window.removeEventListener("keydown", handleKeyDown);
-    };
-  }, [menu]);
-
-  useEffect(() => {
     if (menu && !tabs.some((tab) => tab.id === menu.tabId)) {
       setMenu(null);
     }
   }, [menu, tabs]);
 
-  useEffect(() => {
-    if (!menu || !menuRef.current) return;
-    const first = menuRef.current.querySelector<HTMLButtonElement>("button:not([disabled])");
-    first?.focus();
-  }, [menu]);
-
   const handleContextMenu = (event: MouseEvent, tabId: string) => {
     event.preventDefault();
     setMenu({
       tabId,
-      x: Math.max(8, Math.min(event.clientX, (window.innerWidth || 1024) - 180)),
-      y: Math.max(8, Math.min(event.clientY, (window.innerHeight || 768) - 180)),
+      x: Math.max(8, Math.min(event.clientX, (window.innerWidth || 1024) - 210)),
+      y: Math.max(8, Math.min(event.clientY, (window.innerHeight || 768) - 240)),
     });
   };
 
@@ -108,41 +117,117 @@ export function TabBar({
     }
   };
 
-  const handleMenuKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    if (isImeComposing(event.nativeEvent)) return;
-    if (event.key === "Tab") {
-      closeMenu(true);
-      return;
+  const computeDropSide = (event: DragEvent<HTMLDivElement>): "before" | "after" => {
+    const rect = event.currentTarget.getBoundingClientRect();
+    if (rect.width > 0) {
+      return event.clientX - rect.left < rect.width / 2 ? "before" : "after";
     }
-    if (event.key === "Escape") {
-      event.preventDefault();
-      event.stopPropagation();
-      closeMenu(true);
-      return;
-    }
-    const items = Array.from(
-      menuRef.current?.querySelectorAll<HTMLButtonElement>("button:not([disabled])") ?? [],
-    );
-    if (items.length === 0) return;
-    const currentIndex = items.indexOf(document.activeElement as HTMLButtonElement);
-    if (event.key === "ArrowDown") {
-      event.preventDefault();
-      items[(currentIndex + 1 + items.length) % items.length]?.focus();
-    } else if (event.key === "ArrowUp") {
-      event.preventDefault();
-      items[(currentIndex - 1 + items.length) % items.length]?.focus();
-    } else if (event.key === "Home") {
-      event.preventDefault();
-      items[0]?.focus();
-    } else if (event.key === "End") {
-      event.preventDefault();
-      items[items.length - 1]?.focus();
+    return event.clientX > 0 ? "after" : "before";
+  };
+
+  const handleDragStart = (event: DragEvent<HTMLDivElement>, tabId: string) => {
+    dragIdRef.current = tabId;
+    setDraggingId(tabId);
+    setDropIndicator(null);
+    if (event.dataTransfer) {
+      event.dataTransfer.effectAllowed = "move";
+      try {
+        event.dataTransfer.setData("application/x-kitepost-tab", tabId);
+      } catch {
+        // jsdom fallback
+      }
     }
   };
 
-  const menuTabIndex = menu ? tabs.findIndex((tab) => tab.id === menu.tabId) : -1;
-  const hasOthers = tabs.length > 1;
-  const hasRight = menuTabIndex >= 0 && menuTabIndex < tabs.length - 1;
+  const handleDragOver = (event: DragEvent<HTMLDivElement>, targetTabId: string) => {
+    const fromId = dragIdRef.current;
+    if (!fromId || fromId === targetTabId) return;
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+    const position = computeDropSide(event);
+    setDropIndicator({ tabId: targetTabId, position });
+  };
+
+  const handleDrop = (event: DragEvent<HTMLDivElement>, targetTabId: string) => {
+    event.preventDefault();
+    const fromId = dragIdRef.current;
+    const position =
+      dropIndicator && dropIndicator.tabId === targetTabId
+        ? dropIndicator.position
+        : computeDropSide(event);
+    dragIdRef.current = null;
+    setDraggingId(null);
+    setDropIndicator(null);
+    if (!fromId || fromId === targetTabId) return;
+    onReorderTab(fromId, targetTabId, position);
+  };
+
+  const handleDragEnd = () => {
+    dragIdRef.current = null;
+    setDraggingId(null);
+    setDropIndicator(null);
+  };
+
+  const menuTab = menu ? tabs.find((tab) => tab.id === menu.tabId) ?? null : null;
+  const menuTabIndex = menuTab ? tabs.findIndex((tab) => tab.id === menuTab.id) : -1;
+  const hasClosableOthers = menuTab
+    ? tabs.some((tab) => tab.id !== menuTab.id && !tab.pinned)
+    : false;
+  const hasClosableRight =
+    menuTabIndex >= 0 && tabs.slice(menuTabIndex + 1).some((tab) => !tab.pinned);
+  const hasAnyUnpinned = tabs.some((tab) => !tab.pinned);
+
+  const contextMenuEntries: PopoverMenuEntry[] = menuTab
+    ? [
+        {
+          id: "pin",
+          label: menuTab.pinned ? "取消固定" : "固定标签",
+          icon: menuTab.pinned ? (
+            <PinOff size={13} strokeWidth={1.8} aria-hidden="true" />
+          ) : (
+            <Pin size={13} strokeWidth={1.8} aria-hidden="true" />
+          ),
+          onSelect: () => onTogglePin(menuTab.id),
+        },
+        ...(menuTab.kind === "request"
+          ? [
+              {
+                id: "duplicate",
+                label: "复制标签",
+                icon: <Copy size={13} strokeWidth={1.8} aria-hidden="true" />,
+                onSelect: () => onDuplicateTab(menuTab.id),
+              } as PopoverMenuEntry,
+            ]
+          : []),
+        { type: "divider", id: "div-1" },
+        {
+          id: "close-single",
+          label: "关闭当前",
+          shortcut: formatShortcut("Mod+W"),
+          onSelect: () => onRequestClose("single", menuTab.id),
+        },
+        {
+          id: "close-others",
+          label: "关闭其他",
+          disabled: !hasClosableOthers,
+          onSelect: () => onRequestClose("others", menuTab.id),
+        },
+        {
+          id: "close-right",
+          label: "关闭右侧",
+          disabled: !hasClosableRight,
+          onSelect: () => onRequestClose("right", menuTab.id),
+        },
+        { type: "divider", id: "div-2" },
+        {
+          id: "close-all",
+          label: "全部关闭",
+          disabled: !hasAnyUnpinned,
+          danger: true,
+          onSelect: () => onRequestClose("all"),
+        },
+      ]
+    : [];
 
   return (
     <div className="tab-bar" data-testid="workbench-tabbar">
@@ -150,14 +235,26 @@ export function TabBar({
         {tabs.map((tab, index) => {
           const active = tab.id === activeTabId;
           const title = getTabTitle(tab);
+          const tooltip = getTabTooltip(tab, collections);
           const loading = tab.kind === "request" && tab.response.loading;
+          const isDragging = draggingId === tab.id;
+          const dropClass =
+            dropIndicator && dropIndicator.tabId === tab.id
+              ? ` tab-drop-${dropIndicator.position}`
+              : "";
 
           return (
             <div
               key={tab.id}
-              className={`workbench-tab${active ? " active" : ""}${tab.dirty ? " dirty" : ""}`}
+              draggable
+              className={`workbench-tab${active ? " active" : ""}${tab.dirty ? " dirty" : ""}${tab.pinned ? " pinned" : ""}${isDragging ? " dragging" : ""}${dropClass}`}
               data-testid="workbench-tab"
               data-tab-id={tab.id}
+              data-pinned={tab.pinned ? "true" : "false"}
+              onDragStart={(event) => handleDragStart(event, tab.id)}
+              onDragOver={(event) => handleDragOver(event, tab.id)}
+              onDrop={(event) => handleDrop(event, tab.id)}
+              onDragEnd={handleDragEnd}
               onMouseDown={(event) => {
                 if (event.button === 1) {
                   event.preventDefault();
@@ -180,20 +277,35 @@ export function TabBar({
                 role="tab"
                 aria-selected={active}
                 className="workbench-tab-trigger"
-                title={title}
+                title={tooltip}
                 onClick={() => onActivate(tab.id)}
                 onKeyDown={(event) => handleTabKeyDown(event, index)}
               >
+                {tab.pinned && (
+                  <Pin
+                    size={11}
+                    strokeWidth={2}
+                    className="tab-pin-icon"
+                    data-testid="tab-pinned-icon"
+                    aria-hidden="true"
+                  />
+                )}
                 {tab.kind === "request" ? (
                   <span className={`method-tag method-${tab.draft.method.toLowerCase()}`}>
                     {tab.draft.method}
                   </span>
                 ) : tab.kind === "container" ? (
-                  <span className="tab-kind-badge">
-                    {tab.target === "collection" ? "集合" : "目录"}
+                  <span className="tab-kind-icon" aria-hidden="true">
+                    {tab.target === "collection" ? (
+                      <Layers size={12} strokeWidth={1.85} />
+                    ) : (
+                      <Folder size={12} strokeWidth={1.85} />
+                    )}
                   </span>
                 ) : (
-                  <span className="tab-kind-badge env">环境</span>
+                  <span className="tab-kind-icon env" aria-hidden="true">
+                    <Globe size={12} strokeWidth={1.85} />
+                  </span>
                 )}
                 <span className="workbench-tab-title">{title}</span>
                 {loading && (
@@ -212,15 +324,27 @@ export function TabBar({
                   />
                 )}
               </button>
-              <button
-                type="button"
-                className="tab-close-button"
-                aria-label={`关闭标签 ${title}`}
-                title={`关闭 (${formatShortcut("Mod+W")})`}
-                onClick={() => onRequestClose("single", tab.id)}
-              >
-                ×
-              </button>
+              {tab.pinned ? (
+                <button
+                  type="button"
+                  className="tab-close-button tab-unpin-button"
+                  aria-label={`取消固定标签 ${title}`}
+                  title="取消固定"
+                  onClick={() => onTogglePin(tab.id)}
+                >
+                  <PinOff size={11} strokeWidth={2} aria-hidden="true" />
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="tab-close-button"
+                  aria-label={`关闭标签 ${title}`}
+                  title={`关闭 (${formatShortcut("Mod+W")})`}
+                  onClick={() => onRequestClose("single", tab.id)}
+                >
+                  <X size={12} strokeWidth={2} aria-hidden="true" />
+                </button>
+              )}
             </div>
           );
         })}
@@ -232,7 +356,7 @@ export function TabBar({
           title={`新建临时请求 (${formatShortcut("Mod+N")})`}
           onClick={onNewRequest}
         >
-          ＋
+          <Plus size={14} strokeWidth={2} aria-hidden="true" />
         </button>
       </div>
 
@@ -246,67 +370,23 @@ export function TabBar({
             data-testid="split-direction-toggle"
             onClick={onToggleSplitDirection}
           >
-            {splitDirection === "horizontal" ? "上下分栏" : "左右分栏"}
+            {splitDirection === "horizontal" ? (
+              <Rows2 size={14} strokeWidth={1.8} aria-hidden="true" />
+            ) : (
+              <Columns2 size={14} strokeWidth={1.8} aria-hidden="true" />
+            )}
           </button>
         </div>
       )}
 
-      {menu && (
-        <div
-          ref={menuRef}
+      {menu && menuTab && (
+        <PopoverMenuSurface
+          ariaLabel="标签页操作"
+          entries={contextMenuEntries}
+          onClose={closeMenu}
           className="tab-context-menu"
-          role="menu"
-          aria-label="标签页操作"
-          style={{ left: `${menu.x}px`, top: `${menu.y}px` }}
-          onKeyDown={handleMenuKeyDown}
-        >
-          <button
-            type="button"
-            role="menuitem"
-            onClick={() => {
-              const id = menu.tabId;
-              setMenu(null);
-              onRequestClose("single", id);
-            }}
-          >
-            关闭当前
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            disabled={!hasOthers}
-            onClick={() => {
-              const id = menu.tabId;
-              setMenu(null);
-              onRequestClose("others", id);
-            }}
-          >
-            关闭其他
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            disabled={!hasRight}
-            onClick={() => {
-              const id = menu.tabId;
-              setMenu(null);
-              onRequestClose("right", id);
-            }}
-          >
-            关闭右侧
-          </button>
-          <div className="menu-divider" role="separator" />
-          <button
-            type="button"
-            role="menuitem"
-            onClick={() => {
-              setMenu(null);
-              onRequestClose("all");
-            }}
-          >
-            全部关闭
-          </button>
-        </div>
+          style={{ left: `${menu.x}px`, top: `${menu.y}px`, position: "fixed" }}
+        />
       )}
     </div>
   );

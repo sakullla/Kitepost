@@ -78,26 +78,26 @@ describe("T7-A2 回归修复", () => {
     const backend = new MemoryBackend({ collections: [collection] });
 
     await renderApp(backend);
-    fireEvent.click(screen.getByRole("button", { name: /📦 Demo/ }));
+    fireEvent.click(screen.getByRole("button", { name: "集合 Demo" }));
     expect(screen.getByLabelText("集合设置")).toBeInTheDocument();
     fireEvent.change(screen.getByLabelText("容器名称"), { target: { value: "Demo 设置" } });
 
     // Mutate the collection structure from the sidebar while the settings
     // editor stays open.
     fireEvent.click(screen.getByRole("button", { name: "更多操作 Demo" }));
-    fireEvent.click(screen.getByRole("button", { name: "在 Demo 新建文件夹" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "在 Demo 新建文件夹" }));
     fireEvent.change(screen.getByLabelText("名称输入"), { target: { value: "并发文件夹" } });
     fireEvent.click(screen.getByRole("button", { name: "确定" }));
-    expect(await screen.findByText(/📁 并发文件夹/)).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "文件夹 并发文件夹" })).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "更多操作 原始请求" }));
-    fireEvent.click(screen.getByRole("button", { name: "复制 原始请求" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "复制 原始请求" }));
     expect(
       await screen.findByRole("button", { name: /^GET\s+原始请求 副本$/ }),
     ).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "更多操作 原始请求" }));
-    fireEvent.click(screen.getByRole("button", { name: "删除 原始请求" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "删除 原始请求" }));
     fireEvent.click(screen.getByRole("button", { name: "确认删除" }));
     await waitFor(() => {
       expect(
@@ -130,7 +130,7 @@ describe("T7-A2 回归修复", () => {
     const backend = new MemoryBackend({ collections: [collection] });
 
     await renderApp(backend);
-    fireEvent.click(screen.getByRole("button", { name: /📁 原文件夹/ }));
+    fireEvent.click(screen.getByRole("button", { name: "文件夹 原文件夹" }));
     expect(screen.getByLabelText("文件夹设置")).toBeInTheDocument();
     fireEvent.change(screen.getByLabelText("容器描述"), {
       target: { value: "文件夹描述已更新" },
@@ -138,17 +138,17 @@ describe("T7-A2 回归修复", () => {
 
     // Duplicate a child while the folder settings editor is open.
     fireEvent.click(screen.getByRole("button", { name: "更多操作 子请求" }));
-    fireEvent.click(screen.getByRole("button", { name: "复制 子请求" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "复制 子请求" }));
     expect(
       await screen.findByRole("button", { name: /^GET\s+子请求 副本$/ }),
     ).toBeInTheDocument();
 
     // Rename the folder from the sidebar after the child was duplicated.
     fireEvent.click(screen.getByRole("button", { name: "更多操作 原文件夹" }));
-    fireEvent.click(screen.getByRole("button", { name: "重命名 原文件夹" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "重命名 原文件夹" }));
     fireEvent.change(screen.getByLabelText("名称输入"), { target: { value: "改名文件夹" } });
     fireEvent.click(screen.getByRole("button", { name: "确定" }));
-    expect(await screen.findByText(/📁 改名文件夹/)).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "文件夹 改名文件夹" })).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "保存文件夹" }));
     await waitFor(() => {
@@ -395,7 +395,7 @@ describe("T7-A2 回归修复", () => {
     });
 
     await renderApp(backend);
-    expect((screen.getByLabelText("环境切换器") as HTMLSelectElement).value).toBe(dev.id);
+    expect(screen.getByRole("combobox", { name: "环境切换器" })).toHaveAttribute("data-value", dev.id);
 
     fireEvent.click(screen.getByRole("tab", { name: "环境" }));
     fireEvent.click(screen.getByRole("button", { name: "选择环境 开发" }));
@@ -408,7 +408,7 @@ describe("T7-A2 回归修复", () => {
       expect(backend.settings.active_environment_id).toBeNull();
     });
     expect(backend.callsFor("setActiveEnvironment").at(-1)?.args[0]).toBeNull();
-    expect((screen.getByLabelText("环境切换器") as HTMLSelectElement).value).toBe("");
+    expect(screen.getByRole("combobox", { name: "环境切换器" })).toHaveAttribute("data-value", "");
   });
 
   it("同一阶段的多个脚本事件保持独立编辑与边界，不被合并", async () => {
