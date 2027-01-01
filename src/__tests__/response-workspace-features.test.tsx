@@ -13,7 +13,7 @@ import {
   makeResult,
 } from "../test/fixtures";
 import { MemoryBackend } from "../test/memoryBackend";
-import type { RunProgress, RunResultDto } from "../types";
+import type { DataDirInfo, RunProgress, RunResultDto } from "../types";
 
 async function renderApp(backend: MemoryBackend) {
   render(<App backend={backend} />);
@@ -851,6 +851,272 @@ describe("R11 Cookie 管理器、R12 OpenAPI 导入、R13 6 语言代码片段�
     await waitFor(() => {
       expect(backend.callsFor("exportRunReport")[1]?.args).toEqual(["run-export", "text"]);
       expect(backend.exportedFiles).toHaveLength(2);
+    });
+  });
+
+  it("回归：编辑 Cookie 变更主键（名称/域名/路径）时删除旧条目，仅修改大小写或值时不误删", async () => {
+    const backend = new MemoryBackend({
+      cookies: [
+        {
+          name: "sid",
+          value: "old-val",
+          domain: "api.local",
+          host_only: true,
+          path: "/",
+          expires_at_ms: null,
+          http_only: true,
+          secure: false,
+          same_site: "Lax",
+        },
+      ],
+    });
+    await renderApp(backend);
+
+    fireEvent.click(screen.getByRole("button", { name: "打开 Cookie 管理器" }));
+    const dialog = await screen.findByRole("dialog", { name: "Cookie 管理器" });
+    expect(await within(dialog).findByText("sid")).toBeInTheDocument();
+
+    // Edit cookie and change name, domain, and path -> old cookie must be removed.
+    fireEvent.click(within(dialog).getByRole("button", { name: "编辑 Cookie sid" }));
+    fireEvent.change(within(dialog).getByLabelText("Cookie 域名"), { target: { value: "auth.local" } });
+    fireEvent.change(within(dialog).getByLabelText("Cookie 路径"), { target: { value: "/v1" } });
+    fireEvent.change(within(dialog).getByLabelText("Cookie 名称"), { target: { value: "session_id" } });
+    fireEvent.change(within(dialog).getByLabelText("Cookie 值"), { target: { value: "new-val" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "保存 Cookie" }));
+
+    await waitFor(() => {
+      expect(within(dialog).getByText("session_id")).toBeInTheDocument();
+      expect(within(dialog).queryByText("sid")).not.toBeInTheDocument();
+    });
+    expect(backend.callsFor("deleteCookie")).toHaveLength(1);
+    expect(backend.callsFor("deleteCookie")[0]?.args).toEqual(["api.local", "/", "sid"]);
+    expect(backend.cookies).toHaveLength(1);
+    expect(backend.cookies[0]).toMatchObject({
+      domain: "auth.local",
+      path: "/v1",
+      name: "session_id",
+      value: "new-val",
+    });
+
+    // Edit same cookie changing only domain casing & value -> must NOT call deleteCookie.
+    fireEvent.click(within(dialog).getByRole("button", { name: "编辑 Cookie session_id" }));
+    fireEvent.change(within(dialog).getByLabelText("Cookie 域名"), { target: { value: ".AUTH.LOCAL." } });
+    fireEvent.change(within(dialog).getByLabelText("Cookie 值"), { target: { value: "updated-val" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "保存 Cookie" }));
+
+    await waitFor(() => {
+      expect(backend.cookies[0]?.value).toBe("updated-val");
+    });
+    expect(backend.callsFor("deleteCookie")).toHaveLength(1);
+    expect(backend.cookies).toHaveLength(1);
+  });
+
+  it("回归：响应区存在内容时，在请求体与脚本 CodeMirror 编辑器按 Ctrl+F 不被响应搜索框抢占焦点", async () => {
+    const req = makeRequest({
+      name: "编辑器查找测试",
+      method: "POST",
+      url: "http://127.0.0.1:8787/search",
+      body: { type: "raw", content_type: "application/json", text: '{"needle": 1}' },
+      scripts: {
+        events: [{ stage: "post_response", code: 'pm.test("ok", () => { pm.expect(1).to.eql(1); });' }],
+      },
+    });
+    const backend = new MemoryBackend({
+      collections: [makeCollection("Demo", [makeRequestItem(req)])],
+    });
+    await renderApp(backend);
+
+    fireEvent.click(screen.getByRole("button", { name: /^POST\s+编辑器查找测试$/ }));
+    fireEvent.click(screen.getByRole("button", { name: "发送" }));
+    const responseSearch = await screen.findByLabelText("查找响应正文");
+    const requestPane = document.querySelector(".request-pane") as HTMLElement;
+    expect(requestPane).toBeTruthy();
+
+    // 1. Focus inside Request Body CodeMirror editor -> Ctrl+F must NOT focus response search.
+    fireEvent.click(within(requestPane).getByRole("tab", { name: /^请求体/ }));
+    const bodyCmContent = await waitFor(() => {
+      const el = requestPane.querySelector(".cm-editor .cm-content") as HTMLElement | null;
+      expect(el).toBeTruthy();
+      return el!;
+    });
+    bodyCmContent.focus();
+    fireEvent.keyDown(bodyCmContent, { key: "f", ctrlKey: true, bubbles: true });
+    expect(responseSearch).not.toHaveFocus();
+
+    // 2. Switch to Scripts tab -> focus inside Scripts CodeMirror editor -> Ctrl+F must NOT focus response search.
+    fireEvent.click(within(requestPane).getByRole("tab", { name: /^脚本/ }));
+    const scriptCmContent = await waitFor(() => {
+      const el = requestPane.querySelector(".cm-editor .cm-content") as HTMLElement | null;
+      expect(el).toBeTruthy();
+      return el!;
+    });
+    scriptCmContent.focus();
+    fireEvent.keyDown(scriptCmContent, { key: "f", ctrlKey: true, bubbles: true });
+    expect(responseSearch).not.toHaveFocus();
+
+    // 3. Pressing Ctrl+F outside .request-pane .cm-editor still focuses response search.
+    fireEvent.keyDown(window, { key: "f", ctrlKey: true });
+    expect(responseSearch).toHaveFocus();
+  });
+
+  it("回归：切换本地工作区立即更新默认工作区状态（即使 getDataDir 延迟）并清空批量运行面板旧结果", async () => {
+    const defaultReq = makeRequest({ id: "r-def", name: "默认接口", url: "/default" });
+    const defaultCol = makeCollection("默认集合", [makeRequestItem(defaultReq)]);
+    const projectCol = makeCollection("项目集合", [
+      makeRequestItem(makeRequest({ id: "r-proj", name: "项目接口", url: "/project" })),
+    ]);
+
+    const backend = new MemoryBackend({ collections: [defaultCol] });
+    backend.workspaces.set("/repo/api-workspace", {
+      collections: [projectCol],
+      environments: [],
+      settings: {},
+      history: [],
+      cookies: [],
+      warnings: [],
+    });
+
+    const runResult: RunResultDto = {
+      run_id: "run-old-ws",
+      collection_id: defaultCol.id,
+      collection_name: defaultCol.name,
+      environment_name: null,
+      started_at_ms: 1700000000000,
+      duration_ms: 100,
+      stopped: false,
+      summary: {
+        total: 1,
+        passed: 1,
+        failed: 0,
+        cancelled: 0,
+        not_executed: 0,
+        requests_sent: 1,
+        assertions_total: 0,
+        assertions_passed: 0,
+        assertions_failed: 0,
+        script_failures: 0,
+      },
+      requests: [
+        makeResult({
+          request_id: "r-def",
+          name: "默认接口",
+          path: "默认集合 / 默认接口",
+          status: "passed",
+          http_status: 200,
+        }),
+      ],
+      exit_code: 0,
+      exit_reason: "全部通过",
+      finished: true,
+    };
+    backend.runs.set("run-old-ws", runResult);
+    const startSpy = vi.spyOn(backend, "startRun").mockResolvedValue({
+      run_id: "run-old-ws",
+      total: 1,
+    });
+
+    await renderApp(backend);
+
+    // Run collection in default workspace via Sidebar context menu (sets externalRunTrigger too).
+    fireEvent.contextMenu(screen.getByTestId(`tree-row-collection-${defaultCol.id}`));
+    const menu = await screen.findByRole("menu", { name: "集合操作" });
+    fireEvent.click(within(menu).getByRole("menuitem", { name: "运行此集合" }));
+
+    await waitFor(() => {
+      expect(startSpy).toHaveBeenCalledTimes(1);
+    });
+    await act(async () => {
+      backend.emit("run_finished", {
+        type: "run_finished",
+        run_id: "run-old-ws",
+        progress: {
+          run_id: "run-old-ws",
+          total: 1,
+          processed: 1,
+          passed: 1,
+          failed: 0,
+          cancelled: 0,
+          not_executed: 0,
+          assertions_total: 0,
+          assertions_passed: 0,
+          assertions_failed: 0,
+          script_failures: 0,
+          finished: true,
+        },
+      });
+    });
+    await screen.findByTestId("run-result");
+    expect(screen.getByTestId("run-result")).toHaveTextContent("默认接口");
+
+    // Open Settings -> workspace tab; delay getDataDir on subsequent calls to simulate async race.
+    fireEvent.click(screen.getByRole("button", { name: "切换本地工作区" }));
+    const dialog = screen.getByRole("dialog", { name: "工作区设置与外观偏好" });
+    await waitFor(() => {
+      expect(within(dialog).getByText("默认工作区")).toBeInTheDocument();
+    });
+
+    const deferredDataDir: { resolve: ((value: DataDirInfo) => void) | null } = { resolve: null };
+    const dataDirSpy = vi.spyOn(backend, "getDataDir").mockImplementation(
+      () =>
+        new Promise<DataDirInfo>((resolve) => {
+          deferredDataDir.resolve = resolve;
+        }),
+    );
+
+    fireEvent.change(within(dialog).getByLabelText("工作区目录路径"), {
+      target: { value: "/repo/api-workspace" },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "切换工作区" }));
+
+    await waitFor(() => {
+      expect(within(dialog).getByTestId("workspace-data-dir")).toHaveTextContent("/repo/api-workspace");
+    });
+
+    // Even before delayed getDataDir resolves, badge & reset button must reflect custom workspace.
+    expect(within(dialog).getByText("自定义本地工作区")).toBeInTheDocument();
+    expect(within(dialog).getByRole("button", { name: "切回默认工作区" })).toBeEnabled();
+
+    // Old workspace's RunPanel result must be cleared and not re-triggered.
+    expect(screen.queryByTestId("run-result")).not.toBeInTheDocument();
+    expect(startSpy).toHaveBeenCalledTimes(1);
+
+    // Click reset immediately even while getDataDir is still pending.
+    dataDirSpy.mockRestore();
+    deferredDataDir.resolve?.({
+      data_dir: "/repo/api-workspace",
+      workspace_dir: "/repo/api-workspace",
+      default_data_dir: "/data/kitepost",
+      is_default: false,
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "切回默认工作区" }));
+    await waitFor(() => {
+      expect(within(dialog).getByTestId("workspace-data-dir")).toHaveTextContent("/data/kitepost");
+    });
+    expect(within(dialog).getByText("默认工作区")).toBeInTheDocument();
+    expect(within(dialog).getByRole("button", { name: "切回默认工作区" })).toBeDisabled();
+  });
+
+  it("回归：编辑器字号同步到 CSS 变量 --editor-font-size，且顶栏工作区按钮不挂载会被窄窗隐藏的 offline-pill", async () => {
+    const backend = new MemoryBackend({});
+    await renderApp(backend);
+
+    // Top-bar workspace indicator uses standalone workspace-pill (not offline-pill).
+    const workspaceBtn = screen.getByRole("button", { name: "切换本地工作区" });
+    expect(workspaceBtn).toHaveClass("workspace-pill");
+    expect(workspaceBtn).not.toHaveClass("offline-pill");
+
+    // Default editor font size synced to document root CSS variable.
+    expect(document.documentElement.style.getPropertyValue("--editor-font-size")).toBe("13px");
+
+    // Changing editor font size in Appearance settings updates CSS variable & persists prefs.
+    fireEvent.click(screen.getByRole("button", { name: "工作区设置" }));
+    const dialog = screen.getByRole("dialog", { name: "工作区设置与外观偏好" });
+    fireEvent.click(within(dialog).getByRole("tab", { name: "外观与布局" }));
+    fireEvent.change(within(dialog).getByLabelText("编辑器字号"), { target: { value: "15" } });
+
+    await waitFor(() => {
+      expect(document.documentElement.style.getPropertyValue("--editor-font-size")).toBe("15px");
+      expect(backend.appPrefs.ui.editor_font_size).toBe(15);
     });
   });
 });

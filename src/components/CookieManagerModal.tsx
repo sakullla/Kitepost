@@ -10,6 +10,12 @@ interface CookieManagerModalProps {
   onClose: () => void;
 }
 
+interface CookieIdentity {
+  domain: string;
+  path: string;
+  name: string;
+}
+
 interface CookieFormState {
   domain: string;
   path: string;
@@ -20,7 +26,7 @@ interface CookieFormState {
   secure: boolean;
   host_only: boolean;
   same_site: string;
-  editingKey: string | null;
+  editingOriginal: CookieIdentity | null;
 }
 
 const EMPTY_FORM: CookieFormState = {
@@ -33,8 +39,18 @@ const EMPTY_FORM: CookieFormState = {
   secure: false,
   host_only: true,
   same_site: "",
-  editingKey: null,
+  editingOriginal: null,
 };
+
+function normalizeCookieDomain(raw: string): string {
+  return raw.trim().replace(/^\.+|\.+$/g, "").toLowerCase();
+}
+
+function normalizeCookiePath(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "/";
+  return trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
+}
 
 function cookieKey(cookie: Pick<StoredCookie, "domain" | "path" | "name">): string {
   return `${cookie.domain}::${cookie.path}::${cookie.name}`;
@@ -112,7 +128,11 @@ export function CookieManagerModal({ backend, onClose }: CookieManagerModalProps
       secure: cookie.secure,
       host_only: cookie.host_only,
       same_site: cookie.same_site ?? "",
-      editingKey: cookieKey(cookie),
+      editingOriginal: {
+        domain: cookie.domain,
+        path: cookie.path || "/",
+        name: cookie.name,
+      },
     });
     setShowFormValue(false);
     setShowForm(true);
@@ -124,7 +144,7 @@ export function CookieManagerModal({ backend, onClose }: CookieManagerModalProps
     setError(null);
     setStatusMessage(null);
 
-    const domain = form.domain.trim();
+    const domain = normalizeCookieDomain(form.domain);
     const name = form.name.trim();
     if (!domain) {
       setError({ kind: "input", message: "请填写 Cookie 域名（如 127.0.0.1 或 example.com）。" });
@@ -147,7 +167,7 @@ export function CookieManagerModal({ backend, onClose }: CookieManagerModalProps
 
     const payload: StoredCookie = {
       domain,
-      path: form.path.trim() ? (form.path.trim().startsWith("/") ? form.path.trim() : `/${form.path.trim()}`) : "/",
+      path: normalizeCookiePath(form.path),
       name,
       value: form.value,
       host_only: form.host_only,
@@ -157,10 +177,23 @@ export function CookieManagerModal({ backend, onClose }: CookieManagerModalProps
       same_site: form.same_site || null,
     };
 
+    const orig = form.editingOriginal;
+    const keyChanged =
+      orig !== null &&
+      (normalizeCookieDomain(orig.domain) !== payload.domain ||
+        normalizeCookiePath(orig.path) !== payload.path ||
+        orig.name.trim() !== payload.name);
+
     setBusy(true);
     try {
       const updated = await backend.upsertCookie(payload);
-      setCookies(updated);
+      if (keyChanged && orig) {
+        await backend.deleteCookie(orig.domain, orig.path, orig.name);
+        const refreshed = await backend.listCookies();
+        setCookies(refreshed);
+      } else {
+        setCookies(updated);
+      }
       setShowForm(false);
       setForm(EMPTY_FORM);
       setShowFormValue(false);
@@ -288,7 +321,7 @@ export function CookieManagerModal({ backend, onClose }: CookieManagerModalProps
               void handleSaveCookie();
             }}
           >
-            <h3>{form.editingKey ? "编辑 Cookie" : "新建 Cookie"}</h3>
+            <h3>{form.editingOriginal ? "编辑 Cookie" : "新建 Cookie"}</h3>
             <div className="settings-grid">
               <label className="field">
                 <span>域名（Domain）</span>

@@ -151,6 +151,7 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
   const [history, setHistory] = useState<HistoryEntry[]>([]);
   const [warnings, setWarnings] = useState<UnknownFieldWarning[]>([]);
   const [dataDir, setDataDir] = useState("");
+  const [workspaceEpoch, setWorkspaceEpoch] = useState(0);
   const [workspaceLoaded, setWorkspaceLoaded] = useState(false);
   const [initError, setInitError] = useState<KitepostError | null>(null);
   const [notice, setNotice] = useState<Notice | null>(null);
@@ -274,6 +275,12 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
       applyTheme("system");
     });
   }, [appPrefs.ui.theme]);
+
+  // Sync editor font size preference to root CSS custom property.
+  useLayoutEffect(() => {
+    const fontSize = Math.min(22, Math.max(11, Math.round(appPrefs.ui.editor_font_size || 13)));
+    document.documentElement.style.setProperty("--editor-font-size", `${fontSize}px`);
+  }, [appPrefs.ui.editor_font_size]);
 
   const updateUiPrefs = useCallback(
     (patch: Partial<UiPreferences>, persist = true) => {
@@ -677,18 +684,23 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
           targetPath === null
             ? await backend.resetDefaultWorkspace()
             : await backend.switchWorkspace(targetPath);
+        let refreshedPrefs: AppPreferences | null = null;
+        try {
+          refreshedPrefs = normalizeAppPreferences(await backend.getAppPrefs());
+        } catch {
+          // Keep current prefs if reading refreshed recent list fails.
+        }
         cleanupRemovedTabs(workbenchRef.current.tabs);
         const freshWorkbench = createWorkbenchState();
         workbenchRef.current = freshWorkbench;
         setWorkbench(freshWorkbench);
-        applyWorkspace(snapshot);
-        try {
-          const refreshedPrefs = normalizeAppPreferences(await backend.getAppPrefs());
+        setExternalRunTrigger(null);
+        setWorkspaceEpoch((epoch) => epoch + 1);
+        if (refreshedPrefs) {
           appPrefsRef.current = refreshedPrefs;
           setAppPrefs(refreshedPrefs);
-        } catch {
-          // Keep current prefs if reading refreshed recent list fails.
         }
+        applyWorkspace(snapshot);
         setNotice({
           kind: "info",
           message:
@@ -1827,7 +1839,7 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
             type="button"
             title={dataDir || "切换本地工作区"}
             aria-label="切换本地工作区"
-            className="offline-pill workspace-pill"
+            className="workspace-pill"
             onClick={() => openSettingsModal("workspace")}
           >
             {dataDir ? workspaceDisplayName(dataDir) : "本地工作区"}
@@ -2109,6 +2121,7 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
               </button>
             </div>
             <RunPanel
+              key={`${dataDir}#${workspaceEpoch}`}
               backend={backend}
               collections={collections}
               environments={environments}

@@ -115,6 +115,7 @@
   --header-height: 46px;
   --tabbar-height: 37px;
   --mono-font: "JetBrains Mono", "Cascadia Code", "SFMono-Regular", Consolas, monospace;
+  --editor-font-size: 13px;
 
   /* Legacy aliases kept for downstream components */
   --panel: var(--bg-surface);
@@ -2686,6 +2687,10 @@ kbd,
   width: 100%;
 }
 
+.code-editor-wrapper .code-editor-host .cm-editor {
+  font-size: var(--editor-font-size, 13px);
+}
+
 .cm-var-tooltip {
   min-width: 220px;
   max-width: 340px;
@@ -3381,6 +3386,11 @@ kbd,
    ========================================================================== */
 
 .workspace-pill {
+  padding: 4px 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  flex-shrink: 0;
   cursor: pointer;
   max-width: 140px;
   overflow: hidden;
@@ -3389,6 +3399,17 @@ kbd,
   border: 1px solid var(--border);
   background: var(--bg-subtle);
   color: var(--text-secondary);
+}
+
+.workspace-pill::before {
+  content: "";
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-right: 5px;
+  border-radius: 50%;
+  background: var(--ok);
+  vertical-align: middle;
 }
 
 .workspace-pill:hover {

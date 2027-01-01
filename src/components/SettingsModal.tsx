@@ -337,8 +337,11 @@ export function SettingsModal({
   };
 
   const isDefaultWorkspace =
-    dataDirInfo?.is_default ??
-    (!appPrefs.active_workspace_dir || appPrefs.active_workspace_dir === dataDirInfo?.default_data_dir);
+    dataDirInfo && dataDirInfo.data_dir === dataDir && dataDirInfo.is_default !== undefined
+      ? dataDirInfo.is_default
+      : dataDirInfo?.default_data_dir
+        ? dataDir === dataDirInfo.default_data_dir
+        : !appPrefs.active_workspace_dir;
 
   return (
     <Modal label="工作区设置与外观偏好" className="settings-modal wide" onClose={onClose}>

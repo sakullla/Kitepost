@@ -330,6 +330,15 @@ function ResponseBodyView({
         !event.isComposing &&
         !document.querySelector('dialog[open], [aria-modal="true"]')
       ) {
+        const targetElement =
+          event.target instanceof Element
+            ? event.target
+            : event.target instanceof Node
+              ? event.target.parentElement
+              : null;
+        if (targetElement?.closest(".request-pane .cm-editor")) {
+          return;
+        }
         if (searchRef.current) {
           event.preventDefault();
           searchRef.current.focus();
