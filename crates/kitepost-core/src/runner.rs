@@ -1070,7 +1070,38 @@ fn collect_resolved_secret_query_keys(resolved: &Request) -> HashSet<String> {
     keys
 }
 
-fn redact_sent_header_value(name: &str, value: &str, redactor: &Redactor) -> String {
+fn collect_resolved_secret_header_names(resolved: &Request) -> HashSet<String> {
+    let mut names = HashSet::new();
+    for param in resolved
+        .headers
+        .iter()
+        .filter(|param| param.enabled && param.secret)
+    {
+        let key = param.key.trim();
+        if !key.is_empty() {
+            names.insert(key.to_ascii_lowercase());
+        }
+    }
+    if let Auth::ApiKey {
+        location: ApiKeyLocation::Header,
+        key,
+        ..
+    } = &resolved.auth
+    {
+        let key = key.trim();
+        if !key.is_empty() {
+            names.insert(key.to_ascii_lowercase());
+        }
+    }
+    names
+}
+
+fn redact_sent_header_value(
+    name: &str,
+    value: &str,
+    secret_header_names: &HashSet<String>,
+    redactor: &Redactor,
+) -> String {
     if name.eq_ignore_ascii_case("proxy-authorization") {
         return REDACTED_PLACEHOLDER.to_string();
     }
@@ -1079,9 +1110,27 @@ fn redact_sent_header_value(name: &str, value: &str, redactor: &Redactor) -> Str
     }
     if name.eq_ignore_ascii_case("authorization") {
         let trimmed = value.trim_start();
-        if trimmed.len() > 6 && trimmed[..6].eq_ignore_ascii_case("basic ") {
+        if trimmed
+            .get(..6)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("basic "))
+            && !trimmed[6..].trim().is_empty()
+        {
             return format!("Basic {REDACTED_PLACEHOLDER}");
         }
+        if trimmed
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("bearer "))
+            && !trimmed[7..].trim().is_empty()
+        {
+            return format!("Bearer {REDACTED_PLACEHOLDER}");
+        }
+    }
+    if secret_header_names.contains(&name.trim().to_ascii_lowercase()) {
+        return if value.trim().is_empty() {
+            String::new()
+        } else {
+            REDACTED_PLACEHOLDER.to_string()
+        };
     }
     redactor.redact(value)
 }
@@ -1257,6 +1306,7 @@ fn build_sent_request_summary(
     final_url: &str,
     outgoing_headers: &[(String, String)],
     secret_query_keys: &HashSet<String>,
+    secret_header_names: &HashSet<String>,
     effective_http: &EffectiveHttpOptions,
     redactor: &Redactor,
 ) -> SentRequestSummary {
@@ -1265,7 +1315,7 @@ fn build_sent_request_summary(
         .map(|(name, value)| {
             (
                 redactor.redact(name),
-                redact_sent_header_value(name, value, redactor),
+                redact_sent_header_value(name, value, secret_header_names, redactor),
             )
         })
         .collect();
@@ -1331,6 +1381,7 @@ fn diff_variable_keys(
 fn redact_hop_record(
     hop: &HttpHopRecord,
     secret_query_keys: &HashSet<String>,
+    secret_header_names: &HashSet<String>,
     redactor: &Redactor,
 ) -> HttpHopRecord {
     let request_headers = hop
@@ -1339,7 +1390,7 @@ fn redact_hop_record(
         .map(|(name, value)| {
             (
                 redactor.redact(name),
-                redact_sent_header_value(name, value, redactor),
+                redact_sent_header_value(name, value, secret_header_names, redactor),
             )
         })
         .collect();
@@ -1528,6 +1579,7 @@ async fn run_one(
             &mut state.redactor,
         );
         let secret_query_keys = collect_resolved_secret_query_keys(&resolved);
+        let secret_header_names = collect_resolved_secret_header_names(&resolved);
 
         let prepared = match prepare_resolved_request(resolved) {
             Ok(prepared) => prepared,
@@ -1544,7 +1596,10 @@ async fn run_one(
             for (name, value) in &prepared.headers {
                 if name.eq_ignore_ascii_case("authorization") {
                     let trimmed = value.trim_start();
-                    if trimmed.len() > 6 && trimmed[..6].eq_ignore_ascii_case("basic ") {
+                    if trimmed
+                        .get(..6)
+                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("basic "))
+                    {
                         let encoded = trimmed[6..].trim();
                         if !encoded.is_empty() {
                             state.redactor.register_value(encoded);
@@ -1581,7 +1636,14 @@ async fn run_one(
         state.redactor.register_url_encoded_variants_for_existing();
         timeline.hops = raw_hops
             .iter()
-            .map(|hop| redact_hop_record(hop, &secret_query_keys, &state.redactor))
+            .map(|hop| {
+                redact_hop_record(
+                    hop,
+                    &secret_query_keys,
+                    &secret_header_names,
+                    &state.redactor,
+                )
+            })
             .collect();
 
         let outcome = match send_result {
@@ -1593,6 +1655,7 @@ async fn run_one(
                         &last_hop.url,
                         &last_hop.request_headers,
                         &secret_query_keys,
+                        &secret_header_names,
                         &effective_http,
                         &state.redactor,
                     ));
@@ -1602,6 +1665,7 @@ async fn run_one(
                         &prepared.url,
                         &prepared.headers,
                         &secret_query_keys,
+                        &secret_header_names,
                         &effective_http,
                         &state.redactor,
                     ));
@@ -1624,6 +1688,7 @@ async fn run_one(
             &response.url,
             &outcome.final_headers,
             &secret_query_keys,
+            &secret_header_names,
             &effective_http,
             &state.redactor,
         ));

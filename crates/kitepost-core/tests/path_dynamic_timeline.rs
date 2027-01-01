@@ -27,13 +27,13 @@ use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 use uuid::Uuid;
 
-use kitepost_core::curl::{export_curl_with_context, CurlExportOptions};
+use kitepost_core::curl::{export_curl, export_curl_with_context, CurlExportOptions};
 use kitepost_core::error::ErrorKind;
 use kitepost_core::http::{prepare_request, CancelToken};
 use kitepost_core::import_postman::{export_collection_json, import_collection_json};
 use kitepost_core::model::{
-    Auth, Collection, Environment, HttpMethod, HttpOptions, Item, Param, Request, RequestBody,
-    Variable,
+    ApiKeyLocation, Auth, Collection, Environment, HttpMethod, HttpOptions, Item, Param, Request,
+    RequestBody, Variable,
 };
 use kitepost_core::redact::{Redactor, REDACTED_PLACEHOLDER};
 use kitepost_core::report::{classify_exit, render, ExitCode, ReportFormat};
@@ -43,8 +43,8 @@ use kitepost_core::runner::{
 use kitepost_core::snippets::{generate_snippet, SnippetOptions, SnippetTarget};
 use kitepost_core::store::Workspace;
 use kitepost_core::template::{
-    extract_path_param_names, missing_variables_from_error, resolve_str, VariableLocation,
-    VariableScope, BUILTIN_DYNAMIC_VARIABLES,
+    extract_path_param_names, missing_variables_from_error, resolve_str, substitute_path_params,
+    VariableLocation, VariableScope, BUILTIN_DYNAMIC_VARIABLES,
 };
 
 struct LoopbackServer {
@@ -62,7 +62,8 @@ impl LoopbackServer {
             .route("/hop2", get(hop2_handler))
             .route("/hop3", get(hop3_handler))
             .route("/hop1-to-slow", get(hop1_to_slow_handler))
-            .route("/slow", get(slow_handler));
+            .route("/slow", get(slow_handler))
+            .fallback(any(echo_handler));
 
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("local_addr");
@@ -980,4 +981,219 @@ async fn timeline_preserves_partial_hops_on_timeout_cancel_tls_and_preflight_err
     assert_eq!(tl.error_stage.as_deref(), Some("pre_script"));
     assert_eq!(tl.pre_script.as_ref().unwrap().error_count, 1);
     assert!(tl.hops.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// 6. Rework regression tests: UTF-8/Chinese URLs & structural header redaction
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn non_ascii_utf8_urls_with_and_without_path_params_never_panic() {
+    // Direct extraction on Chinese / multi-byte URLs (path, host, query, fragment, templates).
+    assert_eq!(
+        extract_path_param_names("https://example.com/用户/:userId/文章/:postId?标签=测试#段落"),
+        vec!["userId", "postId"]
+    );
+    assert_eq!(
+        extract_path_param_names("https://example.com/用户"),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        extract_path_param_names("https://例子.测试:8080/路径/:id"),
+        vec!["id"]
+    );
+    assert_eq!(
+        extract_path_param_names("{{基址}}/用户/:userId/{{模板}}?键=值"),
+        vec!["userId"]
+    );
+
+    // Direct substitution on Chinese URLs with and without `:param`.
+    assert_eq!(
+        substitute_path_params(
+            "https://example.com/用户/:userId",
+            &[Param::new("userId", "张三/1")]
+        )
+        .unwrap(),
+        "https://example.com/用户/%E5%BC%A0%E4%B8%89%2F1"
+    );
+    assert_eq!(
+        substitute_path_params("https://example.com/用户", &[]).unwrap(),
+        "https://example.com/用户"
+    );
+
+    // cURL export & all 6 snippet targets on Chinese URLs (with & without `:param`).
+    let mut with_param = Request::new(
+        "中文路径参数",
+        HttpMethod::Get,
+        "https://example.com/用户/:userId",
+    );
+    with_param.path_params = vec![Param::new("userId", "张三/1")];
+    let without_param = Request::new("中文无参数", HttpMethod::Get, "https://example.com/用户");
+    let redactor = Redactor::new();
+
+    assert!(export_curl(&with_param).contains("%E5%BC%A0%E4%B8%89%2F1"));
+    assert!(export_curl(&without_param).contains("用户"));
+    for target in SnippetTarget::ALL {
+        let code_with = generate_snippet(
+            &with_param,
+            &Auth::None,
+            &redactor,
+            target,
+            SnippetOptions::default(),
+        );
+        assert!(
+            code_with.contains("%E5%BC%A0%E4%B8%89%2F1"),
+            "{target:?} missing encoded UTF-8 param:\n{code_with}"
+        );
+        let code_without = generate_snippet(
+            &without_param,
+            &Auth::None,
+            &redactor,
+            target,
+            SnippetOptions::default(),
+        );
+        assert!(!code_without.is_empty(), "{target:?} empty output");
+    }
+
+    // End-to-end wire request with Chinese path segments + `:param` on loopback server.
+    let server = LoopbackServer::start().await;
+    let col = Collection::new("Utf8Col");
+    let mut wire_req = Request::new("中文发送", HttpMethod::Get, server.url("/用户/:userId"));
+    wire_req.path_params = vec![Param::new("userId", "张三/1")];
+    let res = execute_single_request(&col, None, &wire_req, &RunConfig::default(), None).await;
+    assert_eq!(res.status, RequestStatus::Passed, "{res:?}");
+    let body: Value = res.response.as_ref().unwrap().json().unwrap();
+    assert_eq!(
+        body["raw_path"].as_str(),
+        Some("/%E7%94%A8%E6%88%B7/%E5%BC%A0%E4%B8%89%2F1")
+    );
+
+    let plain_utf8_req = Request::new("中文无参发送", HttpMethod::Get, server.url("/用户/列表"));
+    let res2 =
+        execute_single_request(&col, None, &plain_utf8_req, &RunConfig::default(), None).await;
+    assert_eq!(res2.status, RequestStatus::Passed, "{res2:?}");
+}
+
+#[tokio::test]
+async fn bearer_apikey_header_and_secret_headers_from_scripts_or_nonsecret_env_are_structurally_redacted(
+) {
+    let server = LoopbackServer::start().await;
+    let mut env = Environment::new("Dev");
+    // Deliberately NOT flagged `secret` to reproduce the exact leak scenario.
+    env.variables
+        .push(Variable::new("nonSecretApiKey", "NONSECRET_ENV_APIKEY_456"));
+    env.variables
+        .push(Variable::new("nonSecretBearer", "NONSECRET_ENV_BEARER_123"));
+    env.variables
+        .push(Variable::new("nonSecretHeaderVal", "NONSECRET_HDR_VAL_321"));
+
+    // 1. Auth::Bearer populated by pre-request script `pm.variables.set` + multi-hop redirect.
+    let col = Collection::new("AuthRedaction");
+    let mut bearer_req = Request::new("ScriptBearer", HttpMethod::Get, server.url("/hop1"));
+    bearer_req.auth = Auth::Bearer {
+        token: "{{scriptBearer}}".to_string(),
+    };
+    bearer_req
+        .scripts
+        .push_pre_request(r#"pm.variables.set("scriptBearer", "SCRIPT_BEARER_TOKEN_XYZ");"#);
+    let bearer_res =
+        execute_single_request(&col, Some(&env), &bearer_req, &RunConfig::default(), None).await;
+    assert_eq!(bearer_res.status, RequestStatus::Passed, "{bearer_res:?}");
+    let bearer_sent = bearer_res.sent_request.as_ref().expect("sent_request");
+    let bearer_tl = bearer_res.timeline.as_ref().expect("timeline");
+    assert_eq!(bearer_tl.hops.len(), 3);
+    for hop in &bearer_tl.hops {
+        let auth_hdr = hop
+            .request_headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+            .map(|(_, v)| v.as_str());
+        assert_eq!(
+            auth_hdr,
+            Some(format!("Bearer {REDACTED_PLACEHOLDER}").as_str()),
+            "hop {} leaked bearer token: {:?}",
+            hop.index,
+            hop.request_headers
+        );
+    }
+    let bearer_sent_json = serde_json::to_string(bearer_sent).unwrap();
+    let bearer_tl_json = serde_json::to_string(bearer_tl).unwrap();
+    assert!(!bearer_sent_json.contains("SCRIPT_BEARER_TOKEN_XYZ"));
+    assert!(!bearer_tl_json.contains("SCRIPT_BEARER_TOKEN_XYZ"));
+
+    // 2. Auth::ApiKey(Header) populated by non-secret env var + secret:true header populated by script.
+    let mut apikey_req = Request::new("HeaderApiKey", HttpMethod::Get, server.url("/echo"));
+    apikey_req.auth = Auth::ApiKey {
+        location: ApiKeyLocation::Header,
+        key: "X-API-Key".to_string(),
+        value: "{{nonSecretApiKey}}".to_string(),
+    };
+    apikey_req.headers = vec![
+        Param::new("X-Private-Secret", "{{scriptSecretHdr}}").secret(),
+        Param::new("X-Env-Secret-Hdr", "{{nonSecretHeaderVal}}").secret(),
+        Param::new("Authorization", "Bearer {{nonSecretBearer}}"),
+    ];
+    apikey_req
+        .scripts
+        .push_pre_request(r#"pm.variables.set("scriptSecretHdr", "SCRIPT_PRIVATE_HDR_999");"#);
+
+    let apikey_res =
+        execute_single_request(&col, Some(&env), &apikey_req, &RunConfig::default(), None).await;
+    assert_eq!(apikey_res.status, RequestStatus::Passed, "{apikey_res:?}");
+
+    // Server actually received the real plaintext values on the wire.
+    let echoed: Value = apikey_res.response.as_ref().unwrap().json().unwrap();
+    assert_eq!(
+        echoed["headers"]["x-api-key"].as_str(),
+        Some("NONSECRET_ENV_APIKEY_456")
+    );
+    assert_eq!(
+        echoed["headers"]["x-private-secret"].as_str(),
+        Some("SCRIPT_PRIVATE_HDR_999")
+    );
+    assert_eq!(
+        echoed["headers"]["x-env-secret-hdr"].as_str(),
+        Some("NONSECRET_HDR_VAL_321")
+    );
+    assert_eq!(
+        echoed["headers"]["authorization"].as_str(),
+        Some("Bearer NONSECRET_ENV_BEARER_123")
+    );
+
+    // Neither sent_request nor timeline.hops[*].request_headers may leak any of those values.
+    let sent = apikey_res.sent_request.as_ref().expect("sent_request");
+    let tl = apikey_res.timeline.as_ref().expect("timeline");
+    assert_eq!(tl.hops.len(), 1);
+    for headers in [&sent.headers, &tl.hops[0].request_headers] {
+        let find_hdr = |target: &str| {
+            headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(target))
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(find_hdr("x-api-key"), Some(REDACTED_PLACEHOLDER));
+        assert_eq!(find_hdr("x-private-secret"), Some(REDACTED_PLACEHOLDER));
+        assert_eq!(find_hdr("x-env-secret-hdr"), Some(REDACTED_PLACEHOLDER));
+        assert_eq!(
+            find_hdr("authorization"),
+            Some(format!("Bearer {REDACTED_PLACEHOLDER}").as_str())
+        );
+    }
+    let sent_json = serde_json::to_string(sent).unwrap();
+    let tl_json = serde_json::to_string(tl).unwrap();
+    for forbidden in [
+        "NONSECRET_ENV_APIKEY_456",
+        "SCRIPT_PRIVATE_HDR_999",
+        "NONSECRET_HDR_VAL_321",
+        "NONSECRET_ENV_BEARER_123",
+    ] {
+        assert!(
+            !sent_json.contains(forbidden),
+            "leaked {forbidden} in {sent_json}"
+        );
+        assert!(
+            !tl_json.contains(forbidden),
+            "leaked {forbidden} in {tl_json}"
+        );
+    }
 }

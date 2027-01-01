@@ -788,12 +788,12 @@ fn find_path_range(url: &str) -> Option<Range<usize>> {
             i = next;
             continue;
         }
-        let b = url.as_bytes()[i];
-        if b == b'?' || b == b'#' {
+        let ch = url[i..].chars().next().expect("valid char boundary");
+        if ch == '?' || ch == '#' {
             path_end = i;
             break;
         }
-        i += 1;
+        i += ch.len_utf8();
     }
 
     let prefix = &url[..path_end];
@@ -811,11 +811,12 @@ fn find_path_range(url: &str) -> Option<Range<usize>> {
             scheme_sep = Some(j);
             break;
         }
-        if prefix.as_bytes()[j] == b'/' {
+        let ch = prefix[j..].chars().next().expect("valid char boundary");
+        if ch == '/' {
             first_slash = Some(j);
             break;
         }
-        j += 1;
+        j += ch.len_utf8();
     }
 
     if let Some(sep) = scheme_sep {
@@ -825,10 +826,11 @@ fn find_path_range(url: &str) -> Option<Range<usize>> {
                 k = next;
                 continue;
             }
-            if prefix.as_bytes()[k] == b'/' {
+            let ch = prefix[k..].chars().next().expect("valid char boundary");
+            if ch == '/' {
                 return Some(k..path_end);
             }
-            k += 1;
+            k += ch.len_utf8();
         }
         None
     } else {
@@ -845,11 +847,12 @@ fn split_path_segments_outside_templates(path: &str) -> Vec<&str> {
             i = next;
             continue;
         }
-        if path.as_bytes()[i] == b'/' {
+        let ch = path[i..].chars().next().expect("valid char boundary");
+        if ch == '/' {
             segments.push(&path[seg_start..i]);
             seg_start = i + 1;
         }
-        i += 1;
+        i += ch.len_utf8();
     }
     segments.push(&path[seg_start..]);
     segments
