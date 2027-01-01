@@ -12,7 +12,7 @@ import {
 
 async function renderApp(backend: MemoryBackend) {
   render(<App backend={backend} />);
-  await screen.findByRole("heading", { name: "批量运行" });
+  await screen.findByRole("tablist", { name: "工作台标签页" });
 }
 
 function setupBackend() {

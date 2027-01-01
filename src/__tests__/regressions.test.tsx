@@ -14,7 +14,7 @@ import type { RunProgress, RunResultDto } from "../types";
 
 async function renderApp(backend: MemoryBackend) {
   render(<App backend={backend} />);
-  await screen.findByRole("heading", { name: "批量运行" });
+  await screen.findByRole("tablist", { name: "工作台标签页" });
 }
 
 function deferred<T>() {
@@ -205,6 +205,8 @@ describe("T7-A2 回归修复", () => {
     );
 
     await renderApp(backend);
+    fireEvent.click(screen.getByRole("button", { name: "批量运行" }));
+    await screen.findByRole("heading", { name: "批量运行" });
     await waitFor(() => {
       expect(backend.listeners.get("run_finished")?.size ?? 0).toBeGreaterThan(0);
     });

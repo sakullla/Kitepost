@@ -13,7 +13,7 @@ import {
 
 async function renderApp(backend: MemoryBackend) {
   render(<App backend={backend} />);
-  await screen.findByRole("heading", { name: "批量运行" });
+  await screen.findByRole("tablist", { name: "工作台标签页" });
 }
 
 describe("集合、历史、环境与鉴权交互", () => {
@@ -64,10 +64,12 @@ describe("集合、历史、环境与鉴权交互", () => {
 
     fireEvent.click(screen.getByRole("tab", { name: "集合" }));
     fireEvent.click(screen.getByRole("button", { name: /^GET\s+当前用户$/ }));
-    fireEvent.click(screen.getByRole("button", { name: "放弃修改" }));
     expect((screen.getByLabelText("请求 URL") as HTMLInputElement).value).toBe(
       "{{baseUrl}}/current",
     );
+    // Closing the dirty history tab asks for confirmation.
+    fireEvent.click(screen.getByRole("button", { name: "关闭标签 旧请求" }));
+    fireEvent.click(screen.getByRole("button", { name: "放弃并关闭" }));
 
     fireEvent.click(screen.getByRole("tab", { name: "历史" }));
     fireEvent.click(screen.getByRole("button", { name: "清空历史" }));

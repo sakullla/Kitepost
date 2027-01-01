@@ -11,7 +11,7 @@ import { MemoryBackend } from "../test/memoryBackend";
 
 async function open(backend: MemoryBackend) {
   render(<App backend={backend} />);
-  await screen.findByRole("heading", { name: "批量运行" });
+  await screen.findByRole("tablist", { name: "工作台标签页" });
 }
 
 function click(name: string) {
@@ -44,15 +44,15 @@ describe("日常调试", () => {
     expect(backend.collections).toEqual([]);
   });
 
-  it("临时请求保存完整副本，取消切换保留草稿，重复保存不创建副本", async () => {
+  it("临时请求保存完整副本，取消关闭保留草稿，重复保存不创建副本", async () => {
     const backend = new MemoryBackend({ collections: [makeCollection("本地", [])] });
     await open(backend);
-    click("新建临时请求 Ctrl / ⌘ N");
+    fireEvent.click(screen.getByRole("button", { name: /新建临时请求/ }));
     enter("请求名称", "健康检查");
     enter("请求 URL", "http://127.0.0.1/ping");
     click("添加参数");
     enter("参数名 1", "version");
-    fireEvent.keyDown(window, { key: "n", metaKey: true });
+    fireEvent.keyDown(window, { key: "w", metaKey: true });
     expect(screen.getByRole("dialog")).toHaveTextContent("健康检查");
     click("取消");
     expect(screen.getByLabelText("参数名 1")).toHaveValue("version");

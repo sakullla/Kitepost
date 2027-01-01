@@ -1,17 +1,24 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { tauriBackend, type Backend } from "./backend";
-import { ConfirmDialog, type Confirmation } from "./components/Modal";
+import { CommandPalette } from "./components/CommandPalette";
 import { ContainerEditor } from "./components/ContainerEditor";
 import { CurlExportDialog, CurlImportDialog } from "./components/CurlDialogs";
 import { ImportExportDialog } from "./components/ImportExportDialog";
-import { RequestEditor, type DraftKind } from "./components/RequestEditor";
-import { ResponsePanel, type ResponseState } from "./components/ResponsePanel";
+import { VariablesEditor } from "./components/KeyValueEditor";
+import { ConfirmDialog, Modal, type Confirmation } from "./components/Modal";
+import { RequestEditor } from "./components/RequestEditor";
+import { ResponsePanel } from "./components/ResponsePanel";
 import { RunPanel } from "./components/RunPanel";
 import { Sidebar, type SidebarTab } from "./components/Sidebar";
+import { SidebarResizer, SplitPane } from "./components/SplitPane";
+import { TabBar } from "./components/TabBar";
 import {
-  clone,
-  createEmptyRequest,
+  SHORTCUT_DEFINITIONS,
+  formatShortcut,
+  useShortcuts,
+} from "./hooks/useShortcuts";
+import {
   effectiveAuth,
   errorKindLabel,
   findFolderInCollection,
@@ -19,14 +26,49 @@ import {
   findRequestInCollection,
   formatTimestamp,
   itemToFolder,
-  itemToRequest,
-  newId,
   normalizeError,
 } from "./lib";
+import {
+  IDLE_RESPONSE,
+  activateTab,
+  createCollectionRequestTab,
+  createCollectionTab,
+  createCurlRequestTab,
+  createEnvironmentTab,
+  createFolderTab,
+  createHistoryRequestTab,
+  createNewRequestTab,
+  createWorkbenchState,
+  cycleTab,
+  getActiveTab,
+  getCloseTargetIds,
+  getDirtyTabs,
+  getTabTitle,
+  openOrActivateTab,
+  pruneDeletedTabs,
+  removeTabs,
+  updateTab,
+  type CloseTabScope,
+  type RequestTab,
+  type WorkbenchState,
+  type WorkbenchTab,
+} from "./state/workbench";
+import {
+  DEFAULT_APP_PREFS,
+  DEFAULT_UI_PREFS,
+  THEME_MODES,
+  applyTheme,
+  clampSidebarWidth,
+  clampSplitRatio,
+  nextThemeMode,
+  normalizeAppPreferences,
+  subscribeSystemTheme,
+  themeModeLabel,
+} from "./theme";
 import type {
+  AppPreferences,
   Collection,
   CurlImportDto,
-  CurlWarning,
   Environment,
   Folder,
   HistoryEntry,
@@ -35,47 +77,18 @@ import type {
   Request,
   SendRequestArgs,
   Settings,
+  SplitDirection,
+  StoredCookie,
+  ThemeMode,
+  UiPreferences,
   UnknownFieldWarning,
   WorkspaceSnapshot,
 } from "./types";
-
-interface RequestSelection {
-  kind: "request";
-  draft: Request;
-  collectionId: string | null;
-  source: DraftKind;
-  dirty: boolean;
-  curlWarnings: CurlWarning[];
-  curlBlocked: boolean;
-}
-
-interface ContainerSelection {
-  kind: "container";
-  target: "collection" | "folder";
-  collectionId: string;
-  folderId: string | null;
-  value: Collection | Folder;
-  dirty: boolean;
-}
-
-type Selection =
-  | { kind: "none" }
-  | RequestSelection
-  | ContainerSelection;
 
 interface Notice {
   kind: "info" | "error";
   message: string;
 }
-
-const IDLE_RESPONSE: ResponseState = {
-  loading: false,
-  result: null,
-  error: null,
-  locallyCancelled: false,
-};
-
-const COMPACT_WINDOW = "(max-width: 1120px)";
 
 function findFolderChain(collection: Collection, folderId: string): Folder[] | null {
   const walk = (items: Item[], chain: Folder[]): Folder[] | null => {
@@ -116,6 +129,209 @@ function effectiveFolderAuth(
   return collection.auth.type === "inherit" ? { type: "none" } : collection.auth;
 }
 
+function QuickSettingsModal({
+  ui,
+  dataDir,
+  onSetTheme,
+  onSetSplitDirection,
+  onToggleSidebar,
+  onResetLayout,
+  onClose,
+}: {
+  ui: UiPreferences;
+  dataDir: string;
+  onSetTheme: (mode: ThemeMode) => void;
+  onSetSplitDirection: (direction: SplitDirection) => void;
+  onToggleSidebar: () => void;
+  onResetLayout: () => void;
+  onClose: () => void;
+}) {
+  return (
+    <Modal label="工作区设置与外观偏好" className="settings-modal" onClose={onClose}>
+      <div className="modal-header">
+        <h2>工作区设置与外观偏好</h2>
+        <button type="button" className="secondary-button small" onClick={onClose}>
+          关闭
+        </button>
+      </div>
+      <div className="modal-body">
+        <section className="modal-section">
+          <h3>外观主题</h3>
+          <div className="segmented-control" role="radiogroup" aria-label="主题模式">
+            {THEME_MODES.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                role="radio"
+                aria-checked={ui.theme === item.id}
+                className={`segmented-option${ui.theme === item.id ? " active" : ""}`}
+                onClick={() => onSetTheme(item.id)}
+              >
+                {item.label}
+              </button>
+            ))}
+          </div>
+        </section>
+
+        <section className="modal-section">
+          <h3>工作区布局</h3>
+          <div className="button-row">
+            <div className="segmented-control" role="radiogroup" aria-label="分栏布局方向">
+              <button
+                type="button"
+                role="radio"
+                aria-checked={ui.split_direction === "horizontal"}
+                className={`segmented-option${ui.split_direction === "horizontal" ? " active" : ""}`}
+                onClick={() => onSetSplitDirection("horizontal")}
+              >
+                左右分栏
+              </button>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={ui.split_direction === "vertical"}
+                className={`segmented-option${ui.split_direction === "vertical" ? " active" : ""}`}
+                onClick={() => onSetSplitDirection("vertical")}
+              >
+                上下分栏
+              </button>
+            </div>
+            <button type="button" className="secondary-button small" onClick={onToggleSidebar}>
+              {ui.sidebar_collapsed ? "展开侧栏" : "折叠侧栏"}
+            </button>
+            <button type="button" className="secondary-button small" onClick={onResetLayout}>
+              重置布局
+            </button>
+          </div>
+          <p className="hint">
+            当前侧栏宽度：{ui.sidebar_width}px · 分栏比例：{Math.round(ui.split_ratio * 100)}%
+          </p>
+        </section>
+
+        {dataDir && (
+          <section className="modal-section">
+            <h3>本地工作区目录</h3>
+            <code className="path-code">{dataDir}</code>
+          </section>
+        )}
+
+        <section className="modal-section">
+          <h3>快捷键一览</h3>
+          <ul className="shortcut-cheatsheet">
+            {SHORTCUT_DEFINITIONS.map((item) => (
+              <li key={item.id}>
+                <span>{item.label}</span>
+                <kbd className="shortcut-kbd">{formatShortcut(item.spec)}</kbd>
+              </li>
+            ))}
+          </ul>
+        </section>
+      </div>
+    </Modal>
+  );
+}
+
+function QuickCookieModal({
+  backend,
+  onClose,
+}: {
+  backend: Backend;
+  onClose: () => void;
+}) {
+  const [cookies, setCookies] = useState<StoredCookie[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const list = await backend.listCookies();
+      setCookies(list);
+    } catch (err) {
+      setError(normalizeError(err).message);
+    } finally {
+      setLoading(false);
+    }
+  }, [backend]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const clearAll = async () => {
+    try {
+      await backend.clearCookies(null);
+      await load();
+    } catch (err) {
+      setError(normalizeError(err).message);
+    }
+  };
+
+  return (
+    <Modal label="Cookie 管理器" onClose={onClose}>
+      <div className="modal-header">
+        <h2>Cookie 管理器</h2>
+        <button type="button" className="secondary-button small" onClick={onClose}>
+          关闭
+        </button>
+      </div>
+      <div className="modal-body">
+        {error && (
+          <div className="banner error" role="alert">
+            {error}
+          </div>
+        )}
+        {loading ? (
+          <p className="muted">正在加载 Cookie…</p>
+        ) : cookies.length === 0 ? (
+          <p className="muted">当前会话暂无 Cookie。</p>
+        ) : (
+          <>
+            <table className="headers-table">
+              <thead>
+                <tr>
+                  <th>Domain</th>
+                  <th>Path</th>
+                  <th>Name</th>
+                  <th>属性</th>
+                </tr>
+              </thead>
+              <tbody>
+                {cookies.map((cookie) => (
+                  <tr key={`${cookie.domain}:${cookie.path}:${cookie.name}`}>
+                    <td>{cookie.domain}</td>
+                    <td>{cookie.path}</td>
+                    <td>{cookie.name}</td>
+                    <td>
+                      {[
+                        cookie.http_only ? "HttpOnly" : "",
+                        cookie.secure ? "Secure" : "",
+                        cookie.same_site ?? "",
+                      ]
+                        .filter(Boolean)
+                        .join(" · ") || "—"}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            <div className="button-row">
+              <button
+                type="button"
+                className="secondary-button small danger-outline"
+                onClick={() => void clearAll()}
+              >
+                清空全部 Cookie
+              </button>
+            </div>
+          </>
+        )}
+      </div>
+    </Modal>
+  );
+}
+
 export default function App({ backend = tauriBackend }: { backend?: Backend }) {
   const [collections, setCollections] = useState<Collection[]>([]);
   const [environments, setEnvironments] = useState<Environment[]>([]);
@@ -127,36 +343,28 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
   const [initError, setInitError] = useState<KitepostError | null>(null);
   const [notice, setNotice] = useState<Notice | null>(null);
 
+  const [appPrefs, setAppPrefs] = useState<AppPreferences>(DEFAULT_APP_PREFS);
+  const appPrefsRef = useRef<AppPreferences>(appPrefs);
+  appPrefsRef.current = appPrefs;
+
   const [sidebarTab, setSidebarTab] = useState<SidebarTab>("collections");
-  const [selectedKey, setSelectedKey] = useState<string | null>(null);
-  const [selection, setSelection] = useState<Selection>({ kind: "none" });
-  const [response, setResponse] = useState<ResponseState>(IDLE_RESPONSE);
+  const [workbench, setWorkbench] = useState<WorkbenchState>(createWorkbenchState);
+  const workbenchRef = useRef<WorkbenchState>(workbench);
+  workbenchRef.current = workbench;
 
   const [confirmation, setConfirmation] = useState<Confirmation | null>(null);
-  const [compact, setCompact] = useState(() => !!window.matchMedia?.(COMPACT_WINDOW).matches);
-  const [runVisible, setRunVisible] = useState(!compact);
-  const showingRunOnly = compact && runVisible;
+  const [runVisible, setRunVisible] = useState(false);
   const [saving, setSaving] = useState(false);
   const [showImportExport, setShowImportExport] = useState(false);
   const [showCurlImport, setShowCurlImport] = useState(false);
   const [showCurlExport, setShowCurlExport] = useState(false);
+  const [showCommandPalette, setShowCommandPalette] = useState(false);
+  const [showSettings, setShowSettings] = useState(false);
+  const [showCookieManager, setShowCookieManager] = useState(false);
 
   const requestSeqRef = useRef(0);
-  const activeSendRef = useRef<{ seq: number; requestId: string } | null>(null);
+  const activeSendsRef = useRef<Map<string, { seq: number; requestId: string }>>(new Map());
   const savingRef = useRef(false);
-  const selectionRef = useRef<Selection>(selection);
-  selectionRef.current = selection;
-
-  useEffect(() => {
-    const media = window.matchMedia?.(COMPACT_WINDOW);
-    if (!media) return;
-    const resize = () => {
-      setCompact(media.matches);
-      setRunVisible(!media.matches);
-    };
-    media.addEventListener("change", resize);
-    return () => media.removeEventListener("change", resize);
-  }, []);
 
   const applyWorkspace = useCallback((snapshot: WorkspaceSnapshot) => {
     setDataDir(snapshot.data_dir);
@@ -175,18 +383,24 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
     return snapshot;
   }, [backend, applyWorkspace]);
 
+  // Load workspace and application UI preferences together on startup.
   useEffect(() => {
     let cancelled = false;
-    backend
-      .getWorkspace()
-      .then((snapshot) => {
-        if (!cancelled) {
-          applyWorkspace(snapshot);
+    Promise.allSettled([backend.getWorkspace(), backend.getAppPrefs()])
+      .then(([workspaceOutcome, prefsOutcome]) => {
+        if (cancelled) return;
+        if (prefsOutcome.status === "fulfilled") {
+          const normalized = normalizeAppPreferences(prefsOutcome.value);
+          appPrefsRef.current = normalized;
+          setAppPrefs(normalized);
+          applyTheme(normalized.ui.theme);
+        } else {
+          applyTheme(DEFAULT_UI_PREFS.theme);
         }
-      })
-      .catch((error) => {
-        if (!cancelled) {
-          setInitError(normalizeError(error));
+        if (workspaceOutcome.status === "fulfilled") {
+          applyWorkspace(workspaceOutcome.value);
+        } else {
+          setInitError(normalizeError(workspaceOutcome.reason));
         }
       })
       .finally(() => {
@@ -199,14 +413,90 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
     };
   }, [backend, applyWorkspace]);
 
-  const activeEnvironmentId = settings.active_environment_id ?? null;
+  // Sync theme to document root and follow system color scheme changes.
+  useEffect(() => {
+    applyTheme(appPrefs.ui.theme);
+    if (appPrefs.ui.theme !== "system") return;
+    return subscribeSystemTheme(() => {
+      applyTheme("system");
+    });
+  }, [appPrefs.ui.theme]);
 
-  const resetResponse = useCallback(() => {
-    const active = activeSendRef.current;
-    if (active) void backend.cancelRequest(active.seq, active.requestId).catch(() => undefined);
-    activeSendRef.current = null;
-    setResponse(IDLE_RESPONSE);
-  }, [backend]);
+  const updateUiPrefs = useCallback(
+    (patch: Partial<UiPreferences>, persist = true) => {
+      const current = appPrefsRef.current;
+      const nextUi: UiPreferences = {
+        ...current.ui,
+        ...patch,
+        sidebar_width:
+          patch.sidebar_width !== undefined
+            ? clampSidebarWidth(patch.sidebar_width)
+            : current.ui.sidebar_width,
+        split_ratio:
+          patch.split_ratio !== undefined
+            ? clampSplitRatio(patch.split_ratio)
+            : current.ui.split_ratio,
+      };
+      const nextPrefs: AppPreferences = {
+        ...current,
+        ui: nextUi,
+      };
+      appPrefsRef.current = nextPrefs;
+      setAppPrefs(nextPrefs);
+      if (patch.theme !== undefined) {
+        applyTheme(nextUi.theme);
+      }
+      if (persist) {
+        void backend.saveAppPrefs(nextPrefs).catch(() => undefined);
+      }
+    },
+    [backend],
+  );
+
+  const setThemeMode = useCallback(
+    (mode: ThemeMode) => {
+      updateUiPrefs({ theme: mode }, true);
+    },
+    [updateUiPrefs],
+  );
+
+  const cycleThemeMode = useCallback(() => {
+    updateUiPrefs({ theme: nextThemeMode(appPrefsRef.current.ui.theme) }, true);
+  }, [updateUiPrefs]);
+
+  const setSplitDirection = useCallback(
+    (direction: SplitDirection) => {
+      updateUiPrefs({ split_direction: direction }, true);
+    },
+    [updateUiPrefs],
+  );
+
+  const toggleSplitDirection = useCallback(() => {
+    const next: SplitDirection =
+      appPrefsRef.current.ui.split_direction === "horizontal" ? "vertical" : "horizontal";
+    updateUiPrefs({ split_direction: next }, true);
+  }, [updateUiPrefs]);
+
+  const toggleSidebarCollapsed = useCallback(() => {
+    updateUiPrefs({ sidebar_collapsed: !appPrefsRef.current.ui.sidebar_collapsed }, true);
+  }, [updateUiPrefs]);
+
+  const resetLayout = useCallback(() => {
+    updateUiPrefs(
+      {
+        sidebar_width: DEFAULT_UI_PREFS.sidebar_width,
+        split_ratio: DEFAULT_UI_PREFS.split_ratio,
+        split_direction: DEFAULT_UI_PREFS.split_direction,
+        sidebar_collapsed: false,
+      },
+      true,
+    );
+  }, [updateUiPrefs]);
+
+  const activeEnvironmentId = settings.active_environment_id ?? null;
+  const activeTab = useMemo(() => getActiveTab(workbench), [workbench]);
+  const selectedKey =
+    activeTab && activeTab.kind !== "environment" ? activeTab.entityKey : null;
 
   const reportError = useCallback((error: unknown) => {
     const normalized = normalizeError(error);
@@ -230,42 +520,72 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
   );
 
   // ---------------------------------------------------------------------
-  // Selection helpers
+  // Tab lifecycle helpers
   // ---------------------------------------------------------------------
 
-  const navigate = useCallback((key: string | null, next: Selection) => {
-    const current = selectionRef.current;
-    if (compact) setRunVisible(false);
-    if (key && selectedKey === key && current.kind !== "none") return;
-    const proceed = () => {
-      resetResponse();
-      setSelectedKey(key);
-      setSelection(next);
-    };
-    if (current.kind !== "none" && current.dirty) {
-      const name = current.kind === "request" ? current.draft.name : current.value.name;
-      setConfirmation({
-        title: "放弃未保存的修改？",
-        message: `「${name || "未命名"}」中的修改将丢失。可以取消并先保存。`,
-        action: "放弃修改",
-        proceed,
-      });
-    } else {
-      proceed();
-    }
-  }, [compact, resetResponse, selectedKey]);
+  const cleanupRemovedTabs = useCallback(
+    (removed: WorkbenchTab[]) => {
+      for (const tab of removed) {
+        if (tab.kind !== "request") continue;
+        const active = activeSendsRef.current.get(tab.id);
+        if (active) {
+          activeSendsRef.current.delete(tab.id);
+          void backend.cancelRequest(active.seq, active.requestId, tab.id).catch(() => undefined);
+        }
+        const responseId = tab.response.result?.response?.response_id;
+        if (responseId) {
+          void backend.releaseResponse(responseId).catch(() => undefined);
+        }
+      }
+    },
+    [backend],
+  );
+
+  const commitCloseTabs = useCallback(
+    (tabIds: string[]) => {
+      const { nextState, removed } = removeTabs(workbenchRef.current, tabIds);
+      if (removed.length === 0) return;
+      workbenchRef.current = nextState;
+      setWorkbench(nextState);
+      cleanupRemovedTabs(removed);
+    },
+    [cleanupRemovedTabs],
+  );
+
+  const requestCloseTabs = useCallback(
+    (scope: CloseTabScope, anchorTabId?: string) => {
+      const current = workbenchRef.current;
+      const targetIds = getCloseTargetIds(current, scope, anchorTabId);
+      if (targetIds.length === 0) return;
+      const dirtyTabs = getDirtyTabs(current, targetIds);
+      if (dirtyTabs.length === 0) {
+        commitCloseTabs(targetIds);
+        return;
+      }
+      if (dirtyTabs.length === 1) {
+        const title = getTabTitle(dirtyTabs[0]);
+        setConfirmation({
+          title: "放弃未保存的修改？",
+          message: `「${title}」中的修改将丢失。可以取消并先保存。`,
+          action: "放弃并关闭",
+          proceed: () => commitCloseTabs(targetIds),
+        });
+      } else {
+        const preview = dirtyTabs.slice(0, 3).map(getTabTitle).join("、");
+        setConfirmation({
+          title: `关闭 ${dirtyTabs.length} 个未保存的标签页？`,
+          message: `以下标签页包含未保存修改：${preview}${dirtyTabs.length > 3 ? " 等" : ""}。关闭后修改将丢失。`,
+          action: "全部放弃并关闭",
+          proceed: () => commitCloseTabs(targetIds),
+        });
+      }
+    },
+    [commitCloseTabs],
+  );
 
   const newRequest = useCallback(() => {
-    navigate(null, {
-      kind: "request",
-      draft: createEmptyRequest("未命名请求"),
-      collectionId: null,
-      source: "new",
-      dirty: false,
-      curlWarnings: [],
-      curlBlocked: false,
-    });
-  }, [navigate]);
+    setWorkbench((state) => openOrActivateTab(state, createNewRequestTab("未命名请求")));
+  }, []);
 
   const confirmRemoval = useCallback((name: string, proceed: () => void, children = false) => {
     setConfirmation({
@@ -277,68 +597,29 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
   }, []);
 
   const openRequest = useCallback(
-    (
-      collection: Collection,
-      request: Request & { type?: string },
-    ) => {
-      const clean = itemToRequest(request);
-      navigate(`request:${clean.id}`, {
-        kind: "request",
-        draft: clone(clean),
-        collectionId: collection.id,
-        source: "collection",
-        dirty: false,
-        curlWarnings: [],
-        curlBlocked: false,
-      });
+    (collection: Collection, request: Request & { type?: string }) => {
+      setWorkbench((state) =>
+        openOrActivateTab(state, createCollectionRequestTab(collection, request)),
+      );
     },
-    [navigate],
+    [],
   );
 
-  const openCollection = useCallback(
-    (collection: Collection) => {
-      navigate(`collection:${collection.id}`, {
-        kind: "container",
-        target: "collection",
-        collectionId: collection.id,
-        folderId: null,
-        value: clone(collection),
-        dirty: false,
-      });
-    },
-    [navigate],
-  );
+  const openCollection = useCallback((collection: Collection) => {
+    setWorkbench((state) => openOrActivateTab(state, createCollectionTab(collection)));
+  }, []);
 
-  const openFolder = useCallback(
-    (collection: Collection, folder: Folder) => {
-      navigate(`folder:${folder.id}`, {
-        kind: "container",
-        target: "folder",
-        collectionId: collection.id,
-        folderId: folder.id,
-        value: clone(itemToFolder(folder as Folder)),
-        dirty: false,
-      });
-    },
-    [navigate],
-  );
+  const openFolder = useCallback((collection: Collection, folder: Folder) => {
+    setWorkbench((state) => openOrActivateTab(state, createFolderTab(collection, folder)));
+  }, []);
 
-  const openHistoryEntry = useCallback(
-    (entry: HistoryEntry) => {
-      const draft = clone(entry.request);
-      draft.id = newId();
-      navigate(`history:${entry.id}`, {
-        kind: "request",
-        draft,
-        collectionId: null,
-        source: "history",
-        dirty: false,
-        curlWarnings: [],
-        curlBlocked: false,
-      });
-    },
-    [navigate],
-  );
+  const openHistoryEntry = useCallback((entry: HistoryEntry) => {
+    setWorkbench((state) => openOrActivateTab(state, createHistoryRequestTab(entry)));
+  }, []);
+
+  const openEnvironmentTab = useCallback((environment: Environment) => {
+    setWorkbench((state) => openOrActivateTab(state, createEnvironmentTab(environment)));
+  }, []);
 
   // ---------------------------------------------------------------------
   // Collections / folders / requests
@@ -359,13 +640,14 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
       await runAction(async () => {
         await backend.renameCollection(id, name);
         await reloadWorkspace();
-        setSelection((current) =>
-          current.kind === "container" &&
-          current.target === "collection" &&
-          current.collectionId === id
-            ? { ...current, value: { ...current.value, name } }
-            : current,
-        );
+        setWorkbench((state) => ({
+          ...state,
+          tabs: state.tabs.map((tab) =>
+            tab.kind === "container" && tab.target === "collection" && tab.collectionId === id
+              ? { ...tab, value: { ...tab.value, name } }
+              : tab,
+          ),
+        }));
       });
     },
     [backend, reloadWorkspace, runAction],
@@ -373,18 +655,17 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
 
   const refreshAfterDelete = useCallback(async () => {
     const snapshot = await reloadWorkspace();
-    const current = selectionRef.current;
-    if (current.kind === "none" || !current.collectionId) return;
-    const collection = snapshot.collections.find((item) => item.id === current.collectionId);
-    const exists = collection && (current.kind === "request"
-      ? findRequestInCollection(collection, current.draft.id)
-      : !current.folderId || findFolderInCollection(collection, current.folderId));
-    if (!exists) {
-      resetResponse();
-      setSelectedKey(null);
-      setSelection({ kind: "none" });
+    const { nextState, removed } = pruneDeletedTabs(
+      workbenchRef.current,
+      snapshot.collections,
+      snapshot.environments,
+    );
+    if (removed.length > 0) {
+      workbenchRef.current = nextState;
+      setWorkbench(nextState);
+      cleanupRemovedTabs(removed);
     }
-  }, [reloadWorkspace, resetResponse]);
+  }, [cleanupRemovedTabs, reloadWorkspace]);
 
   const handleDeleteCollection = useCallback(
     async (id: string) => {
@@ -429,9 +710,6 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
   const handleRenameItem = useCallback(
     async (collectionId: string, item: Item, name: string) => {
       await runAction(async () => {
-        // Fetch the latest collection before renaming: the sidebar item is a
-        // render snapshot and must not overwrite newer structure (saveRequest
-        // / saveFolder replace the full request/folder node on the backend).
         const latestCollection = await backend.getCollection(collectionId);
         if (item.type === "request") {
           const latest = findRequestInCollection(latestCollection, item.id);
@@ -443,13 +721,16 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
           }
           const request = { ...latest, name };
           await backend.saveRequest(collectionId, request);
-          setSelection((current) =>
-            current.kind === "request" &&
-            current.collectionId === collectionId &&
-            current.draft.id === item.id
-              ? { ...current, draft: { ...current.draft, name } }
-              : current,
-          );
+          setWorkbench((state) => ({
+            ...state,
+            tabs: state.tabs.map((tab) =>
+              tab.kind === "request" &&
+              tab.collectionId === collectionId &&
+              tab.draft.id === item.id
+                ? { ...tab, draft: { ...tab.draft, name } }
+                : tab,
+            ),
+          }));
         } else {
           const latest = findFolderInCollection(latestCollection, item.id);
           if (!latest) {
@@ -460,13 +741,14 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
           }
           const folder = { ...latest, name };
           await backend.saveFolder(collectionId, folder);
-          setSelection((current) =>
-            current.kind === "container" &&
-            current.target === "folder" &&
-            current.folderId === item.id
-              ? { ...current, value: { ...current.value, name } }
-              : current,
-          );
+          setWorkbench((state) => ({
+            ...state,
+            tabs: state.tabs.map((tab) =>
+              tab.kind === "container" && tab.target === "folder" && tab.folderId === item.id
+                ? { ...tab, value: { ...tab.value, name } }
+                : tab,
+            ),
+          }));
         }
         await reloadWorkspace();
       });
@@ -542,15 +824,13 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
       await runAction(async () => {
         await backend.deleteEnvironment(id);
         if (activeEnvironmentId === id) {
-          // The backend does not clear active_environment_id on delete; clear
-          // it explicitly so later sends/runs never reference a removed env.
           const nextSettings = await backend.setActiveEnvironment(null);
           setSettings(nextSettings);
         }
-        await reloadWorkspace();
+        await refreshAfterDelete();
       });
     },
-    [activeEnvironmentId, backend, reloadWorkspace, runAction],
+    [activeEnvironmentId, backend, refreshAfterDelete, runAction],
   );
 
   const changeEnvironment = useCallback(
@@ -572,21 +852,28 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
     }, "已清空历史");
   }, [backend, reloadWorkspace, runAction]);
 
-  // Stable callbacks let the sidebar skip rebuilding the entire collection
-  // tree on every keystroke in the request editor.
-  const askDeleteCollection = useCallback(async (id: string) => {
-    const name = collections.find((item) => item.id === id)?.name ?? "集合";
-    confirmRemoval(name, () => void handleDeleteCollection(id), true);
-  }, [collections, confirmRemoval, handleDeleteCollection]);
+  const askDeleteCollection = useCallback(
+    async (id: string) => {
+      const name = collections.find((item) => item.id === id)?.name ?? "集合";
+      confirmRemoval(name, () => void handleDeleteCollection(id), true);
+    },
+    [collections, confirmRemoval, handleDeleteCollection],
+  );
 
-  const askDeleteItem = useCallback(async (id: string, item: Item) => {
-    confirmRemoval(item.name, () => void handleDeleteItem(id, item), item.type === "folder");
-  }, [confirmRemoval, handleDeleteItem]);
+  const askDeleteItem = useCallback(
+    async (id: string, item: Item) => {
+      confirmRemoval(item.name, () => void handleDeleteItem(id, item), item.type === "folder");
+    },
+    [confirmRemoval, handleDeleteItem],
+  );
 
-  const askDeleteEnvironment = useCallback(async (id: string) => {
-    const name = environments.find((item) => item.id === id)?.name ?? "环境";
-    confirmRemoval(name, () => void handleDeleteEnvironment(id));
-  }, [confirmRemoval, environments, handleDeleteEnvironment]);
+  const askDeleteEnvironment = useCallback(
+    async (id: string) => {
+      const name = environments.find((item) => item.id === id)?.name ?? "环境";
+      confirmRemoval(name, () => void handleDeleteEnvironment(id));
+    },
+    [confirmRemoval, environments, handleDeleteEnvironment],
+  );
 
   const askClearHistory = useCallback(async () => {
     setConfirmation({
@@ -598,369 +885,539 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
   }, [handleClearHistory]);
 
   // ---------------------------------------------------------------------
-  // Request editor actions
+  // Request tab actions
   // ---------------------------------------------------------------------
 
-  const patchRequest = useCallback((draft: Request) => {
-    setSelection((current) =>
-      current.kind === "request" ? { ...current, draft, dirty: true } : current,
+  const patchRequestTab = useCallback((tabId: string, draft: Request) => {
+    setWorkbench((state) =>
+      updateTab(state, tabId, (tab) =>
+        tab.kind === "request" ? { ...tab, draft, dirty: true } : tab,
+      ),
     );
   }, []);
 
-  const pickMultipartFile = useCallback(async (index: number) => {
-    const current = selectionRef.current;
-    if (current.kind !== "request" || current.draft.body.type !== "multipart") return;
-    const part = current.draft.body.parts[index];
-    if (part?.type !== "file") return;
-    try {
-      const path = await backend.pickOpenFile({ title: "选择上传文件" });
-      if (!path) return;
-      setSelection((latest) => {
-        if (latest.kind !== "request" || latest.draft.body.type !== "multipart" ||
-            latest.draft.body.parts[index] !== part) return latest;
-        const parts = latest.draft.body.parts.slice();
-        parts[index] = { ...part, path };
-        return {
-          ...latest,
-          dirty: true,
-          draft: { ...latest.draft, body: { type: "multipart", parts } },
-        };
-      });
-    } catch (error) {
-      reportError(error);
-    }
-  }, [backend, reportError]);
+  const pickMultipartFile = useCallback(
+    async (tabId: string, index: number) => {
+      const tab = workbenchRef.current.tabs.find((item) => item.id === tabId);
+      if (!tab || tab.kind !== "request" || tab.draft.body.type !== "multipart") return;
+      const part = tab.draft.body.parts[index];
+      if (part?.type !== "file") return;
+      try {
+        const path = await backend.pickOpenFile({ title: "选择上传文件" });
+        if (!path) return;
+        setWorkbench((state) =>
+          updateTab(state, tabId, (latest) => {
+            if (
+              latest.kind !== "request" ||
+              latest.draft.body.type !== "multipart" ||
+              latest.draft.body.parts[index] !== part
+            ) {
+              return latest;
+            }
+            const parts = latest.draft.body.parts.slice();
+            parts[index] = { ...part, path };
+            return {
+              ...latest,
+              dirty: true,
+              draft: { ...latest.draft, body: { type: "multipart", parts } },
+            };
+          }),
+        );
+      } catch (error) {
+        reportError(error);
+      }
+    },
+    [backend, reportError],
+  );
 
-  const persistRequest = useCallback(async (work: () => Promise<void>, message: string) => {
-    if (savingRef.current) return;
-    savingRef.current = true;
-    setSaving(true);
-    try {
-      await runAction(work, message);
-    } finally {
-      savingRef.current = false;
-      setSaving(false);
-    }
-  }, [runAction]);
+  const persistRequest = useCallback(
+    async (work: () => Promise<void>, message: string) => {
+      if (savingRef.current) return;
+      savingRef.current = true;
+      setSaving(true);
+      try {
+        await runAction(work, message);
+      } finally {
+        savingRef.current = false;
+        setSaving(false);
+      }
+    },
+    [runAction],
+  );
 
-  const saveRequest = useCallback(async () => {
-    const current = selectionRef.current;
-    if (current.kind !== "request" || !current.collectionId) {
-      return;
-    }
-    const collectionId = current.collectionId;
-    await persistRequest(async () => {
-      const saved = await backend.saveRequest(collectionId, current.draft);
-      await reloadWorkspace();
-      setSelection((latest) =>
-        latest.kind === "request" && latest === current
-          ? { ...latest, draft: saved, dirty: false, source: "collection" }
-          : latest,
-      );
-    }, `已保存请求「${current.draft.name}」`);
-  }, [backend, reloadWorkspace, persistRequest]);
+  const saveRequestTab = useCallback(
+    async (tabId: string) => {
+      const current = workbenchRef.current.tabs.find((item) => item.id === tabId);
+      if (!current || current.kind !== "request" || !current.collectionId) {
+        return;
+      }
+      const collectionId = current.collectionId;
+      const snapshotDraft = current.draft;
+      await persistRequest(async () => {
+        const saved = await backend.saveRequest(collectionId, snapshotDraft);
+        await reloadWorkspace();
+        setWorkbench((state) =>
+          updateTab(state, tabId, (latest) =>
+            latest.kind === "request" && latest.draft === snapshotDraft
+              ? {
+                  ...latest,
+                  draft: saved,
+                  dirty: false,
+                  source: "collection",
+                  entityKey: `request:${saved.id}`,
+                }
+              : latest,
+          ),
+        );
+      }, `已保存请求「${snapshotDraft.name}」`);
+    },
+    [backend, reloadWorkspace, persistRequest],
+  );
 
-  const saveRequestAs = useCallback(
-    async (targetCollectionId: string) => {
-      const current = selectionRef.current;
-      if (current.kind !== "request" || current.curlBlocked) return;
-      const name = current.draft.name.trim() || "未命名请求";
+  const saveRequestTabAs = useCallback(
+    async (tabId: string, targetCollectionId: string) => {
+      const current = workbenchRef.current.tabs.find((item) => item.id === tabId);
+      if (!current || current.kind !== "request" || current.curlBlocked) return;
+      const snapshotDraft = current.draft;
+      const name = snapshotDraft.name.trim() || "未命名请求";
       await persistRequest(async () => {
         const saved = await backend.createRequest({
           collection_id: targetCollectionId,
           name,
-          draft: current.draft,
+          draft: snapshotDraft,
         });
-        const latest = selectionRef.current;
-        if (latest.kind === "request" && latest.draft.id === current.draft.id) {
-          setSelectedKey(`request:${saved.id}`);
-          setSelection({
-            ...latest,
-            draft: latest === current ? saved : { ...latest.draft, id: saved.id },
-            collectionId: targetCollectionId,
-            source: "collection",
-            dirty: latest !== current,
-          });
-        }
+        setWorkbench((state) =>
+          updateTab(state, tabId, (latest) => {
+            if (latest.kind !== "request" || latest.draft.id !== snapshotDraft.id) {
+              return latest;
+            }
+            const unchanged = latest.draft === snapshotDraft;
+            return {
+              ...latest,
+              entityKey: `request:${saved.id}`,
+              draft: unchanged ? saved : { ...latest.draft, id: saved.id },
+              collectionId: targetCollectionId,
+              source: "collection",
+              dirty: !unchanged,
+            };
+          }),
+        );
         await reloadWorkspace();
       }, `已另存请求「${name}」`);
     },
     [backend, reloadWorkspace, persistRequest],
   );
 
-  const isActiveSend = useCallback((seq: number, requestId: string) => {
-    const active = activeSendRef.current;
-    return (
-      !!active &&
-      active.seq === seq &&
-      active.requestId === requestId
-    );
+  const isActiveSendForTab = useCallback((tabId: string, seq: number, requestId: string) => {
+    const active = activeSendsRef.current.get(tabId);
+    return Boolean(active && active.seq === seq && active.requestId === requestId);
   }, []);
 
-  const send = useCallback(async () => {
-    const current = selectionRef.current;
-    if (current.kind !== "request") {
-      return;
-    }
-    if (activeSendRef.current) return;
-    if (!current.draft.url.trim()) {
-      setNotice({ kind: "error", message: "请先填写请求 URL。" });
-      return;
-    }
-    if (current.curlBlocked) {
-      setNotice({
-        kind: "error",
-        message: "cURL 导入存在未处理警告，已阻止发送。请先确认警告。",
-      });
-      return;
-    }
-    setNotice(null);
-    const seq = requestSeqRef.current + 1;
-    requestSeqRef.current = seq;
-    const requestId = current.draft.id;
-    activeSendRef.current = { seq, requestId };
-    setResponse({
-      loading: true,
-      result: null,
-      error: null,
-      locallyCancelled: false,
-    });
-
-    const args: SendRequestArgs = {
-      request_seq: seq,
-      request_id: requestId,
-      request: current.draft,
-      collection_id: current.collectionId,
-      environment_id: activeEnvironmentId,
-      timeout_ms: null,
-    };
-
-    try {
-      const responseValue = await backend.sendRequest(args);
-      if (!isActiveSend(seq, requestId)) {
+  const sendTab = useCallback(
+    async (tabId: string) => {
+      const current = workbenchRef.current.tabs.find((item) => item.id === tabId);
+      if (!current || current.kind !== "request") {
         return;
       }
-      if (
-        !responseValue.accepted ||
-        responseValue.request_seq !== seq ||
-        responseValue.request_id !== requestId
-      ) {
-        // Superseded or mismatched response: discard its payload and leave the
-        // loading state instead of showing stale data or spinning forever.
-        activeSendRef.current = null;
-        setResponse({
-          loading: false,
-          result: null,
-          error: null,
-          locallyCancelled: false,
+      if (activeSendsRef.current.has(tabId)) return;
+      if (!current.draft.url.trim()) {
+        setNotice({ kind: "error", message: "请先填写请求 URL。" });
+        return;
+      }
+      if (current.curlBlocked) {
+        setNotice({
+          kind: "error",
+          message: "cURL 导入存在未处理警告，已阻止发送。请先确认警告。",
         });
         return;
       }
-      activeSendRef.current = null;
-      if (!responseValue.result) {
-        setResponse({ ...IDLE_RESPONSE, error: { kind: "internal", message: "请求未返回结果，请重试。" } });
+      setNotice(null);
+
+      const previousResponseId = current.response.result?.response?.response_id;
+      if (previousResponseId) {
+        void backend.releaseResponse(previousResponseId).catch(() => undefined);
+      }
+
+      const seq = requestSeqRef.current + 1;
+      requestSeqRef.current = seq;
+      const requestId = current.draft.id;
+      activeSendsRef.current.set(tabId, { seq, requestId });
+
+      setWorkbench((state) =>
+        updateTab(state, tabId, (tab) =>
+          tab.kind === "request"
+            ? {
+                ...tab,
+                response: {
+                  loading: true,
+                  result: null,
+                  error: null,
+                  locallyCancelled: false,
+                },
+              }
+            : tab,
+        ),
+      );
+
+      const args: SendRequestArgs = {
+        tab_id: tabId,
+        request_seq: seq,
+        request_id: requestId,
+        request: current.draft,
+        collection_id: current.collectionId,
+        environment_id: activeEnvironmentId,
+        timeout_ms: null,
+      };
+
+      try {
+        const responseValue = await backend.sendRequest(args);
+        if (!isActiveSendForTab(tabId, seq, requestId)) {
+          return;
+        }
+        if (
+          !responseValue.accepted ||
+          responseValue.request_seq !== seq ||
+          responseValue.request_id !== requestId
+        ) {
+          activeSendsRef.current.delete(tabId);
+          setWorkbench((state) =>
+            updateTab(state, tabId, (tab) =>
+              tab.kind === "request" ? { ...tab, response: IDLE_RESPONSE } : tab,
+            ),
+          );
+          return;
+        }
+        activeSendsRef.current.delete(tabId);
+        if (!responseValue.result) {
+          setWorkbench((state) =>
+            updateTab(state, tabId, (tab) =>
+              tab.kind === "request"
+                ? {
+                    ...tab,
+                    response: {
+                      ...IDLE_RESPONSE,
+                      error: { kind: "internal", message: "请求未返回结果，请重试。" },
+                    },
+                  }
+                : tab,
+            ),
+          );
+          return;
+        }
+        setWorkbench((state) =>
+          updateTab(state, tabId, (tab) =>
+            tab.kind === "request"
+              ? {
+                  ...tab,
+                  response: {
+                    loading: false,
+                    result: responseValue.result ?? null,
+                    error: null,
+                    locallyCancelled: false,
+                  },
+                }
+              : tab,
+          ),
+        );
+        void reloadWorkspace().catch(() => undefined);
+      } catch (error) {
+        if (!isActiveSendForTab(tabId, seq, requestId)) {
+          return;
+        }
+        activeSendsRef.current.delete(tabId);
+        setWorkbench((state) =>
+          updateTab(state, tabId, (tab) =>
+            tab.kind === "request"
+              ? {
+                  ...tab,
+                  response: {
+                    loading: false,
+                    result: null,
+                    error: normalizeError(error),
+                    locallyCancelled: false,
+                  },
+                }
+              : tab,
+          ),
+        );
+      }
+    },
+    [activeEnvironmentId, backend, isActiveSendForTab, reloadWorkspace],
+  );
+
+  const cancelTab = useCallback(
+    async (tabId: string) => {
+      const active = activeSendsRef.current.get(tabId);
+      if (!active) {
         return;
       }
-      setResponse({
-        loading: false,
-        result: responseValue.result,
-        error: null,
-        locallyCancelled: false,
-      });
-      // Refresh history in the background; failures must not disturb the UI.
-      void reloadWorkspace().catch(() => undefined);
-    } catch (error) {
-      if (!isActiveSend(seq, requestId)) {
-        return;
+      activeSendsRef.current.delete(tabId);
+      setWorkbench((state) =>
+        updateTab(state, tabId, (tab) =>
+          tab.kind === "request"
+            ? {
+                ...tab,
+                response: {
+                  loading: false,
+                  result: null,
+                  error: null,
+                  locallyCancelled: true,
+                },
+              }
+            : tab,
+        ),
+      );
+      try {
+        await backend.cancelRequest(active.seq, active.requestId, tabId);
+      } catch {
+        // The UI already reflects cancellation.
       }
-      activeSendRef.current = null;
-      setResponse({
-        loading: false,
-        result: null,
-        error: normalizeError(error),
-        locallyCancelled: false,
-      });
-    }
-  }, [activeEnvironmentId, backend, isActiveSend, reloadWorkspace]);
+    },
+    [backend],
+  );
 
-  const cancel = useCallback(async () => {
-    const active = activeSendRef.current;
-    if (!active) {
-      return;
-    }
-    activeSendRef.current = null;
-    setResponse({
-      loading: false,
-      result: null,
-      error: null,
-      locallyCancelled: true,
-    });
-    try {
-      await backend.cancelRequest(active.seq, active.requestId);
-    } catch {
-      // The UI already shows the cancelled state; ignore backend cancel errors.
-    }
-  }, [backend]);
-
-  const ackCurlWarnings = useCallback(() => {
-    setSelection((current) =>
-      current.kind === "request" ? { ...current, curlBlocked: false } : current,
+  const ackCurlWarnings = useCallback((tabId: string) => {
+    setWorkbench((state) =>
+      updateTab(state, tabId, (tab) =>
+        tab.kind === "request" ? { ...tab, curlBlocked: false } : tab,
+      ),
     );
   }, []);
 
-  const handleCurlImported = useCallback(
-    (result: CurlImportDto) => {
-      navigate(null, {
-        kind: "request",
-        draft: clone(result.request),
-        collectionId: null,
-        source: "curl",
-        dirty: false,
-        curlWarnings: result.warnings ?? [],
-        curlBlocked: result.blocked || (result.warnings?.length ?? 0) > 0,
-      });
-    },
-    [navigate],
-  );
+  const handleCurlImported = useCallback((result: CurlImportDto) => {
+    setWorkbench((state) => openOrActivateTab(state, createCurlRequestTab(result)));
+  }, []);
 
   // ---------------------------------------------------------------------
-  // Container editor actions
+  // Container & Environment tab actions
   // ---------------------------------------------------------------------
 
-  const updateContainer = useCallback(
-    (patch: Partial<Collection & Folder>) => {
-      setSelection((current) =>
-        current.kind === "container"
-          ? { ...current, value: { ...current.value, ...patch }, dirty: true }
-          : current,
+  const updateContainerTab = useCallback(
+    (tabId: string, patch: Partial<Collection & Folder>) => {
+      setWorkbench((state) =>
+        updateTab(state, tabId, (tab) =>
+          tab.kind === "container"
+            ? { ...tab, value: { ...tab.value, ...patch }, dirty: true }
+            : tab,
+        ),
       );
     },
     [],
   );
 
-  const saveContainer = useCallback(async () => {
-    const current = selectionRef.current;
-    if (current.kind !== "container") {
-      return;
-    }
-    await runAction(async () => {
-      // Collection/folder saves replace the whole node on the backend. Merge
-      // the edited settings onto the latest structure so concurrent sidebar
-      // create/duplicate/move/delete operations are never rolled back.
-      const latestCollection = await backend.getCollection(current.collectionId);
-      if (current.target === "collection") {
-        const saved = await backend.saveCollection({
-          ...latestCollection,
-          name: current.value.name,
-          description: current.value.description,
-          variables: current.value.variables,
-          auth: current.value.auth,
-          scripts: current.value.scripts,
-        });
-        setSelection((latest) =>
-          latest.kind === "container" && latest === current
-            ? { ...latest, value: saved, dirty: false }
-            : latest,
-        );
-      } else if (current.folderId) {
-        const latestFolder = findFolderInCollection(latestCollection, current.folderId);
-        if (!latestFolder) {
-          throw {
-            kind: "not_found",
-            message: `文件夹不存在: ${current.folderId}`,
-          } as KitepostError;
+  const saveContainerTab = useCallback(
+    async (tabId: string) => {
+      const current = workbenchRef.current.tabs.find((item) => item.id === tabId);
+      if (!current || current.kind !== "container") {
+        return;
+      }
+      const snapshotValue = current.value;
+      await runAction(async () => {
+        const latestCollection = await backend.getCollection(current.collectionId);
+        if (current.target === "collection") {
+          const saved = await backend.saveCollection({
+            ...latestCollection,
+            name: snapshotValue.name,
+            description: snapshotValue.description,
+            variables: snapshotValue.variables,
+            auth: snapshotValue.auth,
+            scripts: snapshotValue.scripts,
+          });
+          setWorkbench((state) =>
+            updateTab(state, tabId, (latest) =>
+              latest.kind === "container" && latest.value === snapshotValue
+                ? { ...latest, value: saved, dirty: false }
+                : latest,
+            ),
+          );
+        } else if (current.folderId) {
+          const latestFolder = findFolderInCollection(latestCollection, current.folderId);
+          if (!latestFolder) {
+            throw {
+              kind: "not_found",
+              message: `文件夹不存在: ${current.folderId}`,
+            } as KitepostError;
+          }
+          const saved = await backend.saveFolder(current.collectionId, {
+            ...latestFolder,
+            name: snapshotValue.name,
+            description: snapshotValue.description,
+            variables: snapshotValue.variables,
+            auth: snapshotValue.auth,
+            scripts: snapshotValue.scripts,
+          });
+          setWorkbench((state) =>
+            updateTab(state, tabId, (latest) =>
+              latest.kind === "container" && latest.value === snapshotValue
+                ? { ...latest, value: saved, dirty: false }
+                : latest,
+            ),
+          );
         }
-        const saved = await backend.saveFolder(current.collectionId, {
-          ...latestFolder,
-          name: current.value.name,
-          description: current.value.description,
-          variables: current.value.variables,
-          auth: current.value.auth,
-          scripts: current.value.scripts,
-        });
-        setSelection((latest) =>
-          latest.kind === "container" && latest === current
-            ? { ...latest, value: saved, dirty: false }
-            : latest,
-        );
-      }
-      await reloadWorkspace();
-    }, "已保存");
-  }, [backend, reloadWorkspace, runAction]);
+        await reloadWorkspace();
+      }, "已保存");
+    },
+    [backend, reloadWorkspace, runAction],
+  );
 
-  const deleteContainer = useCallback(async () => {
-    const current = selectionRef.current;
-    if (current.kind !== "container") {
-      return;
-    }
-    await runAction(async () => {
-      if (current.target === "collection") {
-        await backend.deleteCollection(current.collectionId);
-      } else if (current.folderId) {
-        await backend.deleteFolder(current.collectionId, current.folderId);
+  const deleteContainerTab = useCallback(
+    async (tabId: string) => {
+      const current = workbenchRef.current.tabs.find((item) => item.id === tabId);
+      if (!current || current.kind !== "container") {
+        return;
       }
-      await refreshAfterDelete();
-    });
-  }, [backend, refreshAfterDelete, runAction]);
+      await runAction(async () => {
+        if (current.target === "collection") {
+          await backend.deleteCollection(current.collectionId);
+        } else if (current.folderId) {
+          await backend.deleteFolder(current.collectionId, current.folderId);
+        }
+        await refreshAfterDelete();
+      });
+    },
+    [backend, refreshAfterDelete, runAction],
+  );
+
+  const updateEnvironmentTab = useCallback((tabId: string, draft: Environment) => {
+    setWorkbench((state) =>
+      updateTab(state, tabId, (tab) =>
+        tab.kind === "environment" ? { ...tab, draft, dirty: true } : tab,
+      ),
+    );
+  }, []);
+
+  const saveEnvironmentTab = useCallback(
+    async (tabId: string) => {
+      const current = workbenchRef.current.tabs.find((item) => item.id === tabId);
+      if (!current || current.kind !== "environment") return;
+      const snapshotDraft = current.draft;
+      await runAction(async () => {
+        const saved = await backend.saveEnvironment(snapshotDraft);
+        await reloadWorkspace();
+        setWorkbench((state) =>
+          updateTab(state, tabId, (latest) =>
+            latest.kind === "environment" && latest.draft === snapshotDraft
+              ? { ...latest, draft: saved, dirty: false }
+              : latest,
+          ),
+        );
+      }, `已保存环境「${snapshotDraft.name}」`);
+    },
+    [backend, reloadWorkspace, runAction],
+  );
 
   // ---------------------------------------------------------------------
   // Derived view data
   // ---------------------------------------------------------------------
 
   const requestEditorContext = useMemo(() => {
-    if (selection.kind !== "request") {
+    if (!activeTab || activeTab.kind !== "request") {
       return null;
     }
-    const collection = selection.collectionId
-      ? collections.find((item) => item.id === selection.collectionId) ?? null
+    const collection = activeTab.collectionId
+      ? collections.find((item) => item.id === activeTab.collectionId) ?? null
       : null;
     if (!collection) {
       const effective =
-        selection.draft.auth.type === "inherit"
+        activeTab.draft.auth.type === "inherit"
           ? ({ type: "none" } as const)
-          : selection.draft.auth;
+          : activeTab.draft.auth;
       return { effective, inheritLabel: "上级配置" };
     }
-    const context = findRequestContext(collection, selection.draft.id);
-    const effective = effectiveAuth(
-      collection,
-      context?.folders ?? [],
-      selection.draft,
-    );
+    const context = findRequestContext(collection, activeTab.draft.id);
+    const effective = effectiveAuth(collection, context?.folders ?? [], activeTab.draft);
     return { effective, inheritLabel: "上级配置" };
-  }, [collections, selection]);
+  }, [activeTab, collections]);
 
   const containerAuthContext = useMemo(() => {
-    if (selection.kind !== "container") {
+    if (!activeTab || activeTab.kind !== "container") {
       return { effective: { type: "none" } as const };
     }
-    if (selection.target === "collection") {
+    if (activeTab.target === "collection") {
       return { effective: { type: "none" } as const };
     }
-    const collection = collections.find((item) => item.id === selection.collectionId);
-    const folder = selection.value as Folder;
+    const collection = collections.find((item) => item.id === activeTab.collectionId);
+    const folder = activeTab.value as Folder;
     if (!collection) {
-      return { effective: folder.auth.type === "inherit" ? ({ type: "none" } as const) : folder.auth };
+      return {
+        effective:
+          folder.auth.type === "inherit" ? ({ type: "none" } as const) : folder.auth,
+      };
     }
     return { effective: effectiveFolderAuth(collection, folder) };
-  }, [collections, selection]);
+  }, [activeTab, collections]);
 
-  useEffect(() => {
-    const handleShortcut = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.isComposing || event.repeat || event.altKey ||
-          event.shiftKey || !(event.ctrlKey || event.metaKey) ||
-          confirmation || showCurlImport || showCurlExport || showImportExport || !workspaceLoaded || initError) return;
-      if (event.key.toLowerCase() === "n") {
-        event.preventDefault();
-        newRequest();
-      } else if (!showingRunOnly && selection.kind === "container" && event.key.toLowerCase() === "s") {
-        event.preventDefault();
-        void saveContainer();
+  // ---------------------------------------------------------------------
+  // Unified global shortcuts
+  // ---------------------------------------------------------------------
+
+  const anyOtherModalOpen = Boolean(
+    confirmation || showImportExport || showCurlImport || showCurlExport || showSettings || showCookieManager,
+  );
+
+  const handleShortcutSendOrCancel = useCallback(() => {
+    const current = getActiveTab(workbenchRef.current);
+    if (!current || current.kind !== "request") return;
+    if (current.response.loading) {
+      void cancelTab(current.id);
+    } else if (!current.curlBlocked) {
+      void sendTab(current.id);
+    }
+  }, [cancelTab, sendTab]);
+
+  const handleShortcutSave = useCallback(() => {
+    const current = getActiveTab(workbenchRef.current);
+    if (!current) return;
+    if (current.kind === "request") {
+      if (savingRef.current || current.curlBlocked) return;
+      if (current.collectionId) {
+        void saveRequestTab(current.id);
+      } else {
+        const selectedTarget =
+          document.querySelector<HTMLSelectElement>('select[aria-label="保存到集合"]')?.value ||
+          collections[0]?.id;
+        if (selectedTarget) {
+          void saveRequestTabAs(current.id, selectedTarget);
+        }
       }
-    };
-    window.addEventListener("keydown", handleShortcut);
-    return () => window.removeEventListener("keydown", handleShortcut);
-  }, [confirmation, initError, newRequest, saveContainer, selection.kind, showCurlExport, showCurlImport, showImportExport, showingRunOnly, workspaceLoaded]);
+    } else if (current.kind === "container") {
+      void saveContainerTab(current.id);
+    } else if (current.kind === "environment") {
+      void saveEnvironmentTab(current.id);
+    }
+  }, [collections, saveContainerTab, saveEnvironmentTab, saveRequestTab, saveRequestTabAs]);
+
+  const handleShortcutFocusUrl = useCallback(() => {
+    const input = document.querySelector<HTMLInputElement>(".request-editor .url-input");
+    if (input) {
+      input.focus();
+      input.select();
+    }
+  }, []);
+
+  const handleShortcutCloseTab = useCallback(() => {
+    const activeId = workbenchRef.current.activeTabId;
+    if (activeId) {
+      requestCloseTabs("single", activeId);
+    }
+  }, [requestCloseTabs]);
+
+  useShortcuts({
+    enabled: workspaceLoaded && !initError,
+    modalOpen: anyOtherModalOpen,
+    commandPaletteOpen: showCommandPalette,
+    onToggleCommandPalette: () => setShowCommandPalette((open) => !open),
+    onNewRequest: newRequest,
+    onCloseActiveTab: handleShortcutCloseTab,
+    onNextTab: () => setWorkbench((state) => cycleTab(state, 1)),
+    onPrevTab: () => setWorkbench((state) => cycleTab(state, -1)),
+    onFocusUrl: handleShortcutFocusUrl,
+    onSendOrCancel: handleShortcutSendOrCancel,
+    onSaveCurrent: handleShortcutSave,
+    onToggleSidebar: toggleSidebarCollapsed,
+    onToggleSplitDirection: toggleSplitDirection,
+    onOpenSettings: () => setShowSettings(true),
+  });
 
   useEffect(() => {
     if (notice?.kind !== "info") return;
@@ -968,30 +1425,73 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
     return () => window.clearTimeout(timer);
   }, [notice]);
 
-  const workspaceWarnings = warnings;
+  const activeRequestTab: RequestTab | null =
+    activeTab && activeTab.kind === "request" ? activeTab : null;
+
+  const ui = appPrefs.ui;
 
   return (
     <main className="app-shell">
       <header className="app-header">
-        <div className="brand">
-          <svg aria-hidden="true" width="30" height="32" viewBox="0 0 30 32" fill="none">
-            <path d="M2 10 17 1l11 8-14 16Z" fill="#2555db"/>
-            <path d="M17 1 14 25 28 9Z" fill="#5889ff"/>
-            <path d="m2 10 12 3 14-4M14 13l3-12" stroke="white" strokeWidth="1.6"/>
-            <path d="M14 25c-3 6-7 1-10 5" stroke="#2555db" strokeWidth="2" strokeLinecap="round"/>
-          </svg>
-          <h1 title={dataDir}>
-            <button type="button" aria-label="返回工作区首页" onClick={() => navigate(null, { kind: "none" })}>
-              Kitepost
-            </button>
-          </h1>
+        <div className="header-left">
+          <div className="brand">
+            <svg aria-hidden="true" width="26" height="28" viewBox="0 0 30 32" fill="none">
+              <path d="M2 10 17 1l11 8-14 16Z" fill="#2563eb" />
+              <path d="M17 1 14 25 28 9Z" fill="#60a5fa" />
+              <path d="m2 10 12 3 14-4M14 13l3-12" stroke="white" strokeWidth="1.6" />
+              <path
+                d="M14 25c-3 6-7 1-10 5"
+                stroke="#2563eb"
+                strokeWidth="2"
+                strokeLinecap="round"
+              />
+            </svg>
+            <h1 title={dataDir}>
+              <button
+                type="button"
+                aria-label="返回工作区首页"
+                onClick={() => setWorkbench((state) => activateTab(state, null))}
+              >
+                Kitepost
+              </button>
+            </h1>
+          </div>
+
+          <button
+            type="button"
+            className="secondary-button small icon-button"
+            aria-label={ui.sidebar_collapsed ? "展开侧栏" : "折叠侧栏"}
+            aria-pressed={!ui.sidebar_collapsed}
+            title={`${ui.sidebar_collapsed ? "展开侧栏" : "折叠侧栏"} (${formatShortcut("Mod+B")})`}
+            onClick={toggleSidebarCollapsed}
+          >
+            {ui.sidebar_collapsed ? "▸ 侧栏" : "◂ 侧栏"}
+          </button>
+
+          <button
+            type="button"
+            className="command-trigger"
+            aria-label="打开命令面板"
+            title={`命令面板 (${formatShortcut("Mod+K")})`}
+            disabled={!workspaceLoaded || !!initError}
+            onClick={() => setShowCommandPalette(true)}
+          >
+            <span className="command-trigger-label">搜索或命令…</span>
+            <kbd className="shortcut-kbd">{formatShortcut("Mod+K")}</kbd>
+          </button>
         </div>
 
         <div className="header-controls">
-          <button type="button" className="primary-button" title="Ctrl / ⌘ + N"
-            onClick={newRequest} disabled={!workspaceLoaded || !!initError}>
+          <button
+            type="button"
+            className="primary-button small"
+            title={`新建临时请求 (${formatShortcut("Mod+N")})`}
+            onClick={newRequest}
+            disabled={!workspaceLoaded || !!initError}
+          >
             ＋ 新请求
           </button>
+
           <label className="header-env">
             <span>环境</span>
             <select
@@ -1007,25 +1507,52 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
               ))}
             </select>
           </label>
+
           <button
             type="button"
-            className="secondary-button"
+            className="secondary-button small"
             onClick={() => setShowCurlImport(true)}
           >
             导入 cURL
           </button>
           <button
             type="button"
-            className="secondary-button"
+            className="secondary-button small"
             onClick={() => setShowImportExport(true)}
           >
             导入/导出
           </button>
-          <button type="button" className="secondary-button run-toggle" aria-controls="batch-runner"
-            aria-pressed={runVisible} onClick={() => setRunVisible(!runVisible)}>
-            {showingRunOnly ? "返回编辑" : "批量运行"}
+          <button
+            type="button"
+            className="secondary-button small run-toggle"
+            aria-controls="batch-runner"
+            aria-pressed={runVisible}
+            onClick={() => setRunVisible((visible) => !visible)}
+          >
+            批量运行
           </button>
-          <span title={dataDir} className="offline-pill">本地工作区</span>
+          <button
+            type="button"
+            className="secondary-button small theme-toggle"
+            aria-label={`切换主题（当前：${themeModeLabel(ui.theme)}）`}
+            title={`切换主题（当前：${themeModeLabel(ui.theme)}）`}
+            data-testid="theme-toggle"
+            onClick={cycleThemeMode}
+          >
+            {themeModeLabel(ui.theme)}
+          </button>
+          <button
+            type="button"
+            className="secondary-button small"
+            aria-label="工作区设置"
+            title={`工作区设置 (${formatShortcut("Mod+,")})`}
+            onClick={() => setShowSettings(true)}
+          >
+            设置
+          </button>
+          <span title={dataDir} className="offline-pill">
+            本地工作区
+          </span>
         </div>
       </header>
 
@@ -1049,10 +1576,10 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
         </div>
       )}
 
-      {workspaceWarnings.length > 0 && (
+      {warnings.length > 0 && (
         <div className="banner warning global-banner" role="status">
-          工作区存在 {workspaceWarnings.length} 个未知字段：
-          {workspaceWarnings
+          工作区存在 {warnings.length} 个未知字段：
+          {warnings
             .slice(0, 3)
             .map((warning) => `${warning.source} ${warning.path}`)
             .join("；")}
@@ -1064,126 +1591,331 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
           正在加载本地工作区…
         </div>
       ) : (
-        <div className={`workspace-grid${runVisible ? "" : " run-hidden"}`}>
-          <Sidebar
-            activeTab={sidebarTab}
-            onTabChange={setSidebarTab}
-            collections={collections}
-            environments={environments}
-            activeEnvironmentId={activeEnvironmentId}
-            history={history}
-            selectedKey={selectedKey}
-            onOpenRequest={openRequest}
-            onSelectCollection={openCollection}
-            onSelectFolder={openFolder}
-            onCreateCollection={handleCreateCollection}
-            onRenameCollection={handleRenameCollection}
-            onDeleteCollection={askDeleteCollection}
-            onCreateFolder={handleCreateFolder}
-            onCreateRequest={handleCreateRequest}
-            onRenameItem={handleRenameItem}
-            onDuplicateItem={handleDuplicateItem}
-            onMoveItem={handleMoveItem}
-            onDeleteItem={askDeleteItem}
-            onOpenHistory={openHistoryEntry}
-            onClearHistory={askClearHistory}
-            onCreateEnvironment={handleCreateEnvironment}
-            onSaveEnvironment={handleSaveEnvironment}
-            onDeleteEnvironment={askDeleteEnvironment}
-          />
-
-          <section className="main-panel" hidden={showingRunOnly}>
-            {selection.kind === "none" && (
-              <div className="empty-state">
-                <h2>{collections.length || history.length ? "继续调试" : "发送第一个请求"}</h2>
-                <p>直接输入 URL 试发请求，也可以导入 cURL 或 Postman 集合。</p>
-                <button type="button" className="primary-button" onClick={newRequest} disabled={!!initError}>
-                  新建临时请求 <kbd>Ctrl / ⌘ N</kbd>
-                </button>
-                {history.length > 0 && sidebarTab !== "history" && (
-                  <section className="recent-requests" aria-label="最近请求">
-                    <h3>最近请求</h3>
-                    <p>点击打开历史草稿，不会自动发送。</p>
-                    {history.slice(0, 5).map((entry) => (
-                      <button key={entry.id} type="button" onClick={() => openHistoryEntry(entry)}>
-                        <span className={`method-tag method-${entry.request.method.toLowerCase()}`}>
-                          {entry.request.method}
-                        </span>
-                        <span title={entry.request_path}>{entry.request_path}</span>
-                        <span>{formatTimestamp(entry.sent_at_ms)}</span>
-                      </button>
-                    ))}
-                  </section>
-                )}
-                <p className="shortcut-hint">Ctrl / ⌘ + Enter 发送　·　Ctrl / ⌘ + S 保存　·　Ctrl / ⌘ + F 查找响应</p>
-              </div>
-            )}
-
-            {selection.kind === "container" && (
-              <ContainerEditor
-                key={`${selection.target}:${selection.collectionId}:${selection.folderId ?? ""}`}
-                kind={selection.target}
-                name={selection.value.name}
-                description={selection.value.description ?? ""}
-                variables={selection.value.variables}
-                auth={selection.value.auth}
-                scripts={selection.value.scripts}
-                effectiveAuthValue={containerAuthContext.effective}
-                inheritLabel="上级配置"
-                dirty={selection.dirty}
-                onChangeName={(name) => updateContainer({ name })}
-                onChangeDescription={(description) => updateContainer({ description })}
-                onChangeVariables={(variables) => updateContainer({ variables })}
-                onChangeAuth={(auth) => updateContainer({ auth })}
-                onChangeScripts={(scripts) => updateContainer({ scripts })}
-                onSave={() => void saveContainer()}
-                onDelete={() => confirmRemoval(selection.value.name, () => void deleteContainer(), true)}
-              />
-            )}
-
-            {selection.kind === "request" && requestEditorContext && (
-              <>
-                <RequestEditor
-                  key={`${selection.collectionId ?? "draft"}:${selection.draft.id}:${selection.source}`}
-                  draft={selection.draft}
-                  collectionId={selection.collectionId}
-                  draftKind={selection.source}
-                  dirty={selection.dirty}
+        <div className="workspace-body">
+          {!ui.sidebar_collapsed && (
+            <>
+              <div
+                className="sidebar-container"
+                style={{ width: `${ui.sidebar_width}px` }}
+                data-testid="sidebar-container"
+              >
+                <Sidebar
+                  activeTab={sidebarTab}
+                  onTabChange={setSidebarTab}
                   collections={collections}
-                  effectiveAuthValue={requestEditorContext.effective}
-                  inheritLabel={requestEditorContext.inheritLabel}
-                  loading={response.loading}
-                  saving={saving}
-                  shortcutsEnabled={!showingRunOnly && !confirmation && !showCurlImport && !showCurlExport && !showImportExport}
-                  curlWarnings={selection.curlWarnings}
-                  curlBlocked={selection.curlBlocked}
-                  onChange={patchRequest}
-                  onPickFile={(index) => void pickMultipartFile(index)}
-                  onSend={() => void send()}
-                  onCancel={() => void cancel()}
-                  onSave={() => void saveRequest()}
-                  onSaveAs={(target) => void saveRequestAs(target)}
-                  onAckCurlWarnings={ackCurlWarnings}
-                  onExportCurl={() => setShowCurlExport(true)}
+                  environments={environments}
+                  activeEnvironmentId={activeEnvironmentId}
+                  history={history}
+                  selectedKey={selectedKey}
+                  onOpenRequest={openRequest}
+                  onSelectCollection={openCollection}
+                  onSelectFolder={openFolder}
+                  onCreateCollection={handleCreateCollection}
+                  onRenameCollection={handleRenameCollection}
+                  onDeleteCollection={askDeleteCollection}
+                  onCreateFolder={handleCreateFolder}
+                  onCreateRequest={handleCreateRequest}
+                  onRenameItem={handleRenameItem}
+                  onDuplicateItem={handleDuplicateItem}
+                  onMoveItem={handleMoveItem}
+                  onDeleteItem={askDeleteItem}
+                  onOpenHistory={openHistoryEntry}
+                  onClearHistory={askClearHistory}
+                  onCreateEnvironment={handleCreateEnvironment}
+                  onSaveEnvironment={handleSaveEnvironment}
+                  onDeleteEnvironment={askDeleteEnvironment}
                 />
-                <ResponsePanel state={response} onCancel={() => void cancel()} />
-              </>
-            )}
-          </section>
+              </div>
+              <SidebarResizer
+                width={ui.sidebar_width}
+                onChangeWidth={(width) => updateUiPrefs({ sidebar_width: width }, false)}
+                onCommitWidth={(width) => updateUiPrefs({ sidebar_width: width }, true)}
+              />
+            </>
+          )}
 
-          <RunPanel
-            backend={backend}
-            collections={collections}
-            environments={environments}
-            activeEnvironmentId={activeEnvironmentId}
-            onFinished={() => {
-              void reloadWorkspace().catch(() => undefined);
-            }}
-          />
+          <div className="workbench-area">
+            <TabBar
+              tabs={workbench.tabs}
+              activeTabId={workbench.activeTabId}
+              splitDirection={ui.split_direction}
+              showSplitToggle={Boolean(activeRequestTab)}
+              onActivate={(tabId) => setWorkbench((state) => activateTab(state, tabId))}
+              onNewRequest={newRequest}
+              onRequestClose={requestCloseTabs}
+              onToggleSplitDirection={toggleSplitDirection}
+            />
+
+            <section className="main-panel">
+              {!activeTab && (
+                <div className="empty-state-scroll">
+                  <div className="empty-state">
+                    <h2>{collections.length || history.length ? "继续调试" : "发送第一个请求"}</h2>
+                    <p>直接输入 URL 试发请求，也可以导入 cURL 或 Postman 集合，或按快捷键唤起命令面板。</p>
+                    <div className="button-row empty-state-actions">
+                      <button
+                        type="button"
+                        className="primary-button"
+                        onClick={newRequest}
+                        disabled={!!initError}
+                      >
+                        新建临时请求 <kbd>{formatShortcut("Mod+N")}</kbd>
+                      </button>
+                      <button
+                        type="button"
+                        className="secondary-button"
+                        onClick={() => setShowCommandPalette(true)}
+                        disabled={!!initError}
+                      >
+                        命令面板 <kbd>{formatShortcut("Mod+K")}</kbd>
+                      </button>
+                    </div>
+                    {history.length > 0 && sidebarTab !== "history" && (
+                      <section className="recent-requests" aria-label="最近请求">
+                        <h3>最近请求</h3>
+                        <p>点击打开历史草稿，不会自动发送。</p>
+                        {history.slice(0, 5).map((entry) => (
+                          <button
+                            key={entry.id}
+                            type="button"
+                            onClick={() => openHistoryEntry(entry)}
+                          >
+                            <span
+                              className={`method-tag method-${entry.request.method.toLowerCase()}`}
+                            >
+                              {entry.request.method}
+                            </span>
+                            <span title={entry.request_path}>{entry.request_path}</span>
+                            <span>{formatTimestamp(entry.sent_at_ms)}</span>
+                          </button>
+                        ))}
+                      </section>
+                    )}
+                    <p className="shortcut-hint">
+                      {formatShortcut("Mod+K")} 命令面板 · {formatShortcut("Mod+Enter")} 发送 ·{" "}
+                      {formatShortcut("Mod+S")} 保存 · {formatShortcut("Mod+W")} 关闭标签 ·{" "}
+                      {formatShortcut("Mod+\\")} 切换分栏
+                    </p>
+                  </div>
+                </div>
+              )}
+
+              {activeTab && activeTab.kind === "container" && (
+                <div className="pane-scroll">
+                  <ContainerEditor
+                    key={activeTab.id}
+                    kind={activeTab.target}
+                    name={activeTab.value.name}
+                    description={activeTab.value.description ?? ""}
+                    variables={activeTab.value.variables}
+                    auth={activeTab.value.auth}
+                    scripts={activeTab.value.scripts}
+                    effectiveAuthValue={containerAuthContext.effective}
+                    inheritLabel="上级配置"
+                    dirty={activeTab.dirty}
+                    onChangeName={(name) => updateContainerTab(activeTab.id, { name })}
+                    onChangeDescription={(description) =>
+                      updateContainerTab(activeTab.id, { description })
+                    }
+                    onChangeVariables={(variables) =>
+                      updateContainerTab(activeTab.id, { variables })
+                    }
+                    onChangeAuth={(auth) => updateContainerTab(activeTab.id, { auth })}
+                    onChangeScripts={(scripts) => updateContainerTab(activeTab.id, { scripts })}
+                    onSave={() => void saveContainerTab(activeTab.id)}
+                    onDelete={() =>
+                      confirmRemoval(
+                        activeTab.value.name,
+                        () => void deleteContainerTab(activeTab.id),
+                        true,
+                      )
+                    }
+                  />
+                </div>
+              )}
+
+              {activeTab && activeTab.kind === "environment" && (
+                <div className="pane-scroll">
+                  <section className="container-editor" aria-label="环境设置">
+                    <div className="editor-header">
+                      <h2>环境设置</h2>
+                      <div className="button-row">
+                        {activeEnvironmentId !== activeTab.environmentId ? (
+                          <button
+                            type="button"
+                            className="secondary-button"
+                            onClick={() => void changeEnvironment(activeTab.environmentId)}
+                          >
+                            设为当前环境
+                          </button>
+                        ) : (
+                          <span className="badge ok">当前活动环境</span>
+                        )}
+                        <button
+                          type="button"
+                          className="primary-button"
+                          onClick={() => void saveEnvironmentTab(activeTab.id)}
+                        >
+                          保存环境
+                        </button>
+                        <button
+                          type="button"
+                          className="secondary-button danger-outline"
+                          onClick={() => void askDeleteEnvironment(activeTab.environmentId)}
+                        >
+                          删除环境
+                        </button>
+                        {activeTab.dirty && <span className="dirty-pill">未保存修改</span>}
+                      </div>
+                    </div>
+                    <label className="field">
+                      <span>环境名称</span>
+                      <input
+                        aria-label="标签环境名称"
+                        value={activeTab.draft.name}
+                        onChange={(event) =>
+                          updateEnvironmentTab(activeTab.id, {
+                            ...activeTab.draft,
+                            name: event.target.value,
+                          })
+                        }
+                      />
+                    </label>
+                    <section className="editor-section">
+                      <h3>环境变量</h3>
+                      <VariablesEditor
+                        key={activeTab.id}
+                        variables={activeTab.draft.variables}
+                        onChange={(variables) =>
+                          updateEnvironmentTab(activeTab.id, {
+                            ...activeTab.draft,
+                            variables,
+                          })
+                        }
+                      />
+                    </section>
+                  </section>
+                </div>
+              )}
+
+              {activeRequestTab && requestEditorContext && (
+                <SplitPane
+                  direction={ui.split_direction}
+                  ratio={ui.split_ratio}
+                  onChangeRatio={(ratio) => updateUiPrefs({ split_ratio: ratio }, false)}
+                  onCommitRatio={(ratio) => updateUiPrefs({ split_ratio: ratio }, true)}
+                  first={
+                    <div className="pane-scroll request-pane">
+                      <RequestEditor
+                        key={activeRequestTab.id}
+                        draft={activeRequestTab.draft}
+                        collectionId={activeRequestTab.collectionId}
+                        draftKind={activeRequestTab.source}
+                        dirty={activeRequestTab.dirty}
+                        collections={collections}
+                        effectiveAuthValue={requestEditorContext.effective}
+                        inheritLabel={requestEditorContext.inheritLabel}
+                        loading={activeRequestTab.response.loading}
+                        saving={saving}
+                        shortcutsEnabled={false}
+                        curlWarnings={activeRequestTab.curlWarnings}
+                        curlBlocked={activeRequestTab.curlBlocked}
+                        onChange={(draft) => patchRequestTab(activeRequestTab.id, draft)}
+                        onPickFile={(index) => void pickMultipartFile(activeRequestTab.id, index)}
+                        onSend={() => void sendTab(activeRequestTab.id)}
+                        onCancel={() => void cancelTab(activeRequestTab.id)}
+                        onSave={() => void saveRequestTab(activeRequestTab.id)}
+                        onSaveAs={(target) => void saveRequestTabAs(activeRequestTab.id, target)}
+                        onAckCurlWarnings={() => ackCurlWarnings(activeRequestTab.id)}
+                        onExportCurl={() => setShowCurlExport(true)}
+                      />
+                    </div>
+                  }
+                  second={
+                    <div className="pane-scroll response-pane">
+                      <ResponsePanel
+                        key={activeRequestTab.id}
+                        state={activeRequestTab.response}
+                        onCancel={() => void cancelTab(activeRequestTab.id)}
+                      />
+                    </div>
+                  }
+                />
+              )}
+            </section>
+          </div>
+
+          <div className="run-drawer" hidden={!runVisible} data-testid="run-drawer">
+            <div className="run-drawer-header">
+              <span>批量运行抽屉</span>
+              <button
+                type="button"
+                className="secondary-button small"
+                aria-label="收起批量运行面板"
+                onClick={() => setRunVisible(false)}
+              >
+                收起
+              </button>
+            </div>
+            <RunPanel
+              backend={backend}
+              collections={collections}
+              environments={environments}
+              activeEnvironmentId={activeEnvironmentId}
+              onFinished={() => {
+                void reloadWorkspace().catch(() => undefined);
+              }}
+            />
+          </div>
         </div>
       )}
 
-      {confirmation && <ConfirmDialog value={confirmation} onClose={() => setConfirmation(null)} />}
+      {confirmation && (
+        <ConfirmDialog value={confirmation} onClose={() => setConfirmation(null)} />
+      )}
+
+      {showCommandPalette && (
+        <CommandPalette
+          collections={collections}
+          environments={environments}
+          activeEnvironmentId={activeEnvironmentId}
+          themeMode={ui.theme}
+          splitDirection={ui.split_direction}
+          sidebarCollapsed={ui.sidebar_collapsed}
+          runVisible={runVisible}
+          onClose={() => setShowCommandPalette(false)}
+          onOpenRequest={openRequest}
+          onOpenCollection={openCollection}
+          onOpenFolder={openFolder}
+          onOpenEnvironment={openEnvironmentTab}
+          onSelectEnvironment={(envId) => void changeEnvironment(envId)}
+          onNewRequest={newRequest}
+          onSetTheme={setThemeMode}
+          onToggleSplitDirection={toggleSplitDirection}
+          onToggleSidebar={toggleSidebarCollapsed}
+          onToggleRunDrawer={() => setRunVisible((visible) => !visible)}
+          onOpenSettings={() => setShowSettings(true)}
+          onOpenImportExport={() => setShowImportExport(true)}
+          onOpenCurlImport={() => setShowCurlImport(true)}
+          onOpenCookieManager={() => setShowCookieManager(true)}
+        />
+      )}
+
+      {showSettings && (
+        <QuickSettingsModal
+          ui={ui}
+          dataDir={dataDir}
+          onSetTheme={setThemeMode}
+          onSetSplitDirection={setSplitDirection}
+          onToggleSidebar={toggleSidebarCollapsed}
+          onResetLayout={resetLayout}
+          onClose={() => setShowSettings(false)}
+        />
+      )}
+
+      {showCookieManager && (
+        <QuickCookieModal backend={backend} onClose={() => setShowCookieManager(false)} />
+      )}
 
       {showImportExport && (
         <ImportExportDialog
@@ -1192,12 +1924,14 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
           collections={collections}
           environments={environments}
           selectedCollectionId={
-            selection.kind === "container" || selection.kind === "request"
-              ? selection.collectionId
+            activeTab && (activeTab.kind === "container" || activeTab.kind === "request")
+              ? activeTab.collectionId
               : null
           }
           selectedEnvironmentId={activeEnvironmentId}
-          onWorkspaceChanged={async () => { await reloadWorkspace(); }}
+          onWorkspaceChanged={async () => {
+            await reloadWorkspace();
+          }}
         />
       )}
 
@@ -1213,7 +1947,7 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
         <CurlExportDialog
           onClose={() => setShowCurlExport(false)}
           backend={backend}
-          request={selection.kind === "request" ? selection.draft : null}
+          request={activeRequestTab ? activeRequestTab.draft : null}
         />
       )}
     </main>
