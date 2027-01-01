@@ -1868,7 +1868,7 @@ dependencies = [
 
 [[package]]
 name = "kitepost-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "kitepost-core",
@@ -1884,7 +1884,7 @@ dependencies = [
 
 [[package]]
 name = "kitepost-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "kitepost-core",
  "serde",
@@ -1893,7 +1893,7 @@ dependencies = [
 
 [[package]]
 name = "kitepost-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes-gcm",
  "argon2",

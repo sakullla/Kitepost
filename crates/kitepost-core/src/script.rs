@@ -945,7 +945,25 @@ fn run_in_context(
         }
     });
 
-    setup_result.err()
+    let mut failure = setup_result.err();
+    if let Some(ref mut raw) = failure {
+        if raw.kind == ScriptFailureKind::Exception
+            && raw.message == "null"
+            && config.memory_limit_bytes > 0
+        {
+            // When QuickJS hits `set_memory_limit` with no headroom left to
+            // allocate an Error object (observed on macOS arm64), it throws
+            // the unallocated `JS_NULL` sentinel (`"null"`). Distinguish that
+            // from an explicit `throw null;` by checking current heap usage.
+            let used = usize::try_from(runtime.memory_usage().malloc_size).unwrap_or(0);
+            if used.saturating_mul(4) >= config.memory_limit_bytes {
+                raw.kind = ScriptFailureKind::MemoryLimit;
+                raw.message = "脚本超过内存上限".to_string();
+            }
+        }
+    }
+
+    failure
 }
 
 fn register_host_functions(ctx: &Ctx<'_>, host: Rc<RefCell<HostState>>) -> rquickjs::Result<()> {

@@ -289,7 +289,7 @@ describe("请求发送、响应展示与竞态", () => {
     });
     fireEvent.click(screen.getByRole("button", { name: "发送" }));
     expect(await screen.findByTestId("response-status")).toHaveTextContent("401 Unauthorized");
-    expect(screen.getByTestId("response-body")).toHaveTextContent('"error": "unauthorized"');
+    expect(await screen.findByTestId("response-body")).toHaveTextContent('"error": "unauthorized"');
 
     sendSpy.mockResolvedValueOnce({
       request_seq: 2,
@@ -311,7 +311,7 @@ describe("请求发送、响应展示与竞态", () => {
     expect(await screen.findByTestId("response-status")).toHaveTextContent(
       "500 Internal Server Error",
     );
-    expect(screen.getByTestId("response-body")).toHaveTextContent('"error": "boom"');
+    expect(await screen.findByTestId("response-body")).toHaveTextContent('"error": "boom"');
   });
 
   it("JSON 可切换格式化与原文，非 JSON 文本直接查看", async () => {
