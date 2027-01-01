@@ -152,14 +152,23 @@ pub fn path_matches(request_path: &str, cookie_path: &str) -> bool {
     false
 }
 
-/// Returns `true` when a cookie's value should be registered with [`Redactor`].
+/// Minimum byte length for registering a cookie value into the global
+/// substring [`Redactor`]. Shorter cookie values (such as `sid=1` or `sid=abc`)
+/// are redacted structurally in `Cookie` headers instead of global substring
+/// matching, preventing destructive redaction of unrelated URLs, history
+/// snapshots or reports.
+pub const MIN_GLOBAL_REDACT_COOKIE_LEN: usize = 8;
+
+/// Returns `true` when a cookie's value should be registered with the global
+/// substring [`Redactor`].
 ///
-/// HttpOnly/Secure cookies, cookies with auth/session-like names, and
-/// opaque token-length values (>= 8 bytes) are treated as sensitive. Tiny
-/// benign UI preference cookies (such as `page=1`) are skipped so they do not
-/// corrupt unrelated URLs or status codes during substring redaction.
+/// HttpOnly/Secure cookies and cookies with auth/session-like names require at
+/// least [`MIN_GLOBAL_REDACT_COOKIE_LEN`] bytes; other cookies require at least
+/// 16 bytes so benign preference values do not corrupt unrelated URLs or JSON.
+/// Regardless of this predicate, all `Cookie` headers are structurally redacted
+/// in `SentRequestSummary`.
 pub fn is_sensitive_cookie(cookie: &StoredCookie) -> bool {
-    if cookie.value.is_empty() {
+    if cookie.value.len() < MIN_GLOBAL_REDACT_COOKIE_LEN {
         return false;
     }
     if cookie.http_only || cookie.secure {
@@ -173,7 +182,7 @@ pub fn is_sensitive_cookie(cookie: &StoredCookie) -> bool {
     if SENSITIVE_NAMES.iter().any(|needle| lower.contains(needle)) {
         return true;
     }
-    cookie.value.len() >= 8
+    cookie.value.len() >= 16
 }
 
 fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {

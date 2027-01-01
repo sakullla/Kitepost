@@ -1828,6 +1828,7 @@ fn build_request_redactor(
     {
         redactor.register_proxy(proxy);
     }
+    redactor.register_url_encoded_variants_for_existing();
     redactor
 }
 

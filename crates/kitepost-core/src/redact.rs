@@ -6,9 +6,9 @@
 //! references such as `{{token}}` are never secret values themselves and stay
 //! readable so templates can still be edited.
 
-use percent_encoding::percent_decode_str;
+use percent_encoding::{percent_decode_str, utf8_percent_encode, NON_ALPHANUMERIC};
 use serde_json::Value;
-use url::Url;
+use url::{form_urlencoded, Url};
 
 use crate::cookies::{is_sensitive_cookie, StoredCookie};
 use crate::model::{
@@ -68,6 +68,46 @@ impl Redactor {
     /// Alias for [`Redactor::register_value`] with clearer intent at call sites.
     pub fn register_secret(&mut self, value: impl AsRef<str>) -> &mut Self {
         self.register_value(value)
+    }
+
+    /// Register a sensitive value together with its URL/form-encoded
+    /// representations so secrets containing `+`, `/`, `=`, `@`, spaces, etc.
+    /// are redacted even inside percent-encoded URLs and transport errors.
+    pub fn register_url_encoded_value(&mut self, value: impl AsRef<str>) -> &mut Self {
+        let raw = value.as_ref();
+        if raw.is_empty() || is_variable_reference(raw) {
+            return self;
+        }
+        self.register_value(raw);
+        let form_encoded: String = form_urlencoded::byte_serialize(raw.as_bytes()).collect();
+        if form_encoded != raw {
+            self.register_value(&form_encoded);
+        }
+        let pct_encoded = utf8_percent_encode(raw, NON_ALPHANUMERIC).to_string();
+        if pct_encoded != raw && pct_encoded != form_encoded {
+            self.register_value(&pct_encoded);
+        }
+        if let Ok(parsed) = Url::parse(&format!("http://localhost/?q={raw}")) {
+            if let Some(query_encoded) = parsed.query().and_then(|q| q.strip_prefix("q=")) {
+                if query_encoded != raw
+                    && query_encoded != form_encoded
+                    && query_encoded != pct_encoded
+                {
+                    self.register_value(query_encoded);
+                }
+            }
+        }
+        self
+    }
+
+    /// Register URL/form-encoded variants for every secret already held by
+    /// this redactor.
+    pub fn register_url_encoded_variants_for_existing(&mut self) -> &mut Self {
+        let existing = self.secrets.clone();
+        for secret in existing {
+            self.register_url_encoded_value(&secret);
+        }
+        self
     }
 
     /// Merge all registered secrets from another redactor.
@@ -234,6 +274,38 @@ impl Redactor {
             other => other.clone(),
         }
     }
+}
+
+/// Structurally redact every cookie value inside a `Cookie` header while
+/// preserving cookie names (and pure `{{variable}}` template references).
+pub fn redact_cookie_header_value(value: &str, redactor: &Redactor) -> String {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let parts: Vec<String> = trimmed
+        .split(';')
+        .filter_map(|segment| {
+            let segment = segment.trim();
+            if segment.is_empty() {
+                return None;
+            }
+            match segment.split_once('=') {
+                Some((name, raw_val)) => {
+                    let safe_name = redactor.redact(name.trim());
+                    let val = raw_val.trim();
+                    let safe_val = if val.is_empty() || is_variable_reference(val) {
+                        val.to_string()
+                    } else {
+                        REDACTED_PLACEHOLDER.to_string()
+                    };
+                    Some(format!("{safe_name}={safe_val}"))
+                }
+                None => Some(REDACTED_PLACEHOLDER.to_string()),
+            }
+        })
+        .collect();
+    parts.join("; ")
 }
 
 /// Returns true only when the whole string is a single `{{variable}}`

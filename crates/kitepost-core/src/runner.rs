@@ -16,26 +16,30 @@
 //! secrets (`--secret`) and effective auth literals so reports and history can
 //! be scrubbed before leaving the process.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use url::Url;
 use uuid::Uuid;
 
 use crate::auth::resolve_auth;
 use crate::cookies::CookieJar;
 use crate::error::{ErrorKind, KitepostError, Result};
 use crate::http::{
-    prepare_request, send_prepared, CancelToken, HttpResponse, PreparedRequest, SendOptions,
+    prepare_request, send_prepared_with_cookies, CancelToken, HttpResponse, SendOptions,
 };
 use crate::model::{
-    Auth, Collection, EffectiveHttpOptions, Environment, Folder, HistoryEntry, HttpMethod, Item,
-    Param, Request, RequestBody, ScriptStage, SentRequestSummary, Settings, Variable,
+    ApiKeyLocation, Auth, Collection, EffectiveHttpOptions, Environment, Folder, HistoryEntry,
+    HttpMethod, Item, Param, Request, RequestBody, ScriptStage, SentRequestSummary, Settings,
+    Variable,
 };
-use crate::redact::{is_variable_reference, Redactor, REDACTED_PLACEHOLDER};
+use crate::redact::{
+    is_variable_reference, redact_cookie_header_value, Redactor, REDACTED_PLACEHOLDER,
+};
 use crate::script::{
     collect_scripts_for_layers, run_post_response_scripts, run_pre_request_scripts,
     AssertionResult, ScriptConfig, ScriptContext, ScriptFailure, ScriptResponse, ScriptVariables,
@@ -873,6 +877,14 @@ fn should_register_secret_value(value: &str) -> bool {
     !value.is_empty() && !is_variable_reference(value)
 }
 
+fn register_secret_with_mode(value: &str, redactor: &mut Redactor, url_encoded: bool) {
+    if url_encoded {
+        redactor.register_url_encoded_value(value);
+    } else {
+        redactor.register_value(value);
+    }
+}
+
 /// Register a credential value carried by an auth configuration.
 ///
 /// Pure template references (`{{token}}`) are skipped: their values are only
@@ -880,40 +892,97 @@ fn should_register_secret_value(value: &str) -> bool {
 /// runtime. Mixed literal/template auth fields register their resolved literal
 /// when possible and fall back to the raw literal value; literal credentials
 /// containing braces are always registered so they cannot leak into reports.
-fn register_auth_secret_value(value: &str, scope: &VariableScope, redactor: &mut Redactor) {
+fn register_auth_secret_value(
+    value: &str,
+    scope: &VariableScope,
+    redactor: &mut Redactor,
+    url_encoded: bool,
+) {
     if !should_register_secret_value(value) {
         return;
     }
     if value.contains("{{") && value.contains("}}") {
         if let Ok(resolved) = crate::template::resolve_str(value, scope) {
             if should_register_secret_value(&resolved) {
-                redactor.register_value(resolved);
+                register_secret_with_mode(&resolved, redactor, url_encoded);
             }
             return;
         }
     }
-    redactor.register_value(value);
+    register_secret_with_mode(value, redactor, url_encoded);
 }
 
 /// Register literal credentials carried directly by an auth configuration.
 fn register_literal_auth_secrets(auth: &Auth, scope: &VariableScope, redactor: &mut Redactor) {
     match auth {
         Auth::Inherit | Auth::None => {}
-        Auth::Basic { password, .. } => register_auth_secret_value(password, scope, redactor),
-        Auth::Bearer { token } => register_auth_secret_value(token, scope, redactor),
-        Auth::ApiKey { value, .. } => register_auth_secret_value(value, scope, redactor),
+        Auth::Basic { password, .. } => {
+            register_auth_secret_value(password, scope, redactor, false)
+        }
+        Auth::Bearer { token } => register_auth_secret_value(token, scope, redactor, false),
+        Auth::ApiKey {
+            location, value, ..
+        } => {
+            let url_encoded = *location == ApiKeyLocation::Query;
+            register_auth_secret_value(value, scope, redactor, url_encoded);
+        }
     }
 }
 
-fn register_secret_params(params: &[Param], scope: &VariableScope, redactor: &mut Redactor) {
-    for param in params.iter().filter(|param| param.secret) {
-        register_auth_secret_value(&param.value, scope, redactor);
+fn register_secret_params(
+    params: &[Param],
+    scope: &VariableScope,
+    redactor: &mut Redactor,
+    url_encoded: bool,
+) {
+    for param in params.iter().filter(|param| param.enabled && param.secret) {
+        if let Ok(resolved) = crate::template::resolve_str(&param.value, scope) {
+            if should_register_secret_value(&resolved) {
+                register_secret_with_mode(&resolved, redactor, url_encoded);
+            }
+        }
+        register_auth_secret_value(&param.value, scope, redactor, url_encoded);
     }
+}
+
+fn collect_secret_query_keys(
+    request: &Request,
+    effective_auth: &Auth,
+    scope: &VariableScope,
+) -> HashSet<String> {
+    let mut keys = HashSet::new();
+    for param in request
+        .query
+        .iter()
+        .filter(|param| param.enabled && param.secret)
+    {
+        let resolved_key = crate::template::resolve_str(&param.key, scope)
+            .unwrap_or_else(|_| param.key.clone());
+        if !resolved_key.is_empty() {
+            keys.insert(resolved_key);
+        }
+    }
+    if let Auth::ApiKey {
+        location: ApiKeyLocation::Query,
+        key,
+        ..
+    } = effective_auth
+    {
+        let resolved_key =
+            crate::template::resolve_str(key, scope).unwrap_or_else(|_| key.clone());
+        if !resolved_key.is_empty() {
+            keys.insert(resolved_key);
+        }
+    }
+    keys
 }
 
 fn redact_sent_header_value(name: &str, value: &str, redactor: &Redactor) -> String {
     if name.eq_ignore_ascii_case("proxy-authorization") {
         return REDACTED_PLACEHOLDER.to_string();
+    }
+    if name.eq_ignore_ascii_case("cookie") {
+        return redact_cookie_header_value(value, redactor);
     }
     if name.eq_ignore_ascii_case("authorization") {
         let trimmed = value.trim_start();
@@ -924,14 +993,48 @@ fn redact_sent_header_value(name: &str, value: &str, redactor: &Redactor) -> Str
     redactor.redact(value)
 }
 
+fn redact_url_for_summary(
+    raw_url: &str,
+    secret_query_keys: &HashSet<String>,
+    redactor: &Redactor,
+) -> String {
+    if let Ok(mut parsed) = Url::parse(raw_url) {
+        if parsed.password().is_some() {
+            let _ = parsed.set_password(Some(REDACTED_PLACEHOLDER));
+        }
+        if parsed.query().is_some() {
+            let pairs: Vec<(String, String)> = parsed
+                .query_pairs()
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect();
+            {
+                let mut serializer = parsed.query_pairs_mut();
+                serializer.clear();
+                for (key, value) in pairs {
+                    let safe_key = redactor.redact(&key);
+                    let safe_value = if secret_query_keys.contains(&key) {
+                        REDACTED_PLACEHOLDER.to_string()
+                    } else {
+                        redactor.redact(&value)
+                    };
+                    serializer.append_pair(&safe_key, &safe_value);
+                }
+            }
+        }
+        return redactor.redact(parsed.as_str());
+    }
+    redactor.redact(raw_url)
+}
+
 fn build_sent_request_summary(
-    prepared: &PreparedRequest,
+    method: HttpMethod,
     final_url: &str,
+    outgoing_headers: &[(String, String)],
+    secret_query_keys: &HashSet<String>,
     effective_http: &EffectiveHttpOptions,
     redactor: &Redactor,
 ) -> SentRequestSummary {
-    let headers = prepared
-        .headers
+    let headers = outgoing_headers
         .iter()
         .map(|(name, value)| {
             (
@@ -941,8 +1044,8 @@ fn build_sent_request_summary(
         })
         .collect();
     SentRequestSummary {
-        method: prepared.method,
-        url: redactor.redact(final_url),
+        method,
+        url: redact_url_for_summary(final_url, secret_query_keys, redactor),
         headers,
         tls_verification_skipped: !effective_http.verify_tls,
         follow_redirects: effective_http.follow_redirects,
@@ -1050,12 +1153,17 @@ async fn run_one(
         // Only literal auth credentials are registered as secrets; template
         // references must stay readable in history and reports.
         register_literal_auth_secrets(&effective_auth, &scope, &mut state.redactor);
-        register_secret_params(&request.query, &scope, &mut state.redactor);
-        register_secret_params(&request.headers, &scope, &mut state.redactor);
+        register_secret_params(&request.query, &scope, &mut state.redactor, true);
+        register_secret_params(&request.headers, &scope, &mut state.redactor, false);
         if let RequestBody::UrlEncoded { params } = &request.body {
-            register_secret_params(params, &scope, &mut state.redactor);
+            register_secret_params(params, &scope, &mut state.redactor, true);
         }
-        let mut prepared = match prepare_request(request, collection, &folder_refs, &scope) {
+        state
+            .redactor
+            .register_url_encoded_variants_for_existing();
+        let secret_query_keys = collect_secret_query_keys(request, &effective_auth, &scope);
+
+        let prepared = match prepare_request(request, collection, &folder_refs, &scope) {
             Ok(prepared) => prepared,
             Err(error) => {
                 result.error = Some(error.redacted(&state.redactor));
@@ -1078,35 +1186,8 @@ async fn run_one(
             }
         }
 
-        // Attach matching cookies from the session Cookie Jar when enabled.
-        if effective_http.auto_send_cookies {
-            let manual_cookie: Vec<String> = prepared
-                .headers
-                .iter()
-                .filter(|(name, _)| name.eq_ignore_ascii_case("cookie"))
-                .map(|(_, value)| value.trim().to_string())
-                .filter(|value| !value.is_empty())
-                .collect();
-            let manual_joined = if manual_cookie.is_empty() {
-                None
-            } else {
-                Some(manual_cookie.join("; "))
-            };
-            if let Some(cookie_header) = state
-                .cookie_jar
-                .cookie_header_for_url(&prepared.url, manual_joined.as_deref())
-            {
-                state.cookie_jar.register_secrets(&mut state.redactor);
-                prepared
-                    .headers
-                    .retain(|(name, _)| !name.eq_ignore_ascii_case("cookie"));
-                prepared
-                    .headers
-                    .push(("Cookie".to_string(), cookie_header));
-            }
-        }
-
-        // 3. HTTP send with timeout and cooperative cancellation.
+        // 3. HTTP send with timeout, cooperative cancellation, hop-by-hop
+        //    redirects and RFC 6265 Cookie Jar linkage.
         if cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
             result.status = RequestStatus::Cancelled;
             result.error = Some(cancelled_error());
@@ -1118,12 +1199,23 @@ async fn run_one(
         options.extra_root_certs_der = config.extra_root_certs_der.clone();
 
         result.request_sent = true;
-        let response = match send_prepared(&prepared, &options).await {
-            Ok(response) => response,
+        let outcome = match send_prepared_with_cookies(
+            &prepared,
+            &options,
+            Some(&mut state.cookie_jar),
+            effective_http.auto_send_cookies,
+            effective_http.auto_store_cookies,
+        )
+        .await
+        {
+            Ok(outcome) => outcome,
             Err(error) => {
+                state.cookie_jar.register_secrets(&mut state.redactor);
                 result.sent_request = Some(build_sent_request_summary(
-                    &prepared,
+                    prepared.method,
                     &prepared.url,
+                    &prepared.headers,
+                    &secret_query_keys,
                     &effective_http,
                     &state.redactor,
                 ));
@@ -1137,16 +1229,14 @@ async fn run_one(
             }
         };
 
-        if effective_http.auto_store_cookies {
-            state
-                .cookie_jar
-                .store_from_headers(&response.url, &response.headers);
-            state.cookie_jar.register_secrets(&mut state.redactor);
-        }
+        state.cookie_jar.register_secrets(&mut state.redactor);
+        let response = outcome.response;
 
         result.sent_request = Some(build_sent_request_summary(
-            &prepared,
+            outcome.final_method,
             &response.url,
+            &outcome.final_headers,
+            &secret_query_keys,
             &effective_http,
             &state.redactor,
         ));

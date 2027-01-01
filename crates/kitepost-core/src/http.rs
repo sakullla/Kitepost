@@ -26,6 +26,7 @@ use tokio::sync::watch;
 use url::Url;
 
 use crate::auth::{apply_auth, resolve_auth};
+use crate::cookies::CookieJar;
 use crate::error::{ErrorKind, KitepostError, Result};
 use crate::model::{
     Auth, Collection, EffectiveHttpOptions, Folder, FormPart, HttpMethod, Param, ProxyConfig,
@@ -169,6 +170,16 @@ impl SendOptions {
             ..Self::default()
         }
     }
+}
+
+/// Outcome of [`send_prepared_with_cookies`], carrying the final response along
+/// with the actual method and headers sent on the final hop (after redirects
+/// and per-hop Cookie matching).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SentHttpOutcome {
+    pub response: HttpResponse,
+    pub final_method: HttpMethod,
+    pub final_headers: Vec<(String, String)>,
 }
 
 /// Captured response for UI, scripts, reports and tests.
@@ -537,14 +548,12 @@ fn map_transport_error(err: reqwest::Error) -> KitepostError {
 }
 
 fn build_client(options: &SendOptions) -> Result<reqwest::Client> {
-    let redirect_policy = if options.follow_redirects {
-        reqwest::redirect::Policy::limited(options.max_redirects as usize)
-    } else {
-        reqwest::redirect::Policy::none()
-    };
+    // Redirects are handled hop-by-hop in `send_prepared_with_cookies` so that
+    // `CookieJar` stores 3xx `Set-Cookie` headers and re-evaluates RFC 6265
+    // domain/path/Secure matching on every redirect hop.
     let mut builder = reqwest::Client::builder()
         .use_rustls_tls()
-        .redirect(redirect_policy);
+        .redirect(reqwest::redirect::Policy::none());
     if !options.verify_tls {
         builder = builder.danger_accept_invalid_certs(true);
     }
@@ -598,6 +607,7 @@ fn build_client(options: &SendOptions) -> Result<reqwest::Client> {
         .map_err(|err| KitepostError::new(ErrorKind::Http, format!("创建 HTTP 客户端失败: {err}")))
 }
 
+#[derive(Clone)]
 enum BuiltPart {
     Field {
         key: String,
@@ -611,6 +621,7 @@ enum BuiltPart {
     },
 }
 
+#[derive(Clone)]
 enum BuiltBody {
     None,
     Bytes(Vec<u8>),
@@ -685,23 +696,83 @@ async fn build_body(body: &PreparedBody) -> Result<BuiltBody> {
     }
 }
 
-/// Send a prepared request with timeout and cancellation support.
+fn is_redirect_status(status: u16) -> bool {
+    matches!(status, 301 | 302 | 303 | 307 | 308)
+}
+
+fn same_origin(a: &Url, b: &Url) -> bool {
+    a.scheme().eq_ignore_ascii_case(b.scheme())
+        && a.host_str()
+            .zip(b.host_str())
+            .is_some_and(|(ha, hb)| ha.eq_ignore_ascii_case(hb))
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
+fn is_body_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("content-type")
+        || name.eq_ignore_ascii_case("content-length")
+        || name.eq_ignore_ascii_case("transfer-encoding")
+        || name.eq_ignore_ascii_case("content-encoding")
+}
+
+fn is_cross_origin_sensitive_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("authorization")
+        || name.eq_ignore_ascii_case("proxy-authorization")
+        || name.eq_ignore_ascii_case("cookie")
+}
+
+fn attach_hop_cookies(
+    headers: &[(String, String)],
+    url: &str,
+    cookie_jar: Option<&CookieJar>,
+    auto_send_cookies: bool,
+) -> Vec<(String, String)> {
+    let mut hop_headers = headers.to_vec();
+    if !auto_send_cookies {
+        return hop_headers;
+    }
+    let Some(jar) = cookie_jar else {
+        return hop_headers;
+    };
+    let manual_cookies: Vec<String> = hop_headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("cookie"))
+        .map(|(_, value)| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .collect();
+    let manual_joined = if manual_cookies.is_empty() {
+        None
+    } else {
+        Some(manual_cookies.join("; "))
+    };
+    if let Some(cookie_header) = jar.cookie_header_for_url(url, manual_joined.as_deref()) {
+        hop_headers.retain(|(name, _)| !name.eq_ignore_ascii_case("cookie"));
+        hop_headers.push(("Cookie".to_string(), cookie_header));
+    }
+    hop_headers
+}
+
+/// Send a prepared request with hop-by-hop redirect handling and optional
+/// [`CookieJar`] integration.
 ///
-/// Cancellation returns [`ErrorKind::Cancelled`] immediately and drops the
-/// in-flight connection; timeouts return [`ErrorKind::Timeout`]. Connection
-/// failures, TLS validation failures and other transport errors are mapped to
-/// [`ErrorKind::Http`] (`details.category = "connection"` / `"send"`),
-/// [`ErrorKind::Tls`] and [`ErrorKind::Http`] respectively.
-pub async fn send_prepared(
+/// On each hop, outgoing cookies are re-matched against the hop URL per
+/// RFC 6265 (preventing path-restricted or host-restricted cookies from
+/// leaking across redirects), and `Set-Cookie` headers from both 3xx redirect
+/// responses and the final response are stored when `auto_store_cookies` is
+/// enabled.
+pub async fn send_prepared_with_cookies(
     prepared: &PreparedRequest,
     options: &SendOptions,
-) -> Result<HttpResponse> {
+    mut cookie_jar: Option<&mut CookieJar>,
+    auto_send_cookies: bool,
+    auto_store_cookies: bool,
+) -> Result<SentHttpOutcome> {
     let cancel = options.cancel.clone();
     if cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
         return Err(cancelled_error());
     }
 
-    let body = build_body(&prepared.body).await?;
+    let initial_body = build_body(&prepared.body).await?;
     if cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
         return Err(cancelled_error());
     }
@@ -717,70 +788,172 @@ pub async fn send_prepared(
     let started = Instant::now();
 
     let send_future = async {
-        let method = reqwest::Method::from_bytes(prepared.method.as_str().as_bytes())
-            .map_err(|err| KitepostError::input(format!("无效的 HTTP 方法: {err}")))?;
-        let mut builder = client.request(method, &prepared.url);
-        for (name, value) in &prepared.headers {
-            let header_name = HeaderName::from_bytes(name.as_bytes())
-                .map_err(|err| KitepostError::input(format!("请求头名称无效 {name:?}: {err}")))?;
-            let header_value = HeaderValue::from_str(value)
-                .map_err(|err| KitepostError::input(format!("请求头值无效 {name:?}: {err}")))?;
-            builder = builder.header(header_name, header_value);
-        }
-        builder = match body {
-            BuiltBody::None => builder,
-            BuiltBody::Bytes(bytes) => builder.body(bytes),
-            BuiltBody::Multipart(parts) => {
-                let mut form = Form::new();
-                for part in parts {
-                    match part {
-                        BuiltPart::Field { key, value } => {
-                            form = form.text(key, value);
-                        }
-                        BuiltPart::File {
-                            key,
-                            filename,
-                            content_type,
-                            bytes,
-                        } => {
-                            let mut part = Part::bytes(bytes).file_name(filename);
-                            if let Some(content_type) = content_type {
-                                part = part.mime_str(&content_type).map_err(|err| {
-                                    KitepostError::input(format!(
-                                        "multipart Content-Type 无效 {content_type:?}: {err}"
-                                    ))
-                                })?;
+        let mut current_method = prepared.method;
+        let mut current_url = Url::parse(&prepared.url)
+            .map_err(|err| KitepostError::input(format!("URL 无效 {:?}: {err}", prepared.url)))?;
+        let mut base_headers = prepared.headers.clone();
+        let mut current_body = initial_body;
+        let mut redirects_followed: u32 = 0;
+
+        loop {
+            if cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
+                return Err(cancelled_error());
+            }
+
+            let hop_headers = attach_hop_cookies(
+                &base_headers,
+                current_url.as_str(),
+                cookie_jar.as_deref(),
+                auto_send_cookies,
+            );
+
+            let method = reqwest::Method::from_bytes(current_method.as_str().as_bytes())
+                .map_err(|err| KitepostError::input(format!("无效的 HTTP 方法: {err}")))?;
+            let mut builder = client.request(method, current_url.as_str());
+            for (name, value) in &hop_headers {
+                let header_name = HeaderName::from_bytes(name.as_bytes()).map_err(|err| {
+                    KitepostError::input(format!("请求头名称无效 {name:?}: {err}"))
+                })?;
+                let header_value = HeaderValue::from_str(value).map_err(|err| {
+                    KitepostError::input(format!("请求头值无效 {name:?}: {err}"))
+                })?;
+                builder = builder.header(header_name, header_value);
+            }
+            builder = match &current_body {
+                BuiltBody::None => builder,
+                BuiltBody::Bytes(bytes) => builder.body(bytes.clone()),
+                BuiltBody::Multipart(parts) => {
+                    let mut form = Form::new();
+                    for part in parts {
+                        match part {
+                            BuiltPart::Field { key, value } => {
+                                form = form.text(key.clone(), value.clone());
                             }
-                            form = form.part(key, part);
+                            BuiltPart::File {
+                                key,
+                                filename,
+                                content_type,
+                                bytes,
+                            } => {
+                                let mut part =
+                                    Part::bytes(bytes.clone()).file_name(filename.clone());
+                                if let Some(content_type) = content_type {
+                                    part = part.mime_str(content_type).map_err(|err| {
+                                        KitepostError::input(format!(
+                                            "multipart Content-Type 无效 {content_type:?}: {err}"
+                                        ))
+                                    })?;
+                                }
+                                form = form.part(key.clone(), part);
+                            }
                         }
                     }
+                    builder.multipart(form)
                 }
-                builder.multipart(form)
-            }
-        };
+            };
 
-        let response = builder.send().await.map_err(map_transport_error)?;
-        let status = response.status();
-        let final_url = response.url().to_string();
-        let headers = response
-            .headers()
-            .iter()
-            .map(|(name, value)| {
-                (
-                    name.as_str().to_string(),
-                    String::from_utf8_lossy(value.as_bytes()).into_owned(),
-                )
-            })
-            .collect::<Vec<_>>();
-        let bytes = response.bytes().await.map_err(map_transport_error)?;
-        Ok::<HttpResponse, KitepostError>(HttpResponse {
-            status: status.as_u16(),
-            status_text: status.canonical_reason().unwrap_or("").to_string(),
-            headers,
-            body: bytes.to_vec(),
-            duration_ms: started.elapsed().as_millis() as u64,
-            url: final_url,
-        })
+            let response = builder.send().await.map_err(map_transport_error)?;
+            let status = response.status();
+            let final_url = response.url().to_string();
+            let headers = response
+                .headers()
+                .iter()
+                .map(|(name, value)| {
+                    (
+                        name.as_str().to_string(),
+                        String::from_utf8_lossy(value.as_bytes()).into_owned(),
+                    )
+                })
+                .collect::<Vec<_>>();
+
+            if auto_store_cookies {
+                if let Some(jar) = cookie_jar.as_deref_mut() {
+                    jar.store_from_headers(&final_url, &headers);
+                }
+            }
+
+            if options.follow_redirects && is_redirect_status(status.as_u16()) {
+                let location = headers
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case("location"))
+                    .map(|(_, value)| value.trim())
+                    .filter(|value| !value.is_empty());
+                if let Some(location) = location {
+                    if redirects_followed >= options.max_redirects {
+                        return Err(KitepostError::new(
+                            ErrorKind::Http,
+                            format!("重定向次数超过上限（{}）", options.max_redirects),
+                        )
+                        .with_details(json!({
+                            "category": "redirect",
+                            "max_redirects": options.max_redirects,
+                        })));
+                    }
+
+                    let next_url = current_url.join(location).map_err(|err| {
+                        KitepostError::new(
+                            ErrorKind::Http,
+                            format!("无效的重定向 Location {location:?}: {err}"),
+                        )
+                        .with_details(json!({ "category": "redirect" }))
+                    })?;
+                    match next_url.scheme() {
+                        "http" | "https" if next_url.host_str().is_some() => {}
+                        other => {
+                            return Err(KitepostError::new(
+                                ErrorKind::Http,
+                                format!("不支持的重定向协议 {other:?}，仅支持 http 与 https"),
+                            )
+                            .with_details(json!({ "category": "redirect" })));
+                        }
+                    }
+
+                    if !same_origin(&current_url, &next_url) {
+                        base_headers
+                            .retain(|(name, _)| !is_cross_origin_sensitive_header(name));
+                    }
+
+                    match status.as_u16() {
+                        303 => {
+                            if !matches!(current_method, HttpMethod::Get | HttpMethod::Head) {
+                                current_method = HttpMethod::Get;
+                                current_body = BuiltBody::None;
+                                base_headers.retain(|(name, _)| !is_body_header(name));
+                            }
+                        }
+                        301 | 302 => {
+                            if current_method == HttpMethod::Post {
+                                current_method = HttpMethod::Get;
+                                current_body = BuiltBody::None;
+                                base_headers.retain(|(name, _)| !is_body_header(name));
+                            }
+                        }
+                        307 | 308 => {
+                            // Preserve exact method and body.
+                        }
+                        _ => {}
+                    }
+
+                    current_url = next_url;
+                    redirects_followed += 1;
+                    continue;
+                }
+            }
+
+            let bytes = response.bytes().await.map_err(map_transport_error)?;
+            return Ok::<SentHttpOutcome, KitepostError>(SentHttpOutcome {
+                response: HttpResponse {
+                    status: status.as_u16(),
+                    status_text: status.canonical_reason().unwrap_or("").to_string(),
+                    headers,
+                    body: bytes.to_vec(),
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    url: final_url,
+                },
+                final_method: current_method,
+                final_headers: hop_headers,
+            });
+        }
     };
 
     let cancellable = async {
@@ -805,9 +978,9 @@ pub async fn send_prepared(
     };
 
     match outcome {
-        Ok(mut response) => {
-            response.duration_ms = started.elapsed().as_millis() as u64;
-            Ok(response)
+        Ok(mut sent) => {
+            sent.response.duration_ms = started.elapsed().as_millis() as u64;
+            Ok(sent)
         }
         Err(error) => {
             if error.kind != ErrorKind::Timeout
@@ -819,6 +992,22 @@ pub async fn send_prepared(
             }
         }
     }
+}
+
+/// Send a prepared request with timeout and cancellation support.
+///
+/// Cancellation returns [`ErrorKind::Cancelled`] immediately and drops the
+/// in-flight connection; timeouts return [`ErrorKind::Timeout`]. Connection
+/// failures, TLS validation failures and other transport errors are mapped to
+/// [`ErrorKind::Http`] (`details.category = "connection"` / `"send"`),
+/// [`ErrorKind::Tls`] and [`ErrorKind::Http`] respectively.
+pub async fn send_prepared(
+    prepared: &PreparedRequest,
+    options: &SendOptions,
+) -> Result<HttpResponse> {
+    send_prepared_with_cookies(prepared, options, None, false, false)
+        .await
+        .map(|outcome| outcome.response)
 }
 
 /// Convenience helper: prepare and send a request using collection/folder

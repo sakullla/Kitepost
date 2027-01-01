@@ -35,8 +35,8 @@ use kitepost_core::runner::{
 };
 use kitepost_core::template::{missing_variables_from_error, VariableLocation, VariableScope};
 use kitepost_core::{
-    Auth, Collection, Environment, ErrorKind, HttpMethod, HttpOptions, Item, Param, ProxyConfig,
-    ProxyMode, Request, RequestBody, Settings, Variable, Workspace,
+    ApiKeyLocation, Auth, Collection, Environment, ErrorKind, HttpMethod, HttpOptions, Item, Param,
+    ProxyConfig, ProxyMode, Request, RequestBody, Settings, Variable, Workspace,
 };
 
 // ---------------------------------------------------------------------------
@@ -269,6 +269,75 @@ where
         .await;
     }
 
+    if path == "/login-redirect" {
+        return write_http_response(
+            &mut stream,
+            "HTTP/1.1 302 Found",
+            &[
+                ("Location".to_string(), "/dashboard".to_string()),
+                (
+                    "Set-Cookie".to_string(),
+                    "sid=REDIRECT_SESSION_8888; Path=/; HttpOnly".to_string(),
+                ),
+            ],
+            b"redirecting to dashboard",
+        )
+        .await;
+    }
+
+    if path == "/admin/redirect-to-public" {
+        return write_http_response(
+            &mut stream,
+            "HTTP/1.1 302 Found",
+            &[("Location".to_string(), "/public".to_string())],
+            b"redirecting to public",
+        )
+        .await;
+    }
+
+    if path == "/redirect-307" {
+        return write_http_response(
+            &mut stream,
+            "HTTP/1.1 307 Temporary Redirect",
+            &[("Location".to_string(), "/echo-307".to_string())],
+            b"redirecting 307",
+        )
+        .await;
+    }
+
+    if path == "/redirect-to" {
+        let (_, query) = target.split_once('?').unwrap_or((&target, ""));
+        let location = query.strip_prefix("url=").unwrap_or("/final").to_string();
+        return write_http_response(
+            &mut stream,
+            "HTTP/1.1 302 Found",
+            &[("Location".to_string(), location)],
+            b"redirecting cross origin",
+        )
+        .await;
+    }
+
+    if path == "/short-cookies" {
+        return write_http_response(
+            &mut stream,
+            "HTTP/1.1 200 OK",
+            &[
+                ("Content-Type".to_string(), "application/json".to_string()),
+                (
+                    "Set-Cookie".to_string(),
+                    "sid=1; Path=/; HttpOnly".to_string(),
+                ),
+                (
+                    "Set-Cookie".to_string(),
+                    "sid2=abc; Path=/; HttpOnly".to_string(),
+                ),
+                ("Set-Cookie".to_string(), "uid=u12345; Path=/".to_string()),
+            ],
+            br#"{"ok":true}"#,
+        )
+        .await;
+    }
+
     if path == "/logout" {
         return write_http_response(
             &mut stream,
@@ -292,6 +361,7 @@ where
     let payload = json!({
         "method": method,
         "path": path,
+        "target": target,
         "headers": headers,
         "cookie": cookie_header,
         "body": String::from_utf8_lossy(&body),
@@ -1389,4 +1459,369 @@ async fn sent_request_summary_redacts_auth_and_is_excluded_from_ci_json_report()
     let parsed: Value = serde_json::from_str(&json_report).unwrap();
     assert!(parsed["requests"][0].get("sent_request").is_none());
     assert!(parsed.get("cookie_jar").is_none());
+}
+
+// ---------------------------------------------------------------------------
+// 8. Rework Regressions: Redirect+CookieJar, Short/Structural Cookie Redaction,
+//    and URL-Encoded Secret Query/ApiKey Redaction
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn redirect_cookie_jar_linkage_path_isolation_and_cross_origin_stripping() {
+    let server = LoopbackServer::http().await;
+    let other_server = LoopbackServer::http().await;
+    let col = Collection::new("Redirect Cookie Flow");
+
+    // 1. 302 login redirect sets `sid=REDIRECT_SESSION_8888`; redirected hop
+    //    `/dashboard` immediately carries it and CookieJar retains it.
+    let mut jar = CookieJar::new();
+    let login_redirect = Request::new(
+        "Login Redirect",
+        HttpMethod::Post,
+        server.url("/login-redirect"),
+    );
+    let result = execute_single_request_with_cookies(
+        &col,
+        None,
+        &login_redirect,
+        &RunConfig::default(),
+        Some(&mut jar),
+        None,
+    )
+    .await;
+    assert_eq!(result.status, RequestStatus::Passed, "{:?}", result.error);
+    assert_eq!(result.http_status, Some(200));
+    let body: Value = result.response.as_ref().unwrap().json().unwrap();
+    assert_eq!(body["method"], "GET");
+    assert_eq!(body["path"], "/dashboard");
+    assert_eq!(body["cookie"].as_str(), Some("sid=REDIRECT_SESSION_8888"));
+    assert_eq!(jar.len(), 1);
+    assert_eq!(jar.list()[0].name, "sid");
+    assert_eq!(jar.list()[0].value, "REDIRECT_SESSION_8888");
+
+    let sent = result.sent_request.as_ref().expect("sent_request");
+    assert_eq!(sent.method, HttpMethod::Get);
+    assert!(sent.url.ends_with("/dashboard"), "sent url: {}", sent.url);
+    let sent_cookie = sent
+        .headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+        .map(|(_, v)| v.as_str())
+        .unwrap_or("");
+    assert_eq!(sent_cookie, format!("sid={REDACTED_PLACEHOLDER}"));
+
+    // 2. Same-host cross-path redirect MUST NOT leak a `Path=/admin` cookie to `/public`.
+    let mut path_jar = CookieJar::new();
+    path_jar.upsert(StoredCookie {
+        name: "admin_tok".to_string(),
+        value: "ADMIN_ONLY_SECRET_111".to_string(),
+        domain: "127.0.0.1".to_string(),
+        host_only: true,
+        path: "/admin".to_string(),
+        expires_at_ms: None,
+        http_only: true,
+        secure: false,
+        same_site: None,
+    });
+    path_jar.upsert(StoredCookie {
+        name: "root_tok".to_string(),
+        value: "ROOT_SHARED_SECRET_222".to_string(),
+        domain: "127.0.0.1".to_string(),
+        host_only: true,
+        path: "/".to_string(),
+        expires_at_ms: None,
+        http_only: true,
+        secure: false,
+        same_site: None,
+    });
+    let admin_req = Request::new(
+        "Admin Redirect",
+        HttpMethod::Get,
+        server.url("/admin/redirect-to-public"),
+    );
+    let result = execute_single_request_with_cookies(
+        &col,
+        None,
+        &admin_req,
+        &RunConfig::default(),
+        Some(&mut path_jar),
+        None,
+    )
+    .await;
+    assert_eq!(result.status, RequestStatus::Passed, "{:?}", result.error);
+    let body: Value = result.response.as_ref().unwrap().json().unwrap();
+    assert_eq!(body["path"], "/public");
+    let received_cookie = body["cookie"].as_str().unwrap_or("");
+    assert!(
+        received_cookie.contains("root_tok=ROOT_SHARED_SECRET_222"),
+        "root cookie missing: {received_cookie}"
+    );
+    assert!(
+        !received_cookie.contains("admin_tok"),
+        "Path=/admin cookie leaked to /public: {received_cookie}"
+    );
+
+    // 3. 307 preserves POST method and body.
+    let mut req_307 = Request::new("307 POST", HttpMethod::Post, server.url("/redirect-307"));
+    req_307.body = RequestBody::Raw {
+        content_type: "application/json".to_string(),
+        text: r#"{"keep":true}"#.to_string(),
+    };
+    let res_307 = execute_single_request(&col, None, &req_307, &RunConfig::default(), None).await;
+    assert_eq!(res_307.status, RequestStatus::Passed);
+    let body_307: Value = res_307.response.as_ref().unwrap().json().unwrap();
+    assert_eq!(body_307["method"], "POST");
+    assert_eq!(body_307["path"], "/echo-307");
+    assert_eq!(body_307["body"], r#"{"keep":true}"#);
+
+    // 4. Cross-origin redirect strips Authorization header.
+    let mut cross_req = Request::new(
+        "Cross Origin",
+        HttpMethod::Get,
+        server.url(&format!("/redirect-to?url={}", other_server.url("/landed"))),
+    );
+    cross_req.auth = Auth::Bearer {
+        token: "CROSS_ORIGIN_SECRET_TOKEN_123".to_string(),
+    };
+    let res_cross =
+        execute_single_request(&col, None, &cross_req, &RunConfig::default(), None).await;
+    assert_eq!(res_cross.status, RequestStatus::Passed);
+    let cross_body: Value = res_cross.response.as_ref().unwrap().json().unwrap();
+    assert_eq!(cross_body["path"], "/landed");
+    let has_auth = cross_body["headers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|pair| pair[0].as_str() == Some("authorization"));
+    assert!(
+        !has_auth,
+        "Authorization leaked across origins: {cross_body}"
+    );
+
+    // 5. auto_store_cookies = false does not store or forward 302 Set-Cookie.
+    let mut no_store_jar = CookieJar::new();
+    let mut no_store_req = login_redirect.clone();
+    no_store_req.http_options = Some(HttpOptions {
+        auto_store_cookies: Some(false),
+        ..Default::default()
+    });
+    let res_no_store = execute_single_request_with_cookies(
+        &col,
+        None,
+        &no_store_req,
+        &RunConfig::default(),
+        Some(&mut no_store_jar),
+        None,
+    )
+    .await;
+    assert_eq!(res_no_store.status, RequestStatus::Passed);
+    let body_ns: Value = res_no_store.response.as_ref().unwrap().json().unwrap();
+    assert!(body_ns["cookie"].is_null(), "{body_ns}");
+    assert!(no_store_jar.is_empty());
+}
+
+#[tokio::test]
+async fn short_and_non_sensitive_cookies_redacted_structurally_without_corrupting_urls_or_history()
+{
+    let server = LoopbackServer::http().await;
+    let temp = TempDir::new().unwrap();
+    let mut workspace = Workspace::open(temp.path()).unwrap();
+
+    let mut col = Collection::new("ShortCookie");
+    let get_cookies = Request::new("Set Short", HttpMethod::Get, server.url("/short-cookies"));
+    let profile_url = server.url("/v1/abc/profile");
+    let profile = Request::new("Profile", HttpMethod::Get, profile_url.clone());
+    col.items = vec![Item::Request(get_cookies), Item::Request(profile)];
+    workspace.save_collection(col.clone()).unwrap();
+
+    let plan = plan_run(&col, None, None, RunConfig::default()).unwrap();
+    let report = run_batch(&plan, None).await;
+    assert_eq!(report.summary.passed, 2);
+
+    // Server actually received all three cookies (`sid=1`, `sid2=abc`, `uid=u12345`).
+    let profile_body: Value = report.requests[1]
+        .response
+        .as_ref()
+        .unwrap()
+        .json()
+        .unwrap();
+    let received_cookie = profile_body["cookie"].as_str().unwrap_or("");
+    assert!(received_cookie.contains("sid=1"), "{received_cookie}");
+    assert!(received_cookie.contains("sid2=abc"), "{received_cookie}");
+    assert!(received_cookie.contains("uid=u12345"), "{received_cookie}");
+
+    // SentRequestSummary URL is completely uncorrupted (no `1` or `abc` mangled),
+    // while Cookie header structurally redacts ALL cookie values including `uid=u12345`.
+    let sent = report.requests[1].sent_request.as_ref().unwrap();
+    assert_eq!(
+        sent.url, profile_url,
+        "short cookie corrupted sent_request.url"
+    );
+    let sent_cookie = sent
+        .headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+        .map(|(_, v)| v.as_str())
+        .unwrap_or("");
+    assert!(
+        sent_cookie.contains(&format!("sid={REDACTED_PLACEHOLDER}")),
+        "{sent_cookie}"
+    );
+    assert!(
+        sent_cookie.contains(&format!("sid2={REDACTED_PLACEHOLDER}")),
+        "{sent_cookie}"
+    );
+    assert!(
+        sent_cookie.contains(&format!("uid={REDACTED_PLACEHOLDER}")),
+        "{sent_cookie}"
+    );
+    assert!(!sent_cookie.contains("u12345"), "uid leaked: {sent_cookie}");
+    assert!(!sent_cookie.contains("=abc"), "sid2 leaked: {sent_cookie}");
+    assert!(!sent_cookie.contains("=1"), "sid leaked: {sent_cookie}");
+
+    // History files and reports keep the real URL `/v1/abc/profile` uncorrupted.
+    record_run_history(&mut workspace, &report).unwrap();
+    let mut saw_profile_history = false;
+    for entry in fs::read_dir(temp.path().join("history")).unwrap() {
+        let raw = fs::read_to_string(entry.unwrap().path()).unwrap();
+        assert!(!raw.contains("u12345"), "cookie leaked into history: {raw}");
+        if raw.contains("/v1/abc/profile") {
+            saw_profile_history = true;
+            assert!(
+                raw.contains(&profile_url),
+                "history URL corrupted by short cookie: {raw}"
+            );
+        }
+    }
+    assert!(saw_profile_history, "expected profile history entry");
+
+    let text_report = render(&report, ReportFormat::Text).unwrap();
+    let json_report = render(&report, ReportFormat::Json).unwrap();
+    assert!(text_report.contains("HTTP 200"), "{text_report}");
+    assert!(!text_report.contains(REDACTED_PLACEHOLDER), "{text_report}");
+    assert!(!json_report.contains(REDACTED_PLACEHOLDER), "{json_report}");
+}
+
+#[tokio::test]
+async fn url_encoded_secret_query_params_and_query_apikey_are_redacted_in_summary_and_errors() {
+    let server = LoopbackServer::http().await;
+    let special_api_key = "ab+cd/ef=gh@ij kl";
+    let special_query_param = "xy+zw/12=34@56 78";
+    let special_env_var = "env+val/99=00@aa bb";
+
+    let mut env = Environment::new("SpecialSecrets");
+    env.variables
+        .push(Variable::new("envSpecial", special_env_var).secret());
+
+    let mut col = Collection::new("QuerySecretCol");
+    let mut req = Request::new("Special Query", HttpMethod::Get, server.url("/check"));
+    req.auth = Auth::ApiKey {
+        location: ApiKeyLocation::Query,
+        key: "api_key".to_string(),
+        value: special_api_key.to_string(),
+    };
+    req.query = vec![
+        Param::new("plain", "hello+world"),
+        Param::new("sig", special_query_param).secret(),
+        Param::new("env_tok", "{{envSpecial}}"),
+    ];
+    col.items.push(Item::Request(req.clone()));
+
+    // 1. Successful send: server receives the real encoded values, while
+    //    sent_request.url redacts all three secrets without leaking encoded forms.
+    let plan = plan_run(&col, None, Some(&env), RunConfig::default()).unwrap();
+    let report = run_batch(&plan, None).await;
+    assert_eq!(report.summary.passed, 1, "{:?}", report.requests[0].error);
+    let body: Value = report.requests[0]
+        .response
+        .as_ref()
+        .unwrap()
+        .json()
+        .unwrap();
+    let target = body["target"].as_str().unwrap_or("");
+    assert!(
+        target.contains("api_key=ab%2Bcd%2Fef%3Dgh%40ij+kl"),
+        "{target}"
+    );
+    assert!(target.contains("sig=xy%2Bzw%2F12%3D34%4056+78"), "{target}");
+    assert!(
+        target.contains("env_tok=env%2Bval%2F99%3D00%40aa+bb"),
+        "{target}"
+    );
+
+    let sent = report.requests[0].sent_request.as_ref().unwrap();
+    for forbidden in [
+        special_api_key,
+        "ab%2Bcd",
+        "ab+cd",
+        special_query_param,
+        "xy%2Bzw",
+        "xy+zw",
+        special_env_var,
+        "env%2Bval",
+        "env+val",
+    ] {
+        assert!(
+            !sent.url.contains(forbidden),
+            "forbidden fragment {forbidden:?} leaked in sent_request.url: {}",
+            sent.url
+        );
+    }
+    assert!(
+        sent.url
+            .contains(&format!("api_key={REDACTED_PLACEHOLDER}")),
+        "{}",
+        sent.url
+    );
+    assert!(
+        sent.url.contains(&format!("sig={REDACTED_PLACEHOLDER}")),
+        "{}",
+        sent.url
+    );
+    assert!(
+        sent.url
+            .contains(&format!("env_tok={REDACTED_PLACEHOLDER}")),
+        "{}",
+        sent.url
+    );
+    assert!(sent.url.contains("plain=hello%2Bworld"), "{}", sent.url);
+
+    // 2. Failed transport send (closed port): error message, sent_request.url
+    //    and rendered reports must NEVER leak raw or URL-encoded secrets.
+    let closed = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let closed_addr = closed.local_addr().unwrap();
+    drop(closed);
+
+    let mut fail_col = Collection::new("FailQuerySecretCol");
+    let mut fail_req = req.clone();
+    fail_req.url = format!("http://{closed_addr}/unreachable");
+    fail_col.items.push(Item::Request(fail_req));
+
+    let fail_plan = plan_run(&fail_col, None, Some(&env), RunConfig::default()).unwrap();
+    let fail_report = run_batch(&fail_plan, None).await;
+    assert_eq!(fail_report.summary.failed, 1);
+
+    let err_json = serde_json::to_string(&fail_report.requests[0].error).unwrap();
+    let sent_fail_url = &fail_report.requests[0].sent_request.as_ref().unwrap().url;
+    let text_report = render(&fail_report, ReportFormat::Text).unwrap();
+    let json_report = render(&fail_report, ReportFormat::Json).unwrap();
+
+    for surface in [&err_json, sent_fail_url, &text_report, &json_report] {
+        for forbidden in [
+            special_api_key,
+            "ab%2Bcd",
+            "ab+cd",
+            special_query_param,
+            "xy%2Bzw",
+            "xy+zw",
+            special_env_var,
+            "env%2Bval",
+            "env+val",
+        ] {
+            assert!(
+                !surface.contains(forbidden),
+                "forbidden fragment {forbidden:?} leaked in surface: {surface}"
+            );
+        }
+    }
 }
