@@ -120,12 +120,21 @@ export function SaveRequestModal({
     if (!trimmedName) return;
 
     let targetCollectionId = collectionId;
-    if (!targetCollectionId && creatingCollection && newCollectionName.trim()) {
+    let targetFolderId: string | null = folderId || null;
+
+    if (creatingCollection) {
+      const trimmedCollectionName = newCollectionName.trim();
+      if (!trimmedCollectionName) return;
       setCreatingBusy(true);
       try {
-        const created = await onCreateCollection(newCollectionName.trim());
+        const created = await onCreateCollection(trimmedCollectionName);
         if (!created) return;
         targetCollectionId = created.id;
+        targetFolderId = null;
+        setCollectionId(created.id);
+        setFolderId("");
+        setNewCollectionName("");
+        setCreatingCollection(false);
       } finally {
         setCreatingBusy(false);
       }
@@ -135,7 +144,7 @@ export function SaveRequestModal({
     const ok = await onSave({
       name: trimmedName,
       collectionId: targetCollectionId,
-      parentFolderId: folderId || null,
+      parentFolderId: targetFolderId,
     });
     if (ok) {
       onClose();
@@ -144,7 +153,7 @@ export function SaveRequestModal({
 
   const canSubmit =
     Boolean(name.trim()) &&
-    (Boolean(collectionId) || (creatingCollection && Boolean(newCollectionName.trim())));
+    (creatingCollection ? Boolean(newCollectionName.trim()) : Boolean(collectionId));
 
   return (
     <Modal label={title} className="save-request-modal" onClose={onClose}>
@@ -179,14 +188,16 @@ export function SaveRequestModal({
         <div className="field">
           <div className="field-label-row">
             <span>目标集合</span>
-            <button
-              type="button"
-              className="link-button inline-icon-link"
-              onClick={() => setCreatingCollection((open) => !open)}
-            >
-              <FolderPlus size={13} strokeWidth={1.8} aria-hidden="true" />
-              {creatingCollection ? "选择已有集合" : "新建集合"}
-            </button>
+            {collections.length > 0 && (
+              <button
+                type="button"
+                className="link-button inline-icon-link"
+                onClick={() => setCreatingCollection((open) => !open)}
+              >
+                <FolderPlus size={13} strokeWidth={1.8} aria-hidden="true" />
+                {creatingCollection ? "选择已有集合" : "新建集合"}
+              </button>
+            )}
           </div>
 
           {creatingCollection ? (

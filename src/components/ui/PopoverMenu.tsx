@@ -1,9 +1,11 @@
 import {
+  useCallback,
   useEffect,
   useRef,
   useState,
   type KeyboardEvent,
   type ReactNode,
+  type RefObject,
 } from "react";
 
 import { isImeComposing } from "../../hooks/useShortcuts";
@@ -35,6 +37,7 @@ interface MenuSurfaceProps {
   className?: string;
   style?: React.CSSProperties;
   autoFocusFirst?: boolean;
+  ignoreOutsideRef?: RefObject<HTMLElement | null>;
 }
 
 export function PopoverMenuSurface({
@@ -44,14 +47,17 @@ export function PopoverMenuSurface({
   className = "",
   style,
   autoFocusFirst = true,
+  ignoreOutsideRef,
 }: MenuSurfaceProps) {
   const menuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     const handlePointerDown = (event: MouseEvent) => {
-      if (menuRef.current && !menuRef.current.contains(event.target as Node)) {
-        onClose(false);
-      }
+      const target = event.target as Node | null;
+      if (!target) return;
+      if (menuRef.current?.contains(target)) return;
+      if (ignoreOutsideRef?.current?.contains(target)) return;
+      onClose(false);
     };
     const handleKeyDown = (event: globalThis.KeyboardEvent) => {
       if (isImeComposing(event)) return;
@@ -67,7 +73,7 @@ export function PopoverMenuSurface({
       window.removeEventListener("mousedown", handlePointerDown);
       window.removeEventListener("keydown", handleKeyDown);
     };
-  }, [onClose]);
+  }, [ignoreOutsideRef, onClose]);
 
   useEffect(() => {
     if (!autoFocusFirst || !menuRef.current) return;
@@ -189,12 +195,12 @@ export function PopoverMenu({
   const [open, setOpen] = useState(false);
   const triggerRef = useRef<HTMLButtonElement>(null);
 
-  const handleClose = (restoreFocus: boolean) => {
+  const handleClose = useCallback((restoreFocus: boolean) => {
     setOpen(false);
     if (restoreFocus) {
       triggerRef.current?.focus();
     }
-  };
+  }, []);
 
   return (
     <span className="popover-menu-anchor">
@@ -219,6 +225,7 @@ export function PopoverMenu({
           ariaLabel={menuLabel}
           entries={entries}
           onClose={handleClose}
+          ignoreOutsideRef={triggerRef}
           className={`popover-menu-anchored align-${align} place-${placement}${menuClassName ? ` ${menuClassName}` : ""}`}
         />
       )}

@@ -54,6 +54,8 @@ describe("T4 现代视觉系统、多主题预设、密度与自定义无障碍�
     for (const preset of ["porcelain", "obsidian", "nord", "tokyo_night", "catppuccin"]) {
       expect(themesCss).toContain(`data-theme-preset="${preset}"`);
     }
+    const responseCss = readFileSync("src/styles/response.css", "utf8");
+    expect(responseCss).toMatch(/\.run-request-list[\s\S]*?list-style:\s*none;/);
   });
 
   it("支持 5 套主题预设与舒适/紧凑密度即时切换并跨重启持久化", async () => {
@@ -194,6 +196,55 @@ describe("T4 现代视觉系统、多主题预设、密度与自定义无障碍�
     fireEvent.keyDown(menu, { key: "Escape" });
     expect(screen.queryByRole("menu", { name: "测试菜单" })).not.toBeInTheDocument();
     expect(menuTrigger).toHaveFocus();
+  });
+
+  it("PopoverMenu 在真实浏览器 mousedown -> click 事件序列下再次点击触发器可正常关闭，且切到另一菜单时互斥关闭", () => {
+    render(
+      <div>
+        <PopoverMenu
+          ariaLabel="菜单一触发器"
+          menuLabel="菜单一"
+          triggerContent={<span data-testid="trigger-one-inner">一</span>}
+          entries={[{ id: "a1", label: "项一", onSelect: () => {} }]}
+        />
+        <PopoverMenu
+          ariaLabel="菜单二触发器"
+          menuLabel="菜单二"
+          triggerContent="二"
+          entries={[{ id: "b1", label: "项二", onSelect: () => {} }]}
+        />
+      </div>,
+    );
+
+    const trigger1 = screen.getByRole("button", { name: "菜单一触发器" });
+    const trigger1Inner = screen.getByTestId("trigger-one-inner");
+    const trigger2 = screen.getByRole("button", { name: "菜单二触发器" });
+
+    // Open menu 1 via realistic mouseDown -> click.
+    fireEvent.mouseDown(trigger1);
+    fireEvent.click(trigger1);
+    expect(screen.getByRole("menu", { name: "菜单一" })).toBeInTheDocument();
+    expect(trigger1).toHaveAttribute("aria-expanded", "true");
+
+    // Clicking trigger 1 again (including inner element) with mouseDown -> click closes it without reopening.
+    fireEvent.mouseDown(trigger1Inner);
+    fireEvent.click(trigger1Inner);
+    expect(screen.queryByRole("menu", { name: "菜单一" })).not.toBeInTheDocument();
+    expect(trigger1).toHaveAttribute("aria-expanded", "false");
+
+    // Re-open menu 1, then click trigger 2 -> menu 1 closes and menu 2 opens.
+    fireEvent.mouseDown(trigger1);
+    fireEvent.click(trigger1);
+    expect(screen.getByRole("menu", { name: "菜单一" })).toBeInTheDocument();
+
+    fireEvent.mouseDown(trigger2);
+    fireEvent.click(trigger2);
+    expect(screen.queryByRole("menu", { name: "菜单一" })).not.toBeInTheDocument();
+    expect(screen.getByRole("menu", { name: "菜单二" })).toBeInTheDocument();
+
+    // Clicking outside closes menu 2.
+    fireEvent.mouseDown(document.body);
+    expect(screen.queryByRole("menu", { name: "菜单二" })).not.toBeInTheDocument();
   });
 });
 
@@ -485,5 +536,70 @@ describe("T4 侧栏集合树快捷新建、历史日期分组与弹窗保存为�
       expect(backend.collections[0].items).toHaveLength(1);
       expect(backend.collections[0].items[0].name).toBe("首个接口");
     });
+  });
+
+  it("SaveRequestModal 在已有集合时切到新建集合需填写新名称，直接提交会创建新集合并保存到新集合根目录（不落入旧集合/旧文件夹）", async () => {
+    const existingFolder = makeFolder("旧目录", []);
+    const existingCol = makeCollection("旧集合", [existingFolder]);
+    const hToday = makeHistoryEntry({
+      sent_at_ms: Date.now(),
+      request_path: "历史接口",
+      status_code: 200,
+      request: makeRequest({ name: "历史接口", method: "POST", url: "https://api.test/users" }),
+    });
+    const backend = new MemoryBackend({ collections: [existingCol], history: [hToday] });
+    await renderApp(backend);
+
+    // Also verify StatusBar theme PopoverMenu closes on realistic mousedown -> click re-click.
+    const themeTrigger = screen.getByTestId("theme-preset-trigger");
+    fireEvent.mouseDown(themeTrigger);
+    fireEvent.click(themeTrigger);
+    expect(screen.getByRole("menu", { name: "配色主题方案" })).toBeInTheDocument();
+    fireEvent.mouseDown(themeTrigger);
+    fireEvent.click(themeTrigger);
+    expect(screen.queryByRole("menu", { name: "配色主题方案" })).not.toBeInTheDocument();
+
+    // Open SaveRequestModal from history while existingCol already exists.
+    fireEvent.click(screen.getByRole("tab", { name: "历史" }));
+    fireEvent.click(screen.getByRole("button", { name: "保存为集合请求" }));
+    const dialog = screen.getByRole("dialog", { name: "保存历史记录为集合请求" });
+
+    // Select an existing folder first to ensure switching to "新建集合" will not reuse stale folderId.
+    fireEvent.click(within(dialog).getByRole("combobox", { name: "目标保存文件夹" }));
+    fireEvent.click(screen.getByRole("option", { name: /旧目录/ }));
+
+    // Switch to "新建集合". Empty name must disable submit even though existingCol was selected.
+    fireEvent.click(within(dialog).getByRole("button", { name: "新建集合" }));
+    const submitBtn = within(dialog).getByRole("button", { name: "确认保存" });
+    expect(submitBtn).toBeDisabled();
+
+    // Fill new collection name and submit directly without clicking "创建并选中".
+    fireEvent.change(within(dialog).getByLabelText("保存请求名称"), {
+      target: { value: "创建用户" },
+    });
+    fireEvent.change(within(dialog).getByLabelText("新建集合名称"), {
+      target: { value: "用户服务" },
+    });
+    expect(submitBtn).not.toBeDisabled();
+    fireEvent.click(submitBtn);
+
+    await waitFor(() => {
+      expect(backend.collections).toHaveLength(2);
+      const createdCol = backend.collections.find((c) => c.name === "用户服务");
+      expect(createdCol).toBeDefined();
+      expect(createdCol!.items).toHaveLength(1);
+      expect(createdCol!.items[0]).toMatchObject({
+        type: "request",
+        name: "创建用户",
+        method: "POST",
+        url: "https://api.test/users",
+      });
+    });
+
+    // Existing collection and its folder remain completely untouched.
+    const untouchedCol = backend.collections.find((c) => c.id === existingCol.id)!;
+    expect(untouchedCol.items).toHaveLength(1);
+    const untouchedFolder = untouchedCol.items[0] as { items: unknown[] };
+    expect(untouchedFolder.items).toHaveLength(0);
   });
 });
