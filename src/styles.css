@@ -1647,22 +1647,6 @@ kbd,
   width: 100%;
 }
 
-.kv-table td:first-child,
-.kv-table td:nth-last-child(2) {
-  width: 44px;
-  text-align: center;
-}
-
-.kv-table td:last-child {
-  width: 50px;
-}
-
-.kv-value-cell {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-}
-
 .multipart-row {
   display: flex;
   gap: 6px;
@@ -2685,6 +2669,14 @@ kbd,
    T5: CodeMirror 6, VariableInput, Request Builder & Environment Workspace
    ========================================================================== */
 
+.code-editor-wrapper {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 100%;
+  min-width: 0;
+}
+
 .code-editor-host {
   width: 100%;
   min-width: 0;
@@ -2692,6 +2684,15 @@ kbd,
 
 .code-editor-host .cm-editor {
   width: 100%;
+}
+
+.cm-var-tooltip {
+  min-width: 220px;
+  max-width: 340px;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
 }
 
 .editor-field-head {
@@ -3093,22 +3094,23 @@ kbd,
   font-size: 12.5px;
 }
 
-.kv-col-drag {
+.kv-col-drag,
+.kv-drag-cell {
   width: 24px;
+  text-align: center;
+  padding: 3px 2px;
 }
 
-.kv-col-check {
+.kv-col-check,
+.kv-check-cell {
   width: 44px;
   text-align: center;
 }
 
-.kv-col-actions {
+.kv-col-actions,
+.kv-actions-cell {
   width: 112px;
-}
-
-.kv-drag-cell {
-  text-align: center;
-  padding: 0 2px;
+  white-space: nowrap;
 }
 
 .kv-drag-handle {
@@ -3134,8 +3136,7 @@ kbd,
   min-width: 0;
 }
 
-.kv-actions-cell {
-  white-space: nowrap;
+.kv-actions-inline {
   display: flex;
   align-items: center;
   gap: 4px;

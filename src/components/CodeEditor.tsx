@@ -41,10 +41,12 @@ import {
   highlightActiveLine,
   highlightActiveLineGutter,
   highlightSpecialChars,
+  hoverTooltip,
   keymap,
   lineNumbers,
   placeholder as cmPlaceholder,
   type DecorationSet,
+  type Tooltip,
   type ViewUpdate,
 } from "@codemirror/view";
 import { tags } from "@lezer/highlight";
@@ -64,6 +66,11 @@ import {
   sourceKindShortLabel,
   type ResolvedVariable,
 } from "../variables";
+import { VariableChips } from "./VariableInput";
+
+const EDITOR_DEFAULT_KEYMAP = defaultKeymap.filter(
+  (binding) => binding.key !== "Mod-Enter" && binding.mac !== "Mod-Enter",
+);
 
 export type CodeLanguage =
   | "json"
@@ -551,6 +558,117 @@ function createVariableHighlighter(
   );
 }
 
+function createVariableHoverTooltip(
+  scopeRef: React.MutableRefObject<Map<string, ResolvedVariable> | undefined>,
+  actionsRef: React.MutableRefObject<{
+    onAddMissingVariable?: (name: string, target: "environment" | "collection") => void;
+    canAddToEnvironment: boolean;
+    canAddToCollection: boolean;
+  }>,
+): Extension {
+  return hoverTooltip((view, pos): Tooltip | null => {
+    const scope = scopeRef.current;
+    if (!scope) return null;
+
+    const line = view.state.doc.lineAt(pos);
+    const offset = pos - line.from;
+    const tokens = parseTemplateTokens(line.text);
+    const hit = tokens.find(
+      (token) =>
+        token.type === "variable" &&
+        token.name &&
+        offset >= token.start &&
+        offset <= token.end,
+    );
+    if (!hit || !hit.name) return null;
+
+    const varName = hit.name;
+    const resolved = scope.get(varName);
+    const preview = resolved ? getSafePreviewValue(resolved) : null;
+
+    return {
+      pos: line.from + hit.start,
+      end: line.from + hit.end,
+      above: true,
+      create() {
+        const dom = document.createElement("div");
+        dom.className = "cm-var-tooltip";
+        dom.setAttribute("role", "tooltip");
+        dom.setAttribute("data-testid", "cm-variable-hover-tooltip");
+
+        const head = document.createElement("div");
+        head.className = "var-popover-head";
+        const nameCode = document.createElement("code");
+        nameCode.textContent = `{{${varName}}}`;
+        head.appendChild(nameCode);
+
+        const badge = document.createElement("span");
+        if (!resolved) {
+          badge.className = "var-popover-badge missing";
+          badge.textContent = "未定义";
+        } else {
+          badge.className = "var-popover-badge source";
+          badge.textContent = resolved.sourceLabel;
+        }
+        head.appendChild(badge);
+        dom.appendChild(head);
+
+        const body = document.createElement("div");
+        body.className = "var-popover-body";
+
+        if (!resolved) {
+          const note = document.createElement("p");
+          note.className = "var-popover-note";
+          note.textContent = "当前作用域未定义此变量。";
+          body.appendChild(note);
+
+          const { onAddMissingVariable, canAddToEnvironment, canAddToCollection } =
+            actionsRef.current;
+          if (onAddMissingVariable && (canAddToEnvironment || canAddToCollection)) {
+            const actions = document.createElement("div");
+            actions.className = "var-popover-actions";
+            if (canAddToEnvironment) {
+              const btn = document.createElement("button");
+              btn.type = "button";
+              btn.className = "primary-button small";
+              btn.textContent = "去环境添加";
+              btn.addEventListener("click", () => {
+                actionsRef.current.onAddMissingVariable?.(varName, "environment");
+              });
+              actions.appendChild(btn);
+            }
+            if (canAddToCollection) {
+              const btn = document.createElement("button");
+              btn.type = "button";
+              btn.className = "secondary-button small";
+              btn.textContent = "去集合添加";
+              btn.addEventListener("click", () => {
+                actionsRef.current.onAddMissingVariable?.(varName, "collection");
+              });
+              actions.appendChild(btn);
+            }
+            body.appendChild(actions);
+          }
+        } else if (preview) {
+          if (preview.redacted) {
+            const secretPill = document.createElement("span");
+            secretPill.className = "var-secret-pill";
+            secretPill.textContent = "敏感值已脱敏";
+            body.appendChild(secretPill);
+          }
+          const valueCode = document.createElement("code");
+          valueCode.className = "var-popover-value";
+          valueCode.textContent = preview.text;
+          body.appendChild(valueCode);
+        }
+
+        dom.appendChild(body);
+        return { dom };
+      },
+    };
+  });
+}
+
 function readIsDarkTheme(): boolean {
   if (typeof document === "undefined") return false;
   return document.documentElement.dataset.theme === "dark";
@@ -575,6 +693,9 @@ export interface CodeEditorProps {
   maxHeight?: number;
   className?: string;
   variableScope?: Map<string, ResolvedVariable>;
+  onAddMissingVariable?: (name: string, target: "environment" | "collection") => void;
+  canAddToEnvironment?: boolean;
+  canAddToCollection?: boolean;
   dataTestId?: string;
   onFocus?: () => void;
   onBlur?: () => void;
@@ -593,6 +714,9 @@ export const CodeEditor = forwardRef<CodeEditorHandle, CodeEditorProps>(function
     maxHeight,
     className,
     variableScope,
+    onAddMissingVariable,
+    canAddToEnvironment = true,
+    canAddToCollection = false,
     dataTestId,
     onFocus,
     onBlur,
@@ -609,6 +733,16 @@ export const CodeEditor = forwardRef<CodeEditorHandle, CodeEditorProps>(function
   onBlurRef.current = onBlur;
   const scopeRef = useRef(variableScope);
   scopeRef.current = variableScope;
+  const varActionsRef = useRef({
+    onAddMissingVariable,
+    canAddToEnvironment,
+    canAddToCollection,
+  });
+  varActionsRef.current = {
+    onAddMissingVariable,
+    canAddToEnvironment,
+    canAddToCollection,
+  };
   const syncingExternalRef = useRef(false);
 
   const [isDark, setIsDark] = useState<boolean>(readIsDarkTheme);
@@ -703,11 +837,11 @@ export const CodeEditor = forwardRef<CodeEditorHandle, CodeEditorProps>(function
       search({ top: true }),
       syntaxHighlighting(kitepostHighlightStyle),
       createVariableHighlighter(scopeRef),
-      // Let Mod-Enter bubble up to global send shortcut instead of inserting blank line.
+      createVariableHoverTooltip(scopeRef, varActionsRef),
+      // Filter Mod-Enter out of defaultKeymap so global Ctrl/⌘+Enter send shortcut is never swallowed.
       keymap.of([
-        { key: "Mod-Enter", run: () => false },
         ...closeBracketsKeymap,
-        ...defaultKeymap,
+        ...EDITOR_DEFAULT_KEYMAP,
         ...searchKeymap,
         ...historyKeymap,
         ...foldKeymap,
@@ -876,11 +1010,21 @@ export const CodeEditor = forwardRef<CodeEditorHandle, CodeEditorProps>(function
 
   return (
     <div
-      ref={hostRef}
-      className={`code-editor-host${readOnly ? " readonly" : ""}${className ? ` ${className}` : ""}`}
+      className={`code-editor-wrapper${readOnly ? " readonly" : ""}${className ? ` ${className}` : ""}`}
       data-language={language}
       data-theme={isDark ? "dark" : "light"}
       data-testid={dataTestId}
-    />
+    >
+      <div ref={hostRef} className="code-editor-host" />
+      {variableScope && (
+        <VariableChips
+          value={value}
+          variableScope={variableScope}
+          onAddMissingVariable={readOnly ? undefined : onAddMissingVariable}
+          canAddToEnvironment={canAddToEnvironment}
+          canAddToCollection={canAddToCollection}
+        />
+      )}
+    </div>
   );
 });

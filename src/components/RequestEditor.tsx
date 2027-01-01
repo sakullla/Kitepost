@@ -18,6 +18,8 @@ import {
 import {
   formatUrlWithQuery,
   isCurlCommand,
+  mergeLegacyUrlQuery,
+  stripRawQueryFromUrl,
   syncUrlToQuery,
 } from "../urlQuery";
 import type { ResolvedVariable } from "../variables";
@@ -309,37 +311,51 @@ export function RequestEditor({
   const [showProxyPassword, setShowProxyPassword] = useState(false);
   const bodyEditorRef = useRef<CodeEditorHandle | null>(null);
 
-  // Bidirectional URL <-> Query state.
-  // Maintain exact typed URL text while editing so typing trailing `?` or `&`
-  // never jumps the cursor or gets stripped mid-keystroke.
-  const derivedDisplayUrl = useMemo(
-    () => formatUrlWithQuery(draft.url, draft.query),
+  // Bidirectional URL <-> Query state derived synchronously at render time.
+  // Keep `localUrlEdit` only while `(draft.url, draft.query)` matches our own
+  // latest keystroke so typing trailing `?` or `&` never jumps the cursor, while
+  // external updates (cURL paste, param table edits, tab updates) reflect on the
+  // very first render frame with zero useEffect lag.
+  const displayedQuery = useMemo(
+    () => mergeLegacyUrlQuery(draft.url, draft.query),
     [draft.url, draft.query],
   );
-  const [urlText, setUrlText] = useState<string>(derivedDisplayUrl);
-  const localUrlSyncRef = useRef<{ url: string; query: Param[] } | null>(null);
+  const derivedDisplayUrl = useMemo(() => {
+    const cleanBase = stripRawQueryFromUrl(draft.url);
+    return displayedQuery.length > 0
+      ? formatUrlWithQuery(cleanBase, displayedQuery)
+      : draft.url;
+  }, [draft.url, displayedQuery]);
 
-  useEffect(() => {
-    const last = localUrlSyncRef.current;
-    if (last && last.url === draft.url && last.query === draft.query) {
-      localUrlSyncRef.current = null;
-      return;
-    }
-    localUrlSyncRef.current = null;
-    setUrlText(derivedDisplayUrl);
-  }, [derivedDisplayUrl, draft.url, draft.query]);
+  const [localUrlEdit, setLocalUrlEdit] = useState<{
+    url: string;
+    query: Param[];
+    raw: string;
+  } | null>(null);
+
+  const urlText =
+    localUrlEdit &&
+    localUrlEdit.url === draft.url &&
+    localUrlEdit.query === draft.query
+      ? localUrlEdit.raw
+      : derivedDisplayUrl;
 
   const patch = (changes: Partial<Request>) => onChange({ ...draft, ...changes });
 
   const handleUrlChange = (nextRawUrl: string) => {
-    setUrlText(nextRawUrl);
-    const synced = syncUrlToQuery(nextRawUrl, draft.query);
-    localUrlSyncRef.current = synced;
+    const synced = syncUrlToQuery(nextRawUrl, displayedQuery);
+    setLocalUrlEdit({ url: synced.url, query: synced.query, raw: nextRawUrl });
     patch({ url: synced.url, query: synced.query });
   };
 
   const updateQuery = (query: Param[]) => {
-    patch({ query });
+    setLocalUrlEdit(null);
+    const cleanUrl = stripRawQueryFromUrl(draft.url);
+    if (cleanUrl !== draft.url) {
+      patch({ url: cleanUrl, query });
+    } else {
+      patch({ query });
+    }
   };
 
   const updateHeaders = (headers: Param[]) => patch({ headers });
@@ -426,7 +442,7 @@ export function RequestEditor({
   ]);
 
   // Tab indicator counts / dots
-  const enabledQueryCount = draft.query.filter((p) => p.enabled && p.key.trim() !== "").length;
+  const enabledQueryCount = displayedQuery.filter((p) => p.enabled && p.key.trim() !== "").length;
   const enabledHeaderCount = draft.headers.filter((h) => h.enabled && h.key.trim() !== "").length;
   const hasBodyConfig = draft.body.type !== "none";
   const hasAuthConfig = draft.auth.type !== "inherit" && draft.auth.type !== "none";
@@ -712,7 +728,7 @@ export function RequestEditor({
       <div className="tab-content" role="tabpanel">
         {tab === "params" && (
           <ParamListEditor
-            params={draft.query}
+            params={displayedQuery}
             onChange={updateQuery}
             kindLabel="参数"
             emptyText="暂无查询参数"
@@ -825,6 +841,9 @@ export function RequestEditor({
                     minHeight={180}
                     maxHeight={420}
                     variableScope={variableScope}
+                    onAddMissingVariable={onAddMissingVariable}
+                    canAddToEnvironment={canAddToEnvironment}
+                    canAddToCollection={canAddToCollection}
                     dataTestId="raw-body-editor"
                     onChange={(text) =>
                       updateBody({

@@ -3,10 +3,11 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import App from "../App";
+import { serializeBulkText } from "../components/KeyValueEditor";
 import { makeCollection, makeEnvironment, makeFolder, makeRequest, makeRequestItem } from "../test/fixtures";
 import { MemoryBackend } from "../test/memoryBackend";
 import { THEME_CACHE_KEY } from "../theme";
-import { formatUrlWithQuery, isCurlCommand, syncUrlToQuery } from "../urlQuery";
+import { formatUrlWithQuery, isCurlCommand, mergeLegacyUrlQuery, syncUrlToQuery } from "../urlQuery";
 import { REDACTED_VALUE, getSafePreviewValue, resolveScopeMap } from "../variables";
 
 afterEach(() => {
@@ -123,6 +124,43 @@ describe("R4 CodeMirror 6 代码编辑器接入（请求体与脚本）", () => 
     await screen.findByTestId("response-status");
     expect(sendSpy.mock.calls[0][0].request.scripts.events).toHaveLength(2);
   });
+
+  it("焦点在请求体或脚本 CodeMirror 编辑器内按 Ctrl/⌘+Enter 触发全局发送且不插入空行", async () => {
+    const req = makeRequest({
+      name: "快捷键发送测试",
+      method: "POST",
+      url: "http://127.0.0.1/echo",
+      body: { type: "raw", content_type: "application/json", text: '{"ok":true}' },
+      scripts: {
+        events: [{ stage: "pre_request", code: 'pm.variables.set("a", "1");' }],
+      },
+    });
+    const backend = new MemoryBackend({
+      collections: [makeCollection("Demo", [makeRequestItem(req)])],
+    });
+    const sendSpy = vi.spyOn(backend, "sendRequest");
+    await renderApp(backend);
+
+    fireEvent.click(screen.getByRole("button", { name: /^POST\s+快捷键发送测试$/ }));
+
+    // 1. Focus raw body CodeMirror and press Ctrl+Enter -> sends without inserting blank line.
+    fireEvent.click(screen.getByRole("tab", { name: "请求体" }));
+    const bodyCm = screen.getByLabelText("请求体内容");
+    fireEvent.keyDown(bodyCm, { key: "Enter", ctrlKey: true });
+    await waitFor(() => {
+      expect(sendSpy).toHaveBeenCalledTimes(1);
+    });
+    expect(readCmDoc("请求体内容")).toBe('{"ok":true}');
+
+    // 2. Focus pre-request script CodeMirror and press Ctrl+Enter -> sends without inserting blank line.
+    fireEvent.click(screen.getByRole("tab", { name: "脚本" }));
+    const scriptCm = screen.getByLabelText("前置脚本 1");
+    fireEvent.keyDown(scriptCm, { key: "Enter", ctrlKey: true });
+    await waitFor(() => {
+      expect(sendSpy).toHaveBeenCalledTimes(2);
+    });
+    expect(readCmDoc("前置脚本 1")).toBe('pm.variables.set("a", "1");');
+  });
 });
 
 describe("R5 请求构建效率增强", () => {
@@ -157,6 +195,146 @@ describe("R5 请求构建效率增强", () => {
     expect(isCurlCommand("curl -X POST https://127.0.0.1/echo")).toBe(true);
     expect(isCurlCommand("$ curl https://example.com")).toBe(true);
     expect(isCurlCommand("https://example.com/curl-docs")).toBe(false);
+
+    // Secret query params are masked in URL display and preserved on URL edits (even with duplicate keys).
+    const secretQuery = [
+      { key: "api_key", value: "public-tag", enabled: true, secret: false },
+      { key: "api_key", value: "TOP_SECRET_Q", enabled: true, secret: true },
+      { key: "page", value: "1", enabled: true, secret: false },
+    ];
+    const maskedUrl = formatUrlWithQuery("https://example.com/api", secretQuery);
+    expect(maskedUrl).toBe("https://example.com/api?api_key=public-tag&api_key=••••••••&page=1");
+    expect(maskedUrl).not.toContain("TOP_SECRET_Q");
+
+    const syncedSecret = syncUrlToQuery(
+      "https://example.com/api?api_key=public-tag&api_key=••••••••&page=2",
+      secretQuery,
+    );
+    expect(syncedSecret.query).toEqual([
+      { key: "api_key", value: "public-tag", enabled: true, secret: false },
+      { key: "api_key", value: "TOP_SECRET_Q", enabled: true, secret: true },
+      { key: "page", value: "2", enabled: true, secret: false },
+    ]);
+
+    // Legacy raw query in url merges cleanly into query array.
+    expect(mergeLegacyUrlQuery("https://example.com/items?a=1&b=2", [])).toEqual([
+      { key: "a", value: "1", enabled: true, secret: false },
+      { key: "b", value: "2", enabled: true, secret: false },
+    ]);
+  });
+
+  it("敏感查询参数在 URL 输入框中自动遮罩，编辑其他查询参数不破坏原敏感值；遗留 URL 自带 query 同步展示且编辑无重复", async () => {
+    const secretReq = makeRequest({
+      name: "敏感查询",
+      url: "https://example.com/search",
+      query: [
+        { key: "api_key", value: "SECRET_QUERY_VAL", enabled: true, secret: true },
+        { key: "page", value: "1", enabled: true, secret: false },
+      ],
+    });
+    const legacyReq = makeRequest({
+      name: "遗留查询",
+      url: "https://example.com/legacy?foo=bar&num=1",
+      query: [],
+    });
+    const backend = new MemoryBackend({
+      collections: [
+        makeCollection("Demo", [makeRequestItem(secretReq), makeRequestItem(legacyReq)]),
+      ],
+    });
+    const sendSpy = vi.spyOn(backend, "sendRequest");
+    await renderApp(backend);
+
+    // 1. Open request with secret query param: neither URL bar nor Params table leaks plaintext.
+    fireEvent.click(screen.getByRole("button", { name: /^GET\s+敏感查询$/ }));
+    const urlInput = screen.getByLabelText("请求 URL") as HTMLInputElement;
+    expect(urlInput).toHaveValue("https://example.com/search?api_key=••••••••&page=1");
+    expect(screen.getByLabelText("参数值 1")).toHaveValue("••••••••");
+    expect(document.body.textContent).not.toContain("SECRET_QUERY_VAL");
+    expect(urlInput.value).not.toContain("SECRET_QUERY_VAL");
+
+    // Edit `page=2` in URL bar and send: original secret value is preserved in request.query!
+    fireEvent.change(urlInput, {
+      target: { value: "https://example.com/search?api_key=••••••••&page=2" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "发送" }));
+    await screen.findByTestId("response-status");
+    expect(sendSpy.mock.calls[0][0].request.query).toEqual([
+      { key: "api_key", value: "SECRET_QUERY_VAL", enabled: true, secret: true },
+      { key: "page", value: "2", enabled: true, secret: false },
+    ]);
+
+    // 2. Open legacy request whose `url` embeds `?foo=bar&num=1`: displayed in table without marking dirty.
+    fireEvent.click(screen.getByRole("button", { name: /^GET\s+遗留查询$/ }));
+    expect(screen.queryByText("未保存修改")).not.toBeInTheDocument();
+    expect(screen.getByLabelText("参数名 1")).toHaveValue("foo");
+    expect(screen.getByLabelText("参数值 1")).toHaveValue("bar");
+    expect(screen.getByLabelText("参数名 2")).toHaveValue("num");
+    expect(screen.getByTestId("tab-badge-params")).toHaveTextContent("2");
+
+    // Unchecking `foo` strips legacy `?query` from `draft.url` and updates URL immediately.
+    fireEvent.click(screen.getByLabelText("启用参数 1"));
+    expect(screen.getByLabelText("请求 URL")).toHaveValue("https://example.com/legacy?num=1");
+    fireEvent.click(screen.getByRole("button", { name: "发送" }));
+    await waitFor(() => expect(sendSpy).toHaveBeenCalledTimes(2));
+    expect(sendSpy.mock.calls[1][0].request.url).toBe("https://example.com/legacy");
+    expect(sendSpy.mock.calls[1][0].request.query).toEqual([
+      { key: "foo", value: "bar", enabled: false, secret: false },
+      { key: "num", value: "1", enabled: true, secret: false },
+    ]);
+  });
+
+  it("KeyValueEditor 含空行时进入批量编辑按原始下标校验敏感显隐，不泄露未显示的敏感行明文", async () => {
+    // Unit counterexample: [empty, S1(revealed), S2(masked)]
+    const serialized = serializeBulkText(
+      [
+        { key: "", value: "", enabled: true, secret: false },
+        { key: "S1", value: "v1", enabled: true, secret: true },
+        { key: "S2", value: "v2", enabled: true, secret: true },
+      ],
+      ":",
+      new Set([1]),
+    );
+    expect(serialized).toBe("S1: v1\nS2: ••••••••");
+    expect(serialized).not.toContain("v2");
+
+    // UI verification with actual empty row + two secret rows + table cell layout check
+    const req = makeRequest({
+      name: "空行敏感测试",
+      url: "http://127.0.0.1/headers",
+      headers: [
+        { key: "", value: "", enabled: true, secret: false },
+        { key: "S1", value: "secret-v1", enabled: true, secret: true },
+        { key: "S2", value: "secret-v2", enabled: true, secret: true },
+      ],
+    });
+    const backend = new MemoryBackend({
+      collections: [makeCollection("Demo", [makeRequestItem(req)])],
+    });
+    await renderApp(backend);
+
+    fireEvent.click(screen.getByRole("button", { name: /^GET\s+空行敏感测试$/ }));
+    fireEvent.click(screen.getByRole("tab", { name: "请求头" }));
+
+    // Table actions live in inner `.kv-actions-inline` wrapper rather than flexing `<td>`.
+    expect(document.querySelector("td.kv-actions-cell > .kv-actions-inline")).toBeTruthy();
+    expect(document.querySelector("td.kv-check-cell")).toBeTruthy();
+
+    // Reveal ONLY S1 (row 2, 0-based index 1) then enter bulk edit.
+    fireEvent.click(screen.getByRole("button", { name: "显示请求头值 2" }));
+    expect(screen.getByLabelText("请求头值 2")).toHaveValue("secret-v1");
+    expect(screen.getByLabelText("请求头值 3")).toHaveValue("••••••••");
+
+    fireEvent.click(screen.getByRole("button", { name: "批量编辑请求头" }));
+    const bulkTextarea = screen.getByLabelText("批量编辑请求头文本") as HTMLTextAreaElement;
+    expect(bulkTextarea.value).toContain("S1: secret-v1");
+    expect(bulkTextarea.value).toContain("S2: ••••••••");
+    expect(bulkTextarea.value).not.toContain("secret-v2");
+
+    // Applying bulk edit keeps S2's real secret value intact.
+    fireEvent.click(screen.getByRole("button", { name: "应用并返回表格" }));
+    fireEvent.click(screen.getByRole("button", { name: "显示请求头值 2" }));
+    expect(screen.getByLabelText("请求头值 2")).toHaveValue("secret-v2");
   });
 
   it("URL 与 Query 参数表双向同步并保留禁用行与 {{变量}}，发送时不重复拼接参数", async () => {
@@ -476,6 +654,63 @@ describe("R6 变量智能提示、悬停预览与独立环境管理视图", () =
     expect(await screen.findByLabelText("环境设置")).toBeInTheDocument();
     expect(screen.getByLabelText("环境名称")).toHaveValue("开发");
     expect(screen.getByLabelText("变量名 3")).toHaveValue("missingVar");
+  });
+
+  it("Raw 请求体 CodeMirror 编辑器支持变量安全悬停/聚焦预览（敏感脱敏）与缺失变量一键跳转添加", async () => {
+    const dev = makeEnvironment("开发", [
+      { key: "baseUrl", value: "http://127.0.0.1:8787", enabled: true, secret: false },
+      { key: "apiKey", value: "BODY_SECRET_VALUE", enabled: true, secret: true },
+    ]);
+    const req = makeRequest({
+      name: "请求体变量",
+      method: "POST",
+      url: "http://127.0.0.1:8787/echo",
+      body: {
+        type: "raw",
+        content_type: "application/json",
+        text: '{"host":"{{baseUrl}}","token":"{{apiKey}}","extra":"{{missingBodyVar}}"}',
+      },
+    });
+    const backend = new MemoryBackend({
+      collections: [makeCollection("Demo", [makeRequestItem(req)])],
+      environments: [dev],
+      settings: { active_environment_id: dev.id },
+    });
+    await renderApp(backend);
+
+    fireEvent.click(screen.getByRole("button", { name: /^POST\s+请求体变量$/ }));
+    fireEvent.click(screen.getByRole("tab", { name: "请求体" }));
+
+    const bodyHost = screen.getByTestId("raw-body-editor");
+
+    // 1. Defined non-secret variable preview inside raw body editor.
+    const baseChip = within(bodyHost).getByTestId("var-chip-baseUrl");
+    expect(baseChip).toHaveAttribute("data-var-status", "resolved");
+    expect(baseChip).toHaveAttribute("data-var-secret", "false");
+    fireEvent.focus(baseChip);
+    const basePopover = within(bodyHost).getByTestId("variable-preview-popover");
+    expect(basePopover).toHaveTextContent("http://127.0.0.1:8787");
+    expect(basePopover).toHaveTextContent("环境 · 开发");
+
+    // 2. Defined secret variable preview redacts value and NEVER exposes BODY_SECRET_VALUE.
+    const secretChip = within(bodyHost).getByTestId("var-chip-apiKey");
+    expect(secretChip).toHaveAttribute("data-var-status", "resolved");
+    expect(secretChip).toHaveAttribute("data-var-secret", "true");
+    fireEvent.mouseEnter(secretChip);
+    const secretPopover = within(bodyHost).getByTestId("variable-preview-popover");
+    expect(secretPopover).toHaveTextContent(REDACTED_VALUE);
+    expect(secretPopover).toHaveTextContent("敏感");
+    expect(document.body.textContent).not.toContain("BODY_SECRET_VALUE");
+
+    // 3. Missing variable chip allows jumping directly to EnvironmentWorkspace to add it.
+    const missingChip = within(bodyHost).getByTestId("var-chip-missingBodyVar");
+    expect(missingChip).toHaveAttribute("data-var-status", "missing");
+    fireEvent.mouseEnter(missingChip);
+    fireEvent.click(within(bodyHost).getByRole("button", { name: "去环境添加" }));
+
+    expect(await screen.findByLabelText("环境设置")).toBeInTheDocument();
+    expect(screen.getByLabelText("环境名称")).toHaveValue("开发");
+    expect(screen.getByLabelText("变量名 3")).toHaveValue("missingBodyVar");
   });
 
   it("主区环境视图支持搜索（不泄露隐藏敏感值）、批量编辑、复制、切走自动重遮罩与顶栏只读变量快查", async () => {

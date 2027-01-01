@@ -1,4 +1,7 @@
+import { maskValue } from "./lib";
 import type { Param } from "./types";
+
+const SECRET_MASK = maskValue("");
 
 export interface UrlParts {
   base: string;
@@ -123,9 +126,32 @@ export function parseQueryString(queryStr: string): QueryPair[] {
 }
 
 /**
+ * Merge any legacy raw `?query` embedded in `baseUrl` with structured `query`
+ * params for display and table editing without mutating the request until edited.
+ */
+export function mergeLegacyUrlQuery(baseUrl: string, query: Param[]): Param[] {
+  const { query: rawQuery } = splitUrlParts(baseUrl);
+  if (!rawQuery) {
+    return query;
+  }
+  const legacyPairs = parseQueryString(rawQuery);
+  if (legacyPairs.length === 0) {
+    return query;
+  }
+  const legacyParams: Param[] = legacyPairs.map(({ key, value }) => ({
+    key,
+    value,
+    enabled: true,
+    secret: false,
+  }));
+  return [...legacyParams, ...query];
+}
+
+/**
  * Combine a base URL with enabled query parameters for display in the URL bar.
- * Preserves any existing raw query on `baseUrl` (for legacy requests) and keeps
- * `{{variable}}` syntax readable.
+ * Preserves any existing raw query on `baseUrl` (for legacy requests), masks
+ * `secret: true` parameters so plaintext secrets never leak into the URL bar,
+ * and keeps `{{variable}}` syntax readable.
  */
 export function formatUrlWithQuery(baseUrl: string, query: Param[]): string {
   const enabled = query.filter((param) => param.enabled && param.key !== "");
@@ -134,10 +160,10 @@ export function formatUrlWithQuery(baseUrl: string, query: Param[]): string {
   }
   const { base, query: existingQuery, hash } = splitUrlParts(baseUrl);
   const serialized = enabled
-    .map(
-      (param) =>
-        `${formatQueryComponent(param.key, true)}=${formatQueryComponent(param.value, false)}`,
-    )
+    .map((param) => {
+      const displayValue = param.secret ? SECRET_MASK : param.value;
+      return `${formatQueryComponent(param.key, true)}=${formatQueryComponent(displayValue, false)}`;
+    })
     .join("&");
 
   const combinedQuery =
@@ -150,7 +176,8 @@ export function formatUrlWithQuery(baseUrl: string, query: Param[]): string {
  * - Stores the base URL (without `?query`) in `url` so `kitepost-core` does not
  *   append query parameters twice when sending.
  * - Preserves all disabled rows in `existingQuery` at their relative positions.
- * - Preserves `secret` flags for matching enabled keys.
+ * - Preserves `secret` flags and original secret values when the URL holds the
+ *   mask placeholder (`••••••••`).
  */
 export function syncUrlToQuery(
   rawUrl: string,
@@ -187,19 +214,30 @@ export function syncUrlToQuery(
     const candidates = enabledPool.get(key);
     let matched: Param | undefined;
     if (candidates && candidates.length > 0) {
-      // Prefer exact value match if available, otherwise FIFO by key.
+      // Prefer exact value match; if value is the secret mask placeholder, prefer
+      // matching an existing secret parameter so its real value is preserved.
       const exactIdx = candidates.findIndex((item) => item.value === value);
       if (exactIdx >= 0) {
         matched = candidates.splice(exactIdx, 1)[0];
+      } else if (value === SECRET_MASK) {
+        const secretIdx = candidates.findIndex((item) => item.secret);
+        if (secretIdx >= 0) {
+          matched = candidates.splice(secretIdx, 1)[0];
+        } else {
+          matched = candidates.shift();
+        }
       } else {
         matched = candidates.shift();
       }
     }
+    const secret = matched?.secret ?? false;
+    const resolvedValue =
+      secret && value === SECRET_MASK && matched ? matched.value : value;
     return {
       key,
-      value,
+      value: resolvedValue,
       enabled: true,
-      secret: matched?.secret ?? false,
+      secret,
     };
   });
 

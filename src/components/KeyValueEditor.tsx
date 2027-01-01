@@ -67,14 +67,18 @@ export function serializeBulkText(
   separator: ":" | "=",
   revealedIndices: Set<number>,
 ): string {
-  return rows
-    .filter((row) => row.key !== "" || row.value !== "")
-    .map((row, index) => {
-      const value = row.secret && !revealedIndices.has(index) ? MASK_PLACEHOLDER : row.value;
-      const prefix = row.enabled ? "" : "// ";
-      return separator === ":" ? `${prefix}${row.key}: ${value}` : `${prefix}${row.key}=${value}`;
-    })
-    .join("\n");
+  const lines: string[] = [];
+  for (let originalIndex = 0; originalIndex < rows.length; originalIndex += 1) {
+    const row = rows[originalIndex];
+    if (row.key === "" && row.value === "") continue;
+    const value =
+      row.secret && !revealedIndices.has(originalIndex) ? MASK_PLACEHOLDER : row.value;
+    const prefix = row.enabled ? "" : "// ";
+    lines.push(
+      separator === ":" ? `${prefix}${row.key}: ${value}` : `${prefix}${row.key}=${value}`,
+    );
+  }
+  return lines.join("\n");
 }
 
 export function parseBulkText(
@@ -122,7 +126,16 @@ export function parseBulkText(
     }
 
     const candidates = previousPool.get(key);
-    const matched = candidates?.shift();
+    let matched: KeyValueRow | undefined;
+    if (candidates && candidates.length > 0) {
+      if (parsedValue === MASK_PLACEHOLDER) {
+        const secretIdx = candidates.findIndex((row) => row.secret);
+        matched = secretIdx >= 0 ? candidates.splice(secretIdx, 1)[0] : candidates.shift();
+      } else {
+        const exactIdx = candidates.findIndex((row) => row.value === parsedValue);
+        matched = exactIdx >= 0 ? candidates.splice(exactIdx, 1)[0] : candidates.shift();
+      }
+    }
     const secret = matched?.secret ?? false;
     // Never overwrite a masked secret row with the mask glyphs.
     const value =
@@ -451,7 +464,7 @@ function BaseKeyValueEditor<T extends KeyValueRow>({
                           </span>
                         </td>
                       )}
-                      <td>
+                      <td className="kv-check-cell">
                         <input
                           type="checkbox"
                           aria-label={`启用${kindLabel} ${index + 1}`}
@@ -526,7 +539,7 @@ function BaseKeyValueEditor<T extends KeyValueRow>({
                           )}
                         </div>
                       </td>
-                      <td>
+                      <td className="kv-check-cell">
                         <input
                           type="checkbox"
                           aria-label={`敏感${kindLabel} ${index + 1}`}
@@ -535,38 +548,40 @@ function BaseKeyValueEditor<T extends KeyValueRow>({
                         />
                       </td>
                       <td className="kv-actions-cell">
-                        {allowReorder && (
-                          <>
-                            <button
-                              type="button"
-                              className="icon-mini-button"
-                              aria-label={`上移${kindLabel} ${index + 1}`}
-                              title="上移"
-                              disabled={!canReorderThisRow || index === 0}
-                              onClick={() => moveRow(index, index - 1)}
-                            >
-                              ↑
-                            </button>
-                            <button
-                              type="button"
-                              className="icon-mini-button"
-                              aria-label={`下移${kindLabel} ${index + 1}`}
-                              title="下移"
-                              disabled={!canReorderThisRow || index === items.length - 1}
-                              onClick={() => moveRow(index, index + 1)}
-                            >
-                              ↓
-                            </button>
-                          </>
-                        )}
-                        <button
-                          type="button"
-                          className="link-button danger"
-                          aria-label={`删除${kindLabel} ${index + 1}`}
-                          onClick={() => removeAt(index)}
-                        >
-                          删除
-                        </button>
+                        <div className="kv-actions-inline">
+                          {allowReorder && (
+                            <>
+                              <button
+                                type="button"
+                                className="icon-mini-button"
+                                aria-label={`上移${kindLabel} ${index + 1}`}
+                                title="上移"
+                                disabled={!canReorderThisRow || index === 0}
+                                onClick={() => moveRow(index, index - 1)}
+                              >
+                                ↑
+                              </button>
+                              <button
+                                type="button"
+                                className="icon-mini-button"
+                                aria-label={`下移${kindLabel} ${index + 1}`}
+                                title="下移"
+                                disabled={!canReorderThisRow || index === items.length - 1}
+                                onClick={() => moveRow(index, index + 1)}
+                              >
+                                ↓
+                              </button>
+                            </>
+                          )}
+                          <button
+                            type="button"
+                            className="link-button danger"
+                            aria-label={`删除${kindLabel} ${index + 1}`}
+                            onClick={() => removeAt(index)}
+                          >
+                            删除
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   );

@@ -19,6 +19,150 @@ import {
   type ResolvedVariable,
 } from "../variables";
 
+export interface VariableChipsProps {
+  value: string;
+  variableScope?: Map<string, ResolvedVariable>;
+  onAddMissingVariable?: (name: string, target: "environment" | "collection") => void;
+  canAddToEnvironment?: boolean;
+  canAddToCollection?: boolean;
+  fieldSecret?: boolean;
+}
+
+export function VariableChips({
+  value,
+  variableScope,
+  onAddMissingVariable,
+  canAddToEnvironment = true,
+  canAddToCollection = false,
+  fieldSecret = false,
+}: VariableChipsProps) {
+  const [hoveredVar, setHoveredVar] = useState<string | null>(null);
+
+  const referencedVars = useMemo(() => {
+    if (!variableScope) return [];
+    return extractVariableNames(value);
+  }, [value, variableScope]);
+
+  useEffect(() => {
+    if (hoveredVar && !referencedVars.includes(hoveredVar)) {
+      setHoveredVar(null);
+    }
+  }, [hoveredVar, referencedVars]);
+
+  if (!variableScope || referencedVars.length === 0) {
+    return null;
+  }
+
+  return (
+    <div className="var-chips-row" data-testid="variable-chips">
+      {referencedVars.map((varName) => {
+        const resolved = variableScope.get(varName);
+        const isMissing = !resolved;
+        const preview = resolved ? getSafePreviewValue(resolved, fieldSecret) : null;
+        const isSecret = Boolean(preview?.redacted);
+        const chipState = isMissing ? "missing" : isSecret ? "secret" : "resolved";
+        const open = hoveredVar === varName;
+
+        return (
+          <span
+            key={varName}
+            className="var-chip-anchor"
+            onMouseEnter={() => setHoveredVar(varName)}
+            onMouseLeave={() => setHoveredVar((current) => (current === varName ? null : current))}
+            onBlur={(event) => {
+              if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+                setHoveredVar((current) => (current === varName ? null : current));
+              }
+            }}
+          >
+            <button
+              type="button"
+              className={`var-chip ${chipState}`}
+              data-testid={`var-chip-${varName}`}
+              data-var-status={isMissing ? "missing" : "resolved"}
+              data-var-secret={isSecret ? "true" : "false"}
+              aria-label={
+                isMissing
+                  ? `变量 ${varName}（未定义）`
+                  : isSecret
+                    ? `变量 ${varName}（已解析，敏感）`
+                    : `变量 ${varName}（已解析）`
+              }
+              onFocus={() => setHoveredVar(varName)}
+              onClick={() => setHoveredVar((current) => (current === varName ? null : varName))}
+            >
+              {isMissing ? "⚠ " : isSecret ? "🔒 " : ""}
+              {`{{${varName}}}`}
+            </button>
+
+            {open && (
+              <div
+                className="var-popover"
+                role="tooltip"
+                data-testid="variable-preview-popover"
+              >
+                <div className="var-popover-head">
+                  <code>{`{{${varName}}}`}</code>
+                  {isMissing ? (
+                    <span className="var-popover-badge missing">未定义</span>
+                  ) : (
+                    <span className="var-popover-badge source">{resolved.sourceLabel}</span>
+                  )}
+                </div>
+                {isMissing ? (
+                  <div className="var-popover-body">
+                    <p className="var-popover-note">当前作用域未定义此变量。</p>
+                    {onAddMissingVariable && (
+                      <div className="var-popover-actions">
+                        {canAddToEnvironment && (
+                          <button
+                            type="button"
+                            className="primary-button small"
+                            onClick={() => {
+                              setHoveredVar(null);
+                              onAddMissingVariable(varName, "environment");
+                            }}
+                          >
+                            去环境添加
+                          </button>
+                        )}
+                        {canAddToCollection && (
+                          <button
+                            type="button"
+                            className="secondary-button small"
+                            onClick={() => {
+                              setHoveredVar(null);
+                              onAddMissingVariable(varName, "collection");
+                            }}
+                          >
+                            去集合添加
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <div className="var-popover-body">
+                    {preview?.redacted && (
+                      <span className="var-secret-pill">敏感值已脱敏</span>
+                    )}
+                    <code
+                      className="var-popover-value"
+                      data-testid="variable-preview-value"
+                    >
+                      {preview?.text}
+                    </code>
+                  </div>
+                )}
+              </div>
+            )}
+          </span>
+        );
+      })}
+    </div>
+  );
+}
+
 export interface VariableInputProps {
   value: string;
   onChange: (value: string) => void;
@@ -88,7 +232,6 @@ export const VariableInput = forwardRef<HTMLInputElement, VariableInputProps>(
 
     const [trigger, setTrigger] = useState<CompletionTrigger | null>(null);
     const [activeIndex, setActiveIndex] = useState(0);
-    const [hoveredVar, setHoveredVar] = useState<string | null>(null);
 
     const suggestions = useMemo(() => {
       if (!trigger || !variableScope || variableScope.size === 0) return [];
@@ -103,12 +246,6 @@ export const VariableInput = forwardRef<HTMLInputElement, VariableInputProps>(
       if (!variableScope) return [];
       return extractVariableNames(value);
     }, [value, variableScope]);
-
-    useEffect(() => {
-      if (hoveredVar && !referencedVars.includes(hoveredVar)) {
-        setHoveredVar(null);
-      }
-    }, [hoveredVar, referencedVars]);
 
     const updateTriggerFromInput = (nextValue: string, cursorPos: number | null) => {
       if (readOnly || disabled || !variableScope || variableScope.size === 0) {
@@ -259,114 +396,14 @@ export const VariableInput = forwardRef<HTMLInputElement, VariableInputProps>(
           </div>
         )}
 
-        {referencedVars.length > 0 && variableScope && (
-          <div className="var-chips-row" data-testid="variable-chips">
-            {referencedVars.map((varName) => {
-              const resolved = variableScope.get(varName);
-              const isMissing = !resolved;
-              const preview = resolved ? getSafePreviewValue(resolved, fieldSecret) : null;
-              const isSecret = Boolean(preview?.redacted);
-              const chipState = isMissing ? "missing" : isSecret ? "secret" : "resolved";
-              const open = hoveredVar === varName;
-
-              return (
-                <span
-                  key={varName}
-                  className="var-chip-anchor"
-                  onMouseEnter={() => setHoveredVar(varName)}
-                  onMouseLeave={() => setHoveredVar((current) => (current === varName ? null : current))}
-                  onBlur={(event) => {
-                    if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
-                      setHoveredVar((current) => (current === varName ? null : current));
-                    }
-                  }}
-                >
-                  <button
-                    type="button"
-                    className={`var-chip ${chipState}`}
-                    data-testid={`var-chip-${varName}`}
-                    data-var-status={isMissing ? "missing" : "resolved"}
-                    data-var-secret={isSecret ? "true" : "false"}
-                    aria-label={
-                      isMissing
-                        ? `变量 ${varName}（未定义）`
-                        : isSecret
-                          ? `变量 ${varName}（已解析，敏感）`
-                          : `变量 ${varName}（已解析）`
-                    }
-                    onFocus={() => setHoveredVar(varName)}
-                    onClick={() => setHoveredVar((current) => (current === varName ? null : varName))}
-                  >
-                    {isMissing ? "⚠ " : isSecret ? "🔒 " : ""}
-                    {`{{${varName}}}`}
-                  </button>
-
-                  {open && (
-                    <div
-                      className="var-popover"
-                      role="tooltip"
-                      data-testid="variable-preview-popover"
-                    >
-                      <div className="var-popover-head">
-                        <code>{`{{${varName}}}`}</code>
-                        {isMissing ? (
-                          <span className="var-popover-badge missing">未定义</span>
-                        ) : (
-                          <span className="var-popover-badge source">{resolved.sourceLabel}</span>
-                        )}
-                      </div>
-                      {isMissing ? (
-                        <div className="var-popover-body">
-                          <p className="var-popover-note">当前作用域未定义此变量。</p>
-                          {onAddMissingVariable && (
-                            <div className="var-popover-actions">
-                              {canAddToEnvironment && (
-                                <button
-                                  type="button"
-                                  className="primary-button small"
-                                  onClick={() => {
-                                    setHoveredVar(null);
-                                    onAddMissingVariable(varName, "environment");
-                                  }}
-                                >
-                                  去环境添加
-                                </button>
-                              )}
-                              {canAddToCollection && (
-                                <button
-                                  type="button"
-                                  className="secondary-button small"
-                                  onClick={() => {
-                                    setHoveredVar(null);
-                                    onAddMissingVariable(varName, "collection");
-                                  }}
-                                >
-                                  去集合添加
-                                </button>
-                              )}
-                            </div>
-                          )}
-                        </div>
-                      ) : (
-                        <div className="var-popover-body">
-                          {preview?.redacted && (
-                            <span className="var-secret-pill">敏感值已脱敏</span>
-                          )}
-                          <code
-                            className="var-popover-value"
-                            data-testid="variable-preview-value"
-                          >
-                            {preview?.text}
-                          </code>
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </span>
-              );
-            })}
-          </div>
-        )}
+        <VariableChips
+          value={value}
+          variableScope={variableScope}
+          onAddMissingVariable={onAddMissingVariable}
+          canAddToEnvironment={canAddToEnvironment}
+          canAddToCollection={canAddToCollection}
+          fieldSecret={fieldSecret}
+        />
       </div>
     );
   },
