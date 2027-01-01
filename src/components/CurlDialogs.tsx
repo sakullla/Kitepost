@@ -1,9 +1,10 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 
-import { Modal } from "./Modal";
 import type { Backend } from "../backend";
 import { errorKindLabel, normalizeError } from "../lib";
 import type { CurlImportDto, KitepostError, Request } from "../types";
+import { CodeSnippetDialog } from "./CodeSnippetDialog";
+import { Modal } from "./Modal";
 
 interface CurlImportDialogProps {
   onClose: () => void;
@@ -86,100 +87,10 @@ interface CurlExportDialogProps {
   onClose: () => void;
   backend: Backend;
   request: Request | null;
+  collectionId?: string | null;
+  environmentId?: string | null;
 }
 
-export function CurlExportDialog({
-  onClose,
-  backend,
-  request,
-}: CurlExportDialogProps) {
-  const [includeSecrets, setIncludeSecrets] = useState(false);
-  const [command, setCommand] = useState("");
-  const [error, setError] = useState<KitepostError | null>(null);
-  const [copyStatus, setCopyStatus] = useState("");
-
-  useEffect(() => {
-    if (!request) {
-      return;
-    }
-    let cancelled = false;
-    setError(null);
-    backend
-      .exportCurl(request, !includeSecrets)
-      .then((text) => {
-        if (!cancelled) {
-          setCommand(text);
-        }
-      })
-      .catch((err) => {
-        if (!cancelled) {
-          setError(normalizeError(err));
-        }
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [request, includeSecrets, backend]);
-
-  const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(command);
-      setCopyStatus("已复制");
-    } catch {
-      setCopyStatus("无法访问剪贴板，请手动复制");
-    }
-  };
-
-  return (
-    <Modal label="导出 cURL" onClose={onClose}>
-      <div className="modal-header">
-        <h2>导出 cURL</h2>
-        <button type="button" className="link-button" onClick={onClose}>
-          关闭
-        </button>
-      </div>
-      <div className="modal-body">
-        {!request && <p className="muted">当前没有可导出的请求。</p>}
-        {request && (
-          <>
-            <label className="checkbox-field">
-              <input
-                type="checkbox"
-                aria-label="cURL 包含敏感明文"
-                checked={includeSecrets}
-                onChange={(event) => {
-                  setCommand("");
-                  setCopyStatus("");
-                  setIncludeSecrets(event.target.checked);
-                }}
-              />
-              包含敏感明文（默认保留 {"{{变量}}"} 引用并脱敏敏感值）
-            </label>
-            {error && (
-              <div className="banner error" role="alert">
-                <strong>{errorKindLabel(error)}</strong>
-                <p>{error.message}</p>
-              </div>
-            )}
-            <textarea
-              className="code-textarea"
-              aria-label="cURL 命令输出"
-              rows={8}
-              readOnly
-              value={command}
-            />
-            <div className="button-row">
-              <button type="button" className="primary-button small" disabled={!command} onClick={() => void copy()}>
-                复制 cURL
-              </button>
-              <button type="button" className="secondary-button small" onClick={onClose}>
-                关闭
-              </button>
-              {copyStatus && <span className="hint" role="status">{copyStatus}</span>}
-            </div>
-          </>
-        )}
-      </div>
-    </Modal>
-  );
+export function CurlExportDialog(props: CurlExportDialogProps) {
+  return <CodeSnippetDialog {...props} initialTarget="curl" />;
 }

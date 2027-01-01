@@ -82,11 +82,11 @@ describe("请求发送、响应展示与竞态", () => {
       });
       await first.promise;
     });
-    expect(await screen.findByText(/"step": "first"/)).toBeInTheDocument();
+    expect(await screen.findByTestId("response-body")).toHaveTextContent(/"step": "first"/);
 
     fireEvent.click(screen.getByRole("button", { name: "发送" }));
     // Old success response disappears immediately and loading state is shown.
-    expect(screen.queryByText(/"step": "first"/)).not.toBeInTheDocument();
+    expect(screen.queryByTestId("response-body")).not.toBeInTheDocument();
     expect(screen.getByTestId("response-loading")).toBeInTheDocument();
 
     await act(async () => {
@@ -102,7 +102,7 @@ describe("请求发送、响应展示与竞态", () => {
       });
       await second.promise;
     });
-    expect(await screen.findByText(/"step": "second"/)).toBeInTheDocument();
+    expect(await screen.findByTestId("response-body")).toHaveTextContent(/"step": "second"/);
     expect(sendSpy).toHaveBeenCalledTimes(2);
   });
 
@@ -147,7 +147,7 @@ describe("请求发送、响应展示与竞态", () => {
       });
       await newSend.promise;
     });
-    expect(await screen.findByText(/"step": "new"/)).toBeInTheDocument();
+    expect(await screen.findByTestId("response-body")).toHaveTextContent(/"step": "new"/);
 
     // Late result from the cancelled request arrives after the new response.
     await act(async () => {
@@ -163,8 +163,8 @@ describe("请求发送、响应展示与竞态", () => {
       await oldSend.promise;
     });
 
-    expect(screen.getByText(/"step": "new"/)).toBeInTheDocument();
-    expect(screen.queryByText(/"step": "stale"/)).not.toBeInTheDocument();
+    expect(screen.getByTestId("response-body")).toHaveTextContent(/"step": "new"/);
+    expect(screen.getByTestId("response-body")).not.toHaveTextContent(/"step": "stale"/);
   });
 
   it("丢弃 request_seq/request_id 不匹配或 accepted=false 的返回结果", async () => {
@@ -230,7 +230,7 @@ describe("请求发送、响应展示与竞态", () => {
       }),
     });
     fireEvent.click(screen.getByRole("button", { name: "发送" }));
-    expect(await screen.findByText(/"ok": "old-success"/)).toBeInTheDocument();
+    expect(await screen.findByTestId("response-body")).toHaveTextContent(/"ok": "old-success"/);
 
     sendSpy.mockRejectedValueOnce({
       kind: "http",
@@ -239,7 +239,7 @@ describe("请求发送、响应展示与竞态", () => {
     });
     fireEvent.click(screen.getByRole("button", { name: "发送" }));
     expect(await screen.findByTestId("error-category")).toHaveTextContent("连接失败");
-    expect(screen.queryByText(/"ok": "old-success"/)).not.toBeInTheDocument();
+    expect(screen.queryByTestId("response-body")).not.toBeInTheDocument();
 
     sendSpy.mockRejectedValueOnce({ kind: "timeout", message: "请求超时: 5000 ms" });
     fireEvent.click(screen.getByRole("button", { name: "发送" }));
@@ -464,12 +464,16 @@ describe("请求发送、响应展示与竞态", () => {
       }),
     });
     fireEvent.click(screen.getByRole("button", { name: "发送" }));
-    // Response script failure still keeps the response visible.
+    // Response script failure still keeps the response visible in 正文 tab.
     expect(await screen.findByTestId("response-body")).toHaveTextContent('"token": "abc"');
+    // Switch to 脚本与错误 tab to inspect post-response script failure.
+    fireEvent.click(screen.getByRole("tab", { name: /脚本与错误/ }));
     const postError = await screen.findByTestId("script-error-item");
     expect(postError).toHaveTextContent("响应脚本");
     expect(postError).toHaveTextContent("TypeError: boom");
 
+    // Switch to 断言 tab to inspect assertion items & diff.
+    fireEvent.click(screen.getByRole("tab", { name: /断言/ }));
     const assertions = await screen.findAllByTestId("assertion-item");
     expect(assertions).toHaveLength(2);
     expect(assertions[0]).toHaveTextContent("通过");

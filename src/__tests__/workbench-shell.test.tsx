@@ -223,7 +223,7 @@ describe("R2 多标签工作台、并发请求隔离、可拖拽分栏与批量�
       });
       await fastB.promise;
     });
-    expect(await screen.findByText(/"from": "B"/)).toBeInTheDocument();
+    expect(await screen.findByTestId("response-body")).toHaveTextContent(/"from": "B"/);
 
     // Now resolve A while still viewing B -> B's response must remain intact!
     await act(async () => {
@@ -239,13 +239,13 @@ describe("R2 多标签工作台、并发请求隔离、可拖拽分栏与批量�
       });
       await slowA.promise;
     });
-    expect(screen.getByText(/"from": "B"/)).toBeInTheDocument();
-    expect(screen.queryByText(/"from": "A"/)).not.toBeInTheDocument();
+    expect(screen.getByTestId("response-body")).toHaveTextContent(/"from": "B"/);
+    expect(screen.getByTestId("response-body")).not.toHaveTextContent(/"from": "A"/);
 
     // Switch back to A -> A's edited draft AND response are both preserved!
     fireEvent.click(screen.getByRole("tab", { name: /接口A/ }));
     expect(screen.getByLabelText("请求 URL")).toHaveValue("http://127.0.0.1/a-edited");
-    expect(screen.getByText(/"from": "A"/)).toBeInTheDocument();
+    expect(screen.getByTestId("response-body")).toHaveTextContent(/"from": "A"/);
   });
 
   it("支持多类型标签页、中键关闭、脏关闭确认、右键批量关闭及资源释放", async () => {

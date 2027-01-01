@@ -1,20 +1,26 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import { tauriBackend, type Backend } from "./backend";
+import { CodeSnippetDialog } from "./components/CodeSnippetDialog";
 import { CommandPalette } from "./components/CommandPalette";
 import { ContainerEditor } from "./components/ContainerEditor";
-import { CurlExportDialog, CurlImportDialog } from "./components/CurlDialogs";
+import { CookieManagerModal } from "./components/CookieManagerModal";
+import { CurlImportDialog } from "./components/CurlDialogs";
 import { EnvironmentWorkspace } from "./components/EnvironmentWorkspace";
 import { ImportExportDialog } from "./components/ImportExportDialog";
-import { ConfirmDialog, Modal, type Confirmation } from "./components/Modal";
+import { ConfirmDialog, type Confirmation } from "./components/Modal";
 import { RequestEditor } from "./components/RequestEditor";
 import { ResponsePanel } from "./components/ResponsePanel";
-import { RunPanel } from "./components/RunPanel";
+import { RunPanel, type ExternalRunTrigger } from "./components/RunPanel";
+import {
+  SettingsModal,
+  type SettingsTab,
+  type WorkspaceSwitchOutcome,
+} from "./components/SettingsModal";
 import { Sidebar, type SidebarTab } from "./components/Sidebar";
 import { SidebarResizer, SplitPane } from "./components/SplitPane";
 import { TabBar } from "./components/TabBar";
 import {
-  SHORTCUT_DEFINITIONS,
   formatShortcut,
   useShortcuts,
 } from "./hooks/useShortcuts";
@@ -28,6 +34,7 @@ import {
   formatTimestamp,
   itemToFolder,
   normalizeError,
+  workspaceDisplayName,
 } from "./lib";
 import {
   getSafePreviewValue,
@@ -64,7 +71,6 @@ import {
 import {
   DEFAULT_APP_PREFS,
   DEFAULT_UI_PREFS,
-  THEME_MODES,
   applyTheme,
   clampSidebarWidth,
   clampSplitRatio,
@@ -88,7 +94,6 @@ import type {
   SendRequestArgs,
   Settings,
   SplitDirection,
-  StoredCookie,
   ThemeMode,
   UiPreferences,
   UnknownFieldWarning,
@@ -139,209 +144,6 @@ function effectiveFolderAuth(
   return collection.auth.type === "inherit" ? { type: "none" } : collection.auth;
 }
 
-function QuickSettingsModal({
-  ui,
-  dataDir,
-  onSetTheme,
-  onSetSplitDirection,
-  onToggleSidebar,
-  onResetLayout,
-  onClose,
-}: {
-  ui: UiPreferences;
-  dataDir: string;
-  onSetTheme: (mode: ThemeMode) => void;
-  onSetSplitDirection: (direction: SplitDirection) => void;
-  onToggleSidebar: () => void;
-  onResetLayout: () => void;
-  onClose: () => void;
-}) {
-  return (
-    <Modal label="工作区设置与外观偏好" className="settings-modal" onClose={onClose}>
-      <div className="modal-header">
-        <h2>工作区设置与外观偏好</h2>
-        <button type="button" className="secondary-button small" onClick={onClose}>
-          关闭
-        </button>
-      </div>
-      <div className="modal-body">
-        <section className="modal-section">
-          <h3>外观主题</h3>
-          <div className="segmented-control" role="radiogroup" aria-label="主题模式">
-            {THEME_MODES.map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                role="radio"
-                aria-checked={ui.theme === item.id}
-                className={`segmented-option${ui.theme === item.id ? " active" : ""}`}
-                onClick={() => onSetTheme(item.id)}
-              >
-                {item.label}
-              </button>
-            ))}
-          </div>
-        </section>
-
-        <section className="modal-section">
-          <h3>工作区布局</h3>
-          <div className="button-row">
-            <div className="segmented-control" role="radiogroup" aria-label="分栏布局方向">
-              <button
-                type="button"
-                role="radio"
-                aria-checked={ui.split_direction === "horizontal"}
-                className={`segmented-option${ui.split_direction === "horizontal" ? " active" : ""}`}
-                onClick={() => onSetSplitDirection("horizontal")}
-              >
-                左右分栏
-              </button>
-              <button
-                type="button"
-                role="radio"
-                aria-checked={ui.split_direction === "vertical"}
-                className={`segmented-option${ui.split_direction === "vertical" ? " active" : ""}`}
-                onClick={() => onSetSplitDirection("vertical")}
-              >
-                上下分栏
-              </button>
-            </div>
-            <button type="button" className="secondary-button small" onClick={onToggleSidebar}>
-              {ui.sidebar_collapsed ? "展开侧栏" : "折叠侧栏"}
-            </button>
-            <button type="button" className="secondary-button small" onClick={onResetLayout}>
-              重置布局
-            </button>
-          </div>
-          <p className="hint">
-            当前侧栏宽度：{ui.sidebar_width}px · 分栏比例：{Math.round(ui.split_ratio * 100)}%
-          </p>
-        </section>
-
-        {dataDir && (
-          <section className="modal-section">
-            <h3>本地工作区目录</h3>
-            <code className="path-code">{dataDir}</code>
-          </section>
-        )}
-
-        <section className="modal-section">
-          <h3>快捷键一览</h3>
-          <ul className="shortcut-cheatsheet">
-            {SHORTCUT_DEFINITIONS.map((item) => (
-              <li key={item.id}>
-                <span>{item.label}</span>
-                <kbd className="shortcut-kbd">{formatShortcut(item.spec)}</kbd>
-              </li>
-            ))}
-          </ul>
-        </section>
-      </div>
-    </Modal>
-  );
-}
-
-function QuickCookieModal({
-  backend,
-  onClose,
-}: {
-  backend: Backend;
-  onClose: () => void;
-}) {
-  const [cookies, setCookies] = useState<StoredCookie[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-
-  const load = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const list = await backend.listCookies();
-      setCookies(list);
-    } catch (err) {
-      setError(normalizeError(err).message);
-    } finally {
-      setLoading(false);
-    }
-  }, [backend]);
-
-  useEffect(() => {
-    void load();
-  }, [load]);
-
-  const clearAll = async () => {
-    try {
-      await backend.clearCookies(null);
-      await load();
-    } catch (err) {
-      setError(normalizeError(err).message);
-    }
-  };
-
-  return (
-    <Modal label="Cookie 管理器" onClose={onClose}>
-      <div className="modal-header">
-        <h2>Cookie 管理器</h2>
-        <button type="button" className="secondary-button small" onClick={onClose}>
-          关闭
-        </button>
-      </div>
-      <div className="modal-body">
-        {error && (
-          <div className="banner error" role="alert">
-            {error}
-          </div>
-        )}
-        {loading ? (
-          <p className="muted">正在加载 Cookie…</p>
-        ) : cookies.length === 0 ? (
-          <p className="muted">当前会话暂无 Cookie。</p>
-        ) : (
-          <>
-            <table className="headers-table">
-              <thead>
-                <tr>
-                  <th>Domain</th>
-                  <th>Path</th>
-                  <th>Name</th>
-                  <th>属性</th>
-                </tr>
-              </thead>
-              <tbody>
-                {cookies.map((cookie) => (
-                  <tr key={`${cookie.domain}:${cookie.path}:${cookie.name}`}>
-                    <td>{cookie.domain}</td>
-                    <td>{cookie.path}</td>
-                    <td>{cookie.name}</td>
-                    <td>
-                      {[
-                        cookie.http_only ? "HttpOnly" : "",
-                        cookie.secure ? "Secure" : "",
-                        cookie.same_site ?? "",
-                      ]
-                        .filter(Boolean)
-                        .join(" · ") || "—"}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-            <div className="button-row">
-              <button
-                type="button"
-                className="secondary-button small danger-outline"
-                onClick={() => void clearAll()}
-              >
-                清空全部 Cookie
-              </button>
-            </div>
-          </>
-        )}
-      </div>
-    </Modal>
-  );
-}
-
 export default function App({ backend = tauriBackend }: { backend?: Backend }) {
   const [collections, setCollections] = useState<Collection[]>([]);
   const [environments, setEnvironments] = useState<Environment[]>([]);
@@ -370,15 +172,23 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
 
   const [confirmation, setConfirmation] = useState<Confirmation | null>(null);
   const [runVisible, setRunVisible] = useState(false);
+  const [externalRunTrigger, setExternalRunTrigger] = useState<ExternalRunTrigger | null>(null);
+  const runTriggerCounterRef = useRef(0);
   const [saving, setSaving] = useState(false);
   const [showImportExport, setShowImportExport] = useState(false);
   const [showCurlImport, setShowCurlImport] = useState(false);
   const [showCurlExport, setShowCurlExport] = useState(false);
   const [showCommandPalette, setShowCommandPalette] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
+  const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab>("network");
   const [showCookieManager, setShowCookieManager] = useState(false);
   const [showQuickVars, setShowQuickVars] = useState(false);
   const quickVarsRef = useRef<HTMLDivElement>(null);
+
+  const openSettingsModal = useCallback((tab: SettingsTab = "network") => {
+    setSettingsInitialTab(tab);
+    setShowSettings(true);
+  }, []);
 
   useEffect(() => {
     if (!showQuickVars) return;
@@ -816,18 +626,121 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
   );
 
   const handleMoveItem = useCallback(
-    async (collectionId: string, itemId: string, targetFolderId: string | null) => {
+    async (
+      collectionId: string,
+      itemId: string,
+      targetFolderId: string | null,
+      targetIndex: number | null = null,
+    ) => {
       await runAction(async () => {
         await backend.moveItem({
           collection_id: collectionId,
           item_id: itemId,
           target_folder_id: targetFolderId,
-          target_index: null,
+          target_index: targetIndex,
         });
         await reloadWorkspace();
       });
     },
     [backend, reloadWorkspace, runAction],
+  );
+
+  const handleRunCollectionFromSidebar = useCallback(
+    (collectionId: string, folderPath: string | null) => {
+      runTriggerCounterRef.current += 1;
+      setRunVisible(true);
+      setExternalRunTrigger({
+        id: runTriggerCounterRef.current,
+        collectionId,
+        folder: folderPath,
+      });
+    },
+    [],
+  );
+
+  const handleSaveSettings = useCallback(
+    async (nextSettings: Settings): Promise<boolean> => {
+      return runAction(async () => {
+        const saved = await backend.saveSettings(nextSettings);
+        setSettings(saved);
+      }, "已保存工作区设置");
+    },
+    [backend, runAction],
+  );
+
+  const pendingConfirmCancelRef = useRef<(() => void) | null>(null);
+
+  const executeWorkspaceSwitch = useCallback(
+    async (targetPath: string | null): Promise<WorkspaceSwitchOutcome> => {
+      try {
+        const snapshot =
+          targetPath === null
+            ? await backend.resetDefaultWorkspace()
+            : await backend.switchWorkspace(targetPath);
+        cleanupRemovedTabs(workbenchRef.current.tabs);
+        const freshWorkbench = createWorkbenchState();
+        workbenchRef.current = freshWorkbench;
+        setWorkbench(freshWorkbench);
+        applyWorkspace(snapshot);
+        try {
+          const refreshedPrefs = normalizeAppPreferences(await backend.getAppPrefs());
+          appPrefsRef.current = refreshedPrefs;
+          setAppPrefs(refreshedPrefs);
+        } catch {
+          // Keep current prefs if reading refreshed recent list fails.
+        }
+        setNotice({
+          kind: "info",
+          message:
+            targetPath === null
+              ? `已切回默认工作区：${snapshot.data_dir}`
+              : `已切换工作区：${snapshot.data_dir}`,
+        });
+        return { switched: true, error: null };
+      } catch (err) {
+        return { switched: false, error: normalizeError(err) };
+      }
+    },
+    [applyWorkspace, backend, cleanupRemovedTabs],
+  );
+
+  const requestWorkspaceSwitch = useCallback(
+    (targetPath: string | null): Promise<WorkspaceSwitchOutcome> => {
+      const current = workbenchRef.current;
+      const dirtyTabs = getDirtyTabs(
+        current,
+        current.tabs.map((tab) => tab.id),
+      );
+      if (dirtyTabs.length === 0) {
+        return executeWorkspaceSwitch(targetPath);
+      }
+      return new Promise<WorkspaceSwitchOutcome>((resolve) => {
+        let settled = false;
+        const finish = (outcome: WorkspaceSwitchOutcome) => {
+          if (settled) return;
+          settled = true;
+          pendingConfirmCancelRef.current = null;
+          resolve(outcome);
+        };
+        pendingConfirmCancelRef.current = () => finish({ switched: false, error: null });
+        const preview = dirtyTabs.slice(0, 3).map(getTabTitle).join("、");
+        setConfirmation({
+          title: "切换工作区并放弃未保存的修改？",
+          message: `当前有 ${dirtyTabs.length} 个未保存标签页（${preview}${dirtyTabs.length > 3 ? " 等" : ""}）。切换工作区后这些修改将丢失。`,
+          action: "放弃并切换",
+          proceed: () => {
+            pendingConfirmCancelRef.current = null;
+            void executeWorkspaceSwitch(targetPath).then((outcome) => {
+              if (outcome.error) {
+                reportError(outcome.error);
+              }
+              finish(outcome);
+            });
+          },
+        });
+      });
+    },
+    [executeWorkspaceSwitch, reportError],
   );
 
   const handleDeleteItem = useCallback(
@@ -1687,7 +1600,7 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
     onSaveCurrent: handleShortcutSave,
     onToggleSidebar: toggleSidebarCollapsed,
     onToggleSplitDirection: toggleSplitDirection,
-    onOpenSettings: () => setShowSettings(true),
+    onOpenSettings: () => openSettingsModal("network"),
   });
 
   useEffect(() => {
@@ -1885,6 +1798,14 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
           </button>
           <button
             type="button"
+            className="secondary-button small"
+            aria-label="打开 Cookie 管理器"
+            onClick={() => setShowCookieManager(true)}
+          >
+            Cookie
+          </button>
+          <button
+            type="button"
             className="secondary-button small theme-toggle"
             aria-label={`切换主题（当前：${themeModeLabel(ui.theme)}）`}
             title={`切换主题（当前：${themeModeLabel(ui.theme)}）`}
@@ -1898,13 +1819,19 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
             className="secondary-button small"
             aria-label="工作区设置"
             title={`工作区设置 (${formatShortcut("Mod+,")})`}
-            onClick={() => setShowSettings(true)}
+            onClick={() => openSettingsModal("network")}
           >
             设置
           </button>
-          <span title={dataDir} className="offline-pill">
-            本地工作区
-          </span>
+          <button
+            type="button"
+            title={dataDir || "切换本地工作区"}
+            aria-label="切换本地工作区"
+            className="offline-pill workspace-pill"
+            onClick={() => openSettingsModal("workspace")}
+          >
+            {dataDir ? workspaceDisplayName(dataDir) : "本地工作区"}
+          </button>
         </div>
       </header>
 
@@ -1971,6 +1898,7 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
                   onDuplicateItem={handleDuplicateItem}
                   onMoveItem={handleMoveItem}
                   onDeleteItem={askDeleteItem}
+                  onRunCollection={handleRunCollectionFromSidebar}
                   onOpenHistory={openHistoryEntry}
                   onClearHistory={askClearHistory}
                   onCreateEnvironment={handleCreateEnvironment}
@@ -2156,6 +2084,10 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
                         key={activeRequestTab.id}
                         state={activeRequestTab.response}
                         onCancel={() => void cancelTab(activeRequestTab.id)}
+                        backend={backend}
+                        responseWrap={ui.response_wrap}
+                        onToggleWrap={(wrap) => updateUiPrefs({ response_wrap: wrap }, true)}
+                        onOpenCookieManager={() => setShowCookieManager(true)}
                       />
                     </div>
                   }
@@ -2181,16 +2113,13 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
               collections={collections}
               environments={environments}
               activeEnvironmentId={activeEnvironmentId}
+              externalTrigger={externalRunTrigger}
               onFinished={() => {
                 void reloadWorkspace().catch(() => undefined);
               }}
             />
           </div>
         </div>
-      )}
-
-      {confirmation && (
-        <ConfirmDialog value={confirmation} onClose={() => setConfirmation(null)} />
       )}
 
       {showCommandPalette && (
@@ -2213,7 +2142,7 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
           onToggleSplitDirection={toggleSplitDirection}
           onToggleSidebar={toggleSidebarCollapsed}
           onToggleRunDrawer={() => setRunVisible((visible) => !visible)}
-          onOpenSettings={() => setShowSettings(true)}
+          onOpenSettings={() => openSettingsModal("network")}
           onOpenImportExport={() => setShowImportExport(true)}
           onOpenCurlImport={() => setShowCurlImport(true)}
           onOpenCookieManager={() => setShowCookieManager(true)}
@@ -2221,19 +2150,27 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
       )}
 
       {showSettings && (
-        <QuickSettingsModal
-          ui={ui}
+        <SettingsModal
+          backend={backend}
+          settings={settings}
+          appPrefs={appPrefs}
           dataDir={dataDir}
+          initialTab={settingsInitialTab}
+          onSaveSettings={handleSaveSettings}
+          onUpdateUiPrefs={updateUiPrefs}
           onSetTheme={setThemeMode}
           onSetSplitDirection={setSplitDirection}
           onToggleSidebar={toggleSidebarCollapsed}
           onResetLayout={resetLayout}
+          onSwitchWorkspace={(path) => requestWorkspaceSwitch(path)}
+          onResetDefaultWorkspace={() => requestWorkspaceSwitch(null)}
+          onOpenCookieManager={() => setShowCookieManager(true)}
           onClose={() => setShowSettings(false)}
         />
       )}
 
       {showCookieManager && (
-        <QuickCookieModal backend={backend} onClose={() => setShowCookieManager(false)} />
+        <CookieManagerModal backend={backend} onClose={() => setShowCookieManager(false)} />
       )}
 
       {showImportExport && (
@@ -2263,10 +2200,28 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
       )}
 
       {showCurlExport && (
-        <CurlExportDialog
+        <CodeSnippetDialog
           onClose={() => setShowCurlExport(false)}
           backend={backend}
           request={activeRequestTab ? activeRequestTab.draft : null}
+          collectionId={activeRequestTab?.collectionId ?? null}
+          environmentId={activeEnvironmentId}
+        />
+      )}
+
+      {confirmation && (
+        <ConfirmDialog
+          value={confirmation}
+          onClose={() => {
+            setConfirmation(null);
+            // ConfirmDialog invokes onClose() synchronously right before value.proceed().
+            // Defer cancel resolution to a microtask so proceed() clears the ref first.
+            queueMicrotask(() => {
+              const cancel = pendingConfirmCancelRef.current;
+              pendingConfirmCancelRef.current = null;
+              cancel?.();
+            });
+          }}
         />
       )}
     </main>

@@ -297,6 +297,94 @@ export function formatTimestamp(ms: number): string {
   }
 }
 
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) {
+    return "0 B";
+  }
+  if (bytes < 1024) {
+    return `${bytes} B`;
+  }
+  if (bytes < 1024 * 1024) {
+    return `${(bytes / 1024).toFixed(1)} KB`;
+  }
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+export function statusCodeClass(status?: number | null): string {
+  if (typeof status !== "number") return "";
+  if (status >= 200 && status < 300) return "status-2xx";
+  if (status >= 300 && status < 400) return "status-3xx";
+  if (status >= 400 && status < 500) return "status-4xx";
+  if (status >= 500) return "status-5xx";
+  return "";
+}
+
+export function isHtmlContentType(contentType?: string | null): boolean {
+  const mime = (contentType ?? "").split(";")[0].trim().toLowerCase();
+  return mime === "text/html" || mime === "application/xhtml+xml";
+}
+
+export function isImageContentType(contentType?: string | null): boolean {
+  const mime = (contentType ?? "").split(";")[0].trim().toLowerCase();
+  return (
+    mime === "image/png" ||
+    mime === "image/jpeg" ||
+    mime === "image/jpg" ||
+    mime === "image/gif" ||
+    mime === "image/webp" ||
+    mime === "image/svg+xml"
+  );
+}
+
+export function suggestResponseFileName(url: string, contentType?: string | null): string {
+  const mime = (contentType ?? "").split(";")[0].trim().toLowerCase();
+  const extByMime: Record<string, string> = {
+    "application/json": ".json",
+    "text/json": ".json",
+    "text/html": ".html",
+    "application/xhtml+xml": ".html",
+    "application/xml": ".xml",
+    "text/xml": ".xml",
+    "text/plain": ".txt",
+    "text/csv": ".csv",
+    "application/javascript": ".js",
+    "text/javascript": ".js",
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/gif": ".gif",
+    "image/webp": ".webp",
+    "image/svg+xml": ".svg",
+    "application/pdf": ".pdf",
+    "application/zip": ".zip",
+    "application/octet-stream": ".bin",
+  };
+
+  let base = "";
+  try {
+    const parsed = new URL(url);
+    const segment = parsed.pathname.split("/").filter(Boolean).pop() ?? "";
+    base = segment.replace(/[^\w.-]+/g, "_");
+  } catch {
+    base = "";
+  }
+
+  const ext = extByMime[mime] ?? (mime.endsWith("+json") ? ".json" : mime.endsWith("+xml") ? ".xml" : ".bin");
+  if (!base) {
+    return `response${ext}`;
+  }
+  if (/\.[a-z0-9]{1,8}$/i.test(base)) {
+    return base;
+  }
+  return `${base}${ext}`;
+}
+
+export function workspaceDisplayName(path: string): string {
+  const cleaned = path.replace(/[\\/]+$/, "");
+  if (!cleaned) return "本地工作区";
+  const parts = cleaned.split(/[\\/]/).filter(Boolean);
+  return parts[parts.length - 1] || cleaned;
+}
+
 // Format whitespace only. Parsing and then serializing would round large IDs,
 // discard duplicate keys and change the spelling of escaped characters.
 export function formatJsonText(text: string): string {

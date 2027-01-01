@@ -1,6 +1,5 @@
 import { useEffect, useState } from "react";
 
-import { Modal } from "./Modal";
 import type { Backend } from "../backend";
 import { errorKindLabel, normalizeError } from "../lib";
 import type {
@@ -9,7 +8,9 @@ import type {
   ExportPayload,
   ImportResultDto,
   KitepostError,
+  OpenApiGrouping,
 } from "../types";
+import { Modal } from "./Modal";
 
 interface ImportExportDialogProps {
   onClose: () => void;
@@ -22,6 +23,9 @@ interface ImportExportDialogProps {
 }
 
 const JSON_FILTERS = [{ name: "JSON", extensions: ["json"] }];
+const OPENAPI_FILTERS = [{ name: "OpenAPI / Swagger (JSON / YAML)", extensions: ["json", "yaml", "yml"] }];
+
+type ImportTab = "postman" | "openapi";
 
 export function ImportExportDialog({
   onClose,
@@ -32,7 +36,10 @@ export function ImportExportDialog({
   selectedEnvironmentId,
   onWorkspaceChanged,
 }: ImportExportDialogProps) {
+  const [importTab, setImportTab] = useState<ImportTab>("postman");
   const [postmanText, setPostmanText] = useState("");
+  const [openApiText, setOpenApiText] = useState("");
+  const [openApiGrouping, setOpenApiGrouping] = useState<OpenApiGrouping>("tags");
   const [importResult, setImportResult] = useState<ImportResultDto | null>(null);
   const [importError, setImportError] = useState<KitepostError | null>(null);
   const [includeSecrets, setIncludeSecrets] = useState(false);
@@ -110,15 +117,28 @@ export function ImportExportDialog({
     }
   };
 
+  const importOpenApiFile = async () => {
+    try {
+      const path = await backend.pickOpenFile({
+        title: "选择 OpenAPI 3.x / Swagger 2.0 文件（JSON 或 YAML）",
+        filters: OPENAPI_FILTERS,
+      });
+      if (path) {
+        await runImport(() => backend.importOpenApiFile(path, openApiGrouping));
+      }
+    } catch (error) {
+      setImportResult(null);
+      setImportError(normalizeError(error));
+    }
+  };
+
   const clearPreview = () => {
     setExportPayload(null);
     setExportMessage("");
     setExportError(null);
   };
 
-  const runExport = async (
-    action: () => Promise<ExportPayload>,
-  ) => {
+  const runExport = async (action: () => Promise<ExportPayload>) => {
     if (busy) {
       return;
     }
@@ -150,8 +170,7 @@ export function ImportExportDialog({
         return;
       }
       const written = await backend.writeTextFile(path, exportPayload.content);
-      const message = `已导出到 ${written}`;
-      setExportMessage(message);
+      setExportMessage(`已导出到 ${written}`);
     } catch (error) {
       setExportError(normalizeError(error));
     } finally {
@@ -170,54 +189,130 @@ export function ImportExportDialog({
 
       <div className="modal-body two-column">
         <section className="modal-section">
-          <h3>导入 Postman 集合 / 环境</h3>
-          <textarea
-            className="code-textarea"
-            aria-label="Postman JSON 文本"
-            rows={6}
-            spellCheck={false}
-            placeholder="粘贴 Collection v2.1 或环境 JSON"
-            value={postmanText}
-            onChange={(event) => setPostmanText(event.target.value)}
-          />
-          <div className="button-row">
+          <h3>导入集合 / 环境</h3>
+          <div className="subtabs" role="tablist" aria-label="导入格式">
             <button
               type="button"
-              className="primary-button small"
-              disabled={busy || !postmanText.trim()}
-              onClick={() =>
-                void runImport(() => backend.importPostmanText(postmanText))
-              }
+              role="tab"
+              aria-selected={importTab === "postman"}
+              className={`subtab${importTab === "postman" ? " active" : ""}`}
+              onClick={() => {
+                setImportTab("postman");
+                setImportError(null);
+              }}
             >
-              导入 Postman 文本
+              Postman / 环境
             </button>
             <button
               type="button"
-              className="secondary-button small"
-              disabled={busy}
-              onClick={() => void importPostmanFile()}
+              role="tab"
+              aria-selected={importTab === "openapi"}
+              className={`subtab${importTab === "openapi" ? " active" : ""}`}
+              onClick={() => {
+                setImportTab("openapi");
+                setImportError(null);
+              }}
             >
-              从文件导入 Postman
-            </button>
-            <button
-              type="button"
-              className="secondary-button small"
-              disabled={busy || !postmanText.trim()}
-              onClick={() =>
-                void runImport(() => backend.importEnvironmentText(postmanText))
-              }
-            >
-              导入环境文本
-            </button>
-            <button
-              type="button"
-              className="secondary-button small"
-              disabled={busy}
-              onClick={() => void importEnvironmentFile()}
-            >
-              从文件导入环境
+              OpenAPI / Swagger
             </button>
           </div>
+
+          {importTab === "postman" && (
+            <>
+              <textarea
+                className="code-textarea"
+                aria-label="Postman JSON 文本"
+                rows={6}
+                spellCheck={false}
+                placeholder="粘贴 Collection v2.1 或环境 JSON"
+                value={postmanText}
+                onChange={(event) => setPostmanText(event.target.value)}
+              />
+              <div className="button-row">
+                <button
+                  type="button"
+                  className="primary-button small"
+                  disabled={busy || !postmanText.trim()}
+                  onClick={() => void runImport(() => backend.importPostmanText(postmanText))}
+                >
+                  导入 Postman 文本
+                </button>
+                <button
+                  type="button"
+                  className="secondary-button small"
+                  disabled={busy}
+                  onClick={() => void importPostmanFile()}
+                >
+                  从文件导入 Postman
+                </button>
+                <button
+                  type="button"
+                  className="secondary-button small"
+                  disabled={busy || !postmanText.trim()}
+                  onClick={() => void runImport(() => backend.importEnvironmentText(postmanText))}
+                >
+                  导入环境文本
+                </button>
+                <button
+                  type="button"
+                  className="secondary-button small"
+                  disabled={busy}
+                  onClick={() => void importEnvironmentFile()}
+                >
+                  从文件导入环境
+                </button>
+              </div>
+            </>
+          )}
+
+          {importTab === "openapi" && (
+            <>
+              <label className="field">
+                <span>分组方式</span>
+                <select
+                  aria-label="OpenAPI 分组方式"
+                  value={openApiGrouping}
+                  disabled={busy}
+                  onChange={(event) => setOpenApiGrouping(event.target.value as OpenApiGrouping)}
+                >
+                  <option value="tags">按 OpenAPI Tags 分组（默认）</option>
+                  <option value="path">按路径层级分组</option>
+                </select>
+              </label>
+              <textarea
+                className="code-textarea"
+                aria-label="OpenAPI 文档文本"
+                rows={6}
+                spellCheck={false}
+                placeholder="粘贴 OpenAPI 3.0 / 3.1 或 Swagger 2.0 文档（JSON 或 YAML）"
+                value={openApiText}
+                onChange={(event) => setOpenApiText(event.target.value)}
+              />
+              <p className="hint">
+                仅在本地解析 JSON / YAML，不发起任何远程 $ref 或网络拉取；自动提取 baseUrl、参数、示例 JSON 与常见鉴权。
+              </p>
+              <div className="button-row">
+                <button
+                  type="button"
+                  className="primary-button small"
+                  disabled={busy || !openApiText.trim()}
+                  onClick={() =>
+                    void runImport(() => backend.importOpenApiText(openApiText, openApiGrouping))
+                  }
+                >
+                  导入 OpenAPI 文本
+                </button>
+                <button
+                  type="button"
+                  className="secondary-button small"
+                  disabled={busy}
+                  onClick={() => void importOpenApiFile()}
+                >
+                  从文件导入 OpenAPI
+                </button>
+              </div>
+            </>
+          )}
 
           {importError && (
             <div className="banner error" role="alert" data-testid="import-error">
@@ -291,9 +386,7 @@ export function ImportExportDialog({
               className="secondary-button small"
               disabled={busy || !exportCollectionId}
               onClick={() =>
-                void runExport(() =>
-                  backend.exportCollection(exportCollectionId, includeSecrets),
-                )
+                void runExport(() => backend.exportCollection(exportCollectionId, includeSecrets))
               }
             >
               导出集合
@@ -323,9 +416,7 @@ export function ImportExportDialog({
               className="secondary-button small"
               disabled={busy || !exportEnvironmentId}
               onClick={() =>
-                void runExport(() =>
-                  backend.exportEnvironment(exportEnvironmentId, includeSecrets),
-                )
+                void runExport(() => backend.exportEnvironment(exportEnvironmentId, includeSecrets))
               }
             >
               导出环境

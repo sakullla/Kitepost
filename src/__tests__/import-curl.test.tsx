@@ -214,9 +214,9 @@ describe("导入导出与 cURL", () => {
     fireEvent.click(screen.getByRole("button", { name: /^POST\s+登录$/ }));
     fireEvent.click(screen.getByRole("button", { name: "导出 cURL" }));
 
-    const output = (await screen.findByLabelText("cURL 命令输出")) as HTMLTextAreaElement;
+    const output = await screen.findByLabelText("cURL 命令输出");
     await waitFor(() => {
-      expect(output.value).toContain("redact=true");
+      expect(output.textContent).toContain("redact=true");
     });
     expect(exportSpy).toHaveBeenCalledTimes(1);
     expect(exportSpy.mock.calls[0][1]).toBe(true);
@@ -226,13 +226,16 @@ describe("导入导出与 cURL", () => {
     fireEvent.click(screen.getByLabelText("cURL 包含敏感明文"));
     await waitFor(() => {
       expect(exportSpy).toHaveBeenCalledTimes(2);
-      expect(output.value).toContain("redact=false");
+      expect(output.textContent).toContain("redact=false");
     });
     expect(exportSpy.mock.calls[1][1]).toBe(false);
+    const prevText = output.textContent;
     fireEvent.click(screen.getAllByRole("button", { name: "关闭" })[0]);
     fireEvent.click(screen.getByRole("button", { name: "导出 cURL" }));
     expect(screen.getByLabelText("cURL 包含敏感明文")).not.toBeChecked();
-    expect(screen.getByLabelText("cURL 命令输出")).not.toHaveValue(output.value);
-    await waitFor(() => expect(exportSpy.mock.calls.at(-1)?.[1]).toBe(true));
+    await waitFor(() => {
+      expect(exportSpy.mock.calls.at(-1)?.[1]).toBe(true);
+      expect(screen.getByLabelText("cURL 命令输出").textContent).not.toBe(prevText);
+    });
   });
 });

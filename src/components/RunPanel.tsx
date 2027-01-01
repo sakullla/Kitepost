@@ -4,14 +4,17 @@ import type { Backend } from "../backend";
 import {
   collectFolderOptions,
   errorKindLabel,
+  formatBytes,
   normalizeError,
   parseMissingVariables,
   requestStatusLabel,
+  statusCodeClass,
 } from "../lib";
 import type {
   Collection,
   Environment,
   KitepostError,
+  ReportFormat,
   RequestResultDto,
   RunEventPayload,
   RunProgress,
@@ -20,11 +23,18 @@ import type {
 } from "../types";
 import { AssertionList, ScriptErrorList } from "./ResponsePanel";
 
+export interface ExternalRunTrigger {
+  id: number;
+  collectionId: string;
+  folder: string | null;
+}
+
 interface RunPanelProps {
   backend: Backend;
   collections: Collection[];
   environments: Environment[];
   activeEnvironmentId: string | null;
+  externalTrigger?: ExternalRunTrigger | null;
   onFinished?: () => void;
 }
 
@@ -36,10 +46,16 @@ interface LiveRequest {
   duration_ms: number;
 }
 
+type ResultFilter = "all" | "failed" | "passed";
+
 const RUN_EVENTS = [
-  "run_started", "request_started", "request_finished", "run_progress", "run_finished",
+  "run_started",
+  "request_started",
+  "request_finished",
+  "run_progress",
+  "run_finished",
 ] as const;
-type BufferedRunEvent = Extract<RunEventPayload, { type: typeof RUN_EVENTS[number] }>;
+type BufferedRunEvent = Extract<RunEventPayload, { type: (typeof RUN_EVENTS)[number] }>;
 
 function initialProgress(runId: string, total: number): RunProgress {
   return {
@@ -77,6 +93,21 @@ function emptySummary(total: number, progress?: RunProgress | null): RunSummary 
 
 function RequestDetail({ result }: { result: RequestResultDto }) {
   const missing = parseMissingVariables(result.error);
+  const summary =
+    result.response_summary ??
+    (result.response
+      ? {
+          status: result.response.status,
+          status_text: result.response.status_text,
+          content_type: result.response.content_type ?? null,
+          body_len: result.response.body_len,
+          body_preview: result.response.body_text.slice(0, 4096),
+          body_truncated: result.response.body_truncated || result.response.body_text.length > 4096,
+          url: result.response.url,
+          duration_ms: result.response.duration_ms,
+        }
+      : null);
+
   return (
     <div className="run-request-detail" data-testid="run-request-detail">
       <h4>{result.path}</h4>
@@ -86,7 +117,9 @@ function RequestDetail({ result }: { result: RequestResultDto }) {
         </span>
         <span className="meta-chip">{result.method}</span>
         {result.http_status !== undefined && result.http_status !== null && (
-          <span className="meta-chip">状态 {result.http_status}</span>
+          <span className={`status-pill ${statusCodeClass(result.http_status)}`}>
+            状态 {result.http_status}
+          </span>
         )}
         <span className="meta-chip">耗时 {result.duration_ms} ms</span>
         {!result.request_sent && (
@@ -116,11 +149,35 @@ function RequestDetail({ result }: { result: RequestResultDto }) {
         </div>
       )}
 
+      {summary && (
+        <section className="run-response-summary" data-testid="run-response-summary" aria-label="响应摘要">
+          <h5>响应摘要（已脱敏）</h5>
+          <div className="response-meta">
+            <span className={`status-pill ${statusCodeClass(summary.status)}`}>
+              {summary.status} {summary.status_text}
+            </span>
+            {summary.content_type && <span className="meta-chip">{summary.content_type}</span>}
+            <span className="meta-chip">大小 {formatBytes(summary.body_len)}</span>
+            <span className="meta-chip">耗时 {summary.duration_ms} ms</span>
+          </div>
+          {summary.url && <p className="hint response-url">{summary.url}</p>}
+          {summary.body_preview ? (
+            <pre className="run-response-preview">{summary.body_preview}</pre>
+          ) : (
+            <p className="muted">响应正文为空。</p>
+          )}
+          {summary.body_truncated && (
+            <p className="hint">响应摘要已截断，完整内容不会写入历史记录。</p>
+          )}
+        </section>
+      )}
+
       <ScriptErrorList result={result} />
       <AssertionList assertions={result.assertions} />
-      {result.assertions.length === 0 && result.script_errors.length === 0 && !result.error && (
-        <p className="muted">该请求没有断言或脚本错误。</p>
-      )}
+      {result.assertions.length === 0 &&
+        result.script_errors.length === 0 &&
+        !result.error &&
+        !summary && <p className="muted">该请求没有断言或脚本错误。</p>}
     </div>
   );
 }
@@ -130,6 +187,7 @@ export function RunPanel({
   collections,
   environments,
   activeEnvironmentId,
+  externalTrigger,
   onFinished,
 }: RunPanelProps) {
   const [collectionId, setCollectionId] = useState("");
@@ -141,8 +199,11 @@ export function RunPanel({
   const [progress, setProgress] = useState<RunProgress | null>(null);
   const [liveRequests, setLiveRequests] = useState<LiveRequest[]>([]);
   const [result, setResult] = useState<RunResultDto | null>(null);
+  const [resultFilter, setResultFilter] = useState<ResultFilter>("all");
   const [selectedIndex, setSelectedIndex] = useState<number | null>(null);
   const [error, setError] = useState<KitepostError | null>(null);
+  const [exporting, setExporting] = useState(false);
+  const [exportStatus, setExportStatus] = useState<{ kind: "info" | "error"; text: string } | null>(null);
 
   const runIdRef = useRef<string | null>(null);
   const startingRef = useRef(false);
@@ -150,6 +211,7 @@ export function RunPanel({
   const pendingEventsRef = useRef<BufferedRunEvent[]>([]);
   const finishedRef = useRef(onFinished);
   finishedRef.current = onFinished;
+  const lastTriggerIdRef = useRef<number | null>(null);
 
   const applyEvent = useCallback(
     (incoming: BufferedRunEvent) => {
@@ -195,6 +257,7 @@ export function RunPanel({
                 return;
               }
               setResult(runResult);
+              setResultFilter("all");
               setSelectedIndex(null);
               finishedRef.current?.();
             })
@@ -213,9 +276,6 @@ export function RunPanel({
   const handleIncoming = useCallback(
     (incoming: BufferedRunEvent) => {
       if (startingRef.current) {
-        // start_run may emit events before its invoke response returns the new
-        // run_id. Buffer them so early events are replayed for the matching run
-        // instead of being dropped or mixed with the previous run.
         pendingEventsRef.current.push(incoming);
         return;
       }
@@ -260,7 +320,8 @@ export function RunPanel({
     const unlisteners: Array<() => void> = [];
 
     for (const name of RUN_EVENTS) {
-      void backend.listen(name, handleIncoming)
+      void backend
+        .listen(name, handleIncoming)
         .then((unlisten) => {
           if (disposed) unlisten();
           else unlisteners.push(unlisten);
@@ -277,8 +338,6 @@ export function RunPanel({
     };
   }, [backend, handleIncoming]);
 
-  // Reset this timer on progress. A missing final event (for example while
-  // listeners are registering) must not leave the panel permanently running.
   useEffect(() => {
     if (!running || !runId) return;
     let disposed = false;
@@ -304,56 +363,73 @@ export function RunPanel({
     };
   }, [backend, handleIncoming, progress, runId, running]);
 
-  const start = async () => {
-    if (!collectionId || running || startingRef.current) {
-      return;
-    }
-    // Reset and buffer before invoking start_run: events may arrive before the
-    // invoke response returns the new run_id, and a previous run_id must never
-    // filter the new run's events.
-    startingRef.current = true;
-    completedRef.current = null;
-    pendingEventsRef.current = [];
-    runIdRef.current = null;
-    setRunId(null);
-    setError(null);
-    setResult(null);
-    setSelectedIndex(null);
-    setLiveRequests([]);
-    setProgress(null);
-    setTotal(0);
-    setStopping(false);
-    setRunning(true);
-    try {
-      const response = await backend.startRun({
-        collection_id: collectionId,
-        folder: folder || null,
-        environment_id: activeEnvironmentId,
-        timeout_ms: null,
-      });
-      const newRunId = response.run_id;
-      runIdRef.current = newRunId;
-      setRunId(newRunId);
-      setTotal(response.total);
-      setRunning(true);
-      setProgress(initialProgress(newRunId, response.total));
-      const buffered = pendingEventsRef.current;
-      pendingEventsRef.current = [];
-      startingRef.current = false;
-      for (const incoming of buffered) {
-        if (incoming.run_id === newRunId) {
-          applyEvent(incoming);
-        }
+  const startRunFor = useCallback(
+    async (targetCollectionId: string, targetFolder: string | null) => {
+      if (!targetCollectionId || running || startingRef.current) {
+        return;
       }
-    } catch (err) {
-      startingRef.current = false;
+      startingRef.current = true;
+      completedRef.current = null;
       pendingEventsRef.current = [];
       runIdRef.current = null;
       setRunId(null);
-      setRunning(false);
+      setError(null);
+      setExportStatus(null);
+      setResult(null);
+      setResultFilter("all");
+      setSelectedIndex(null);
+      setLiveRequests([]);
+      setProgress(null);
+      setTotal(0);
       setStopping(false);
-      setError(normalizeError(err));
+      setRunning(true);
+      try {
+        const response = await backend.startRun({
+          collection_id: targetCollectionId,
+          folder: targetFolder || null,
+          environment_id: activeEnvironmentId,
+          timeout_ms: null,
+        });
+        const newRunId = response.run_id;
+        runIdRef.current = newRunId;
+        setRunId(newRunId);
+        setTotal(response.total);
+        setRunning(true);
+        setProgress(initialProgress(newRunId, response.total));
+        const buffered = pendingEventsRef.current;
+        pendingEventsRef.current = [];
+        startingRef.current = false;
+        for (const incoming of buffered) {
+          if (incoming.run_id === newRunId) {
+            applyEvent(incoming);
+          }
+        }
+      } catch (err) {
+        startingRef.current = false;
+        pendingEventsRef.current = [];
+        runIdRef.current = null;
+        setRunId(null);
+        setRunning(false);
+        setStopping(false);
+        setError(normalizeError(err));
+      }
+    },
+    [activeEnvironmentId, applyEvent, backend, running],
+  );
+
+  // React to external triggers from Sidebar right-click ("运行此集合" / "运行此文件夹").
+  useEffect(() => {
+    if (!externalTrigger || lastTriggerIdRef.current === externalTrigger.id) {
+      return;
     }
+    lastTriggerIdRef.current = externalTrigger.id;
+    setCollectionId(externalTrigger.collectionId);
+    setFolder(externalTrigger.folder ?? "");
+    void startRunFor(externalTrigger.collectionId, externalTrigger.folder);
+  }, [externalTrigger, startRunFor]);
+
+  const start = async () => {
+    await startRunFor(collectionId, folder || null);
   };
 
   const stop = async () => {
@@ -369,12 +445,48 @@ export function RunPanel({
     }
   };
 
+  const exportReport = async (format: ReportFormat) => {
+    if (!result || exporting) return;
+    setExporting(true);
+    setExportStatus(null);
+    try {
+      const payload = await backend.exportRunReport(result.run_id, format);
+      const path = await backend.pickSaveFile({
+        title: format === "json" ? "导出 JSON 运行报告" : "导出文本运行报告",
+        default_file_name: payload.file_name,
+        filters:
+          format === "json"
+            ? [{ name: "JSON", extensions: ["json"] }]
+            : [{ name: "文本", extensions: ["txt"] }],
+      });
+      if (!path) return;
+      const written = await backend.writeTextFile(path, payload.content);
+      setExportStatus({ kind: "info", text: `已导出报告到 ${written}` });
+    } catch (err) {
+      setExportStatus({ kind: "error", text: normalizeError(err).message });
+    } finally {
+      setExporting(false);
+    }
+  };
+
   const summary = result?.summary ?? null;
   const progressView = progress;
   const processed = progressView?.processed ?? liveRequests.length;
   const progressTotal = progressView?.total || total;
   const percent =
     progressTotal > 0 ? Math.min(100, Math.round((processed / progressTotal) * 100)) : 0;
+
+  const filteredRequests = useMemo(() => {
+    if (!result) return [];
+    return result.requests
+      .map((req, originalIndex) => ({ req, originalIndex }))
+      .filter(({ req }) => {
+        if (resultFilter === "failed") return req.status === "failed";
+        if (resultFilter === "passed") return req.status === "passed";
+        return true;
+      });
+  }, [result, resultFilter]);
+
   const selectedRequest =
     result && selectedIndex !== null ? result.requests[selectedIndex] ?? null : null;
 
@@ -498,7 +610,38 @@ export function RunPanel({
 
       {result && summary && (
         <div className="run-result" data-testid="run-result">
-          <h3>运行汇总</h3>
+          <div className="section-head">
+            <h3>运行汇总</h3>
+            <div className="button-row">
+              <button
+                type="button"
+                className="secondary-button small"
+                disabled={exporting}
+                onClick={() => void exportReport("json")}
+              >
+                导出 JSON 报告
+              </button>
+              <button
+                type="button"
+                className="secondary-button small"
+                disabled={exporting}
+                onClick={() => void exportReport("text")}
+              >
+                导出文本报告
+              </button>
+            </div>
+          </div>
+
+          {exportStatus && (
+            <div
+              className={`banner ${exportStatus.kind === "error" ? "error" : "success"}`}
+              role={exportStatus.kind === "error" ? "alert" : "status"}
+              data-testid="run-export-status"
+            >
+              {exportStatus.text}
+            </div>
+          )}
+
           <div className="summary-grid" data-testid="run-summary">
             <span>总数 {summary.total}</span>
             <span>通过 {summary.passed}</span>
@@ -516,18 +659,49 @@ export function RunPanel({
             {result.stopped && <span className="badge bad">已手动停止</span>}
           </div>
 
-          <h3>逐请求结果</h3>
+          <div className="section-head">
+            <h3>逐请求结果</h3>
+            {result.requests.length > 0 && (
+              <div className="toggle-group" role="group" aria-label="按结果状态筛选">
+                <button
+                  type="button"
+                  className={`toggle-button ${resultFilter === "all" ? "active" : ""}`}
+                  aria-pressed={resultFilter === "all"}
+                  onClick={() => setResultFilter("all")}
+                >
+                  全部（{result.requests.length}）
+                </button>
+                <button
+                  type="button"
+                  className={`toggle-button ${resultFilter === "failed" ? "active" : ""}`}
+                  aria-pressed={resultFilter === "failed"}
+                  onClick={() => setResultFilter("failed")}
+                >
+                  仅失败（{summary.failed}）
+                </button>
+                <button
+                  type="button"
+                  className={`toggle-button ${resultFilter === "passed" ? "active" : ""}`}
+                  aria-pressed={resultFilter === "passed"}
+                  onClick={() => setResultFilter("passed")}
+                >
+                  仅通过（{summary.passed}）
+                </button>
+              </div>
+            )}
+          </div>
+
           <ul className="run-request-list">
-            {result.requests.map((request, index) => (
-              <li key={`${request.request_id}-${index}`}>
+            {filteredRequests.map(({ req: request, originalIndex }) => (
+              <li key={`${request.request_id}-${originalIndex}`}>
                 <button
                   type="button"
                   className={`run-request-item ${
-                    selectedIndex === index ? "selected" : ""
+                    selectedIndex === originalIndex ? "selected" : ""
                   } status-${request.status}`}
                   aria-label={`查看请求 ${request.path}`}
                   data-testid="run-request-item"
-                  onClick={() => setSelectedIndex(index)}
+                  onClick={() => setSelectedIndex(originalIndex)}
                 >
                   <span
                     className={`badge ${
@@ -543,13 +717,19 @@ export function RunPanel({
                   <span className="run-request-path">{request.path}</span>
                   <span className="meta-chip">{request.method}</span>
                   {request.http_status !== undefined && request.http_status !== null && (
-                    <span className="meta-chip">{request.http_status}</span>
+                    <span className={`meta-chip ${statusCodeClass(request.http_status)}`}>
+                      {request.http_status}
+                    </span>
                   )}
                   <span className="meta-chip">{request.duration_ms} ms</span>
                 </button>
               </li>
             ))}
           </ul>
+
+          {result.requests.length > 0 && filteredRequests.length === 0 && (
+            <p className="muted">当前筛选条件下没有匹配的请求结果。</p>
+          )}
 
           {selectedRequest && <RequestDetail result={selectedRequest} />}
           {result.requests.length === 0 && (
