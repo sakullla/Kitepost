@@ -26,3 +26,6 @@ percent-encoding = "2"
 base64 = "0.22"
 bytes = "1"
 yaml-rust2 = { version = "0.13", default-features = false }
+aes-gcm = "0.10"
+argon2 = "0.5"
+sha2 = "0.10"

@@ -16,8 +16,8 @@ use url::{form_urlencoded, Url};
 
 use crate::cookies::{is_sensitive_cookie, StoredCookie};
 use crate::model::{
-    ApiKeyLocation, Auth, Collection, Environment, FormPart, HttpOptions, Item, Param, ProxyConfig,
-    Request, RequestBody, Settings, Variable,
+    ApiKeyLocation, Auth, Collection, Environment, Folder, FormPart, HttpOptions, Item, Param,
+    ProxyConfig, Request, RequestBody, ScriptEvent, Scripts, Settings, Variable,
 };
 
 /// Placeholder substituted for every registered sensitive value.
@@ -622,4 +622,176 @@ pub fn redact_request_snapshot(request: &Request, redactor: &Redactor) -> Reques
 /// Returns true when every registered secret is absent from `text`.
 pub fn is_redacted(text: &str, redactor: &Redactor) -> bool {
     !redactor.contains_secret(text)
+}
+
+/// Returns true when a header name typically carries authentication or session
+/// credentials (used by HAR import auto-secret detection and export redaction).
+pub fn is_sensitive_header_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "authorization"
+            | "proxy-authorization"
+            | "cookie"
+            | "set-cookie"
+            | "x-api-key"
+            | "api-key"
+            | "apikey"
+            | "x-auth-token"
+            | "x-access-token"
+            | "x-session-token"
+            | "x-csrf-token"
+            | "x-xsrf-token"
+            | "x-secret-key"
+    ) {
+        return true;
+    }
+    lower.contains("secret")
+        || lower.contains("token")
+        || lower.contains("api-key")
+        || lower.contains("apikey")
+        || lower.contains("password")
+}
+
+/// Redact a single sensitive header value while keeping scheme prefixes
+/// (`Bearer`, `Basic`) and `{{variable}}` references legible.
+pub fn redact_sensitive_header_value(name: &str, value: &str, redactor: &Redactor) -> String {
+    if name.eq_ignore_ascii_case("cookie") {
+        return redact_cookie_header_value(value, redactor);
+    }
+    if name.eq_ignore_ascii_case("set-cookie") {
+        return redact_set_cookie_header_value(value, redactor);
+    }
+    let trimmed = value.trim();
+    if trimmed.is_empty() || is_variable_reference(trimmed) {
+        return value.to_string();
+    }
+    if name.eq_ignore_ascii_case("authorization")
+        || name.eq_ignore_ascii_case("proxy-authorization")
+    {
+        if let Some((scheme, rest)) = trimmed.split_once(' ') {
+            let rest_trimmed = rest.trim();
+            if !scheme.is_empty() && !rest_trimmed.is_empty() {
+                let redacted_rest = redact_secret_value(rest_trimmed, redactor);
+                return format!("{scheme} {redacted_rest}");
+            }
+        }
+    }
+    redact_secret_value(value, redactor)
+}
+
+/// Redact authentication credentials for export/documentation/non-E2EE sync.
+pub fn sanitize_auth_for_export(auth: &Auth, redactor: &Redactor) -> Auth {
+    redact_auth(auth, redactor)
+}
+
+fn sanitize_variables_for_export(variables: &[Variable], redactor: &Redactor) -> Vec<Variable> {
+    variables
+        .iter()
+        .map(|variable| {
+            let value = if variable.secret {
+                redact_secret_value(&variable.value, redactor)
+            } else {
+                redactor.redact(&variable.value)
+            };
+            Variable {
+                key: redactor.redact(&variable.key),
+                value,
+                enabled: variable.enabled,
+                secret: variable.secret,
+            }
+        })
+        .collect()
+}
+
+fn sanitize_scripts_for_export(scripts: &Scripts, redactor: &Redactor) -> Scripts {
+    Scripts {
+        events: scripts
+            .events
+            .iter()
+            .map(|event| ScriptEvent {
+                stage: event.stage,
+                code: redactor.redact(&event.code),
+            })
+            .collect(),
+    }
+}
+
+/// Sanitize a single request for export/documentation/non-E2EE sync: applies
+/// [`redact_request_snapshot`] and additionally redacts sensitive auth/cookie
+/// headers even when their `secret` flag was not manually checked.
+pub fn sanitize_request_for_export(request: &Request, redactor: &Redactor) -> Request {
+    let mut sanitized = redact_request_snapshot(request, redactor);
+    for header in &mut sanitized.headers {
+        if is_sensitive_header_name(&header.key) {
+            header.value = redact_sensitive_header_value(&header.key, &header.value, redactor);
+        }
+    }
+    sanitized
+}
+
+fn sanitize_folder_for_export(folder: &Folder, redactor: &Redactor) -> Folder {
+    Folder {
+        id: folder.id,
+        name: redactor.redact(&folder.name),
+        description: folder
+            .description
+            .as_ref()
+            .map(|description| redactor.redact(description)),
+        variables: sanitize_variables_for_export(&folder.variables, redactor),
+        auth: redact_auth(&folder.auth, redactor),
+        scripts: sanitize_scripts_for_export(&folder.scripts, redactor),
+        items: sanitize_items_for_export(&folder.items, redactor),
+    }
+}
+
+fn sanitize_items_for_export(items: &[Item], redactor: &Redactor) -> Vec<Item> {
+    items
+        .iter()
+        .map(|item| match item {
+            Item::Request(request) => Item::Request(sanitize_request_for_export(request, redactor)),
+            Item::Folder(folder) => Item::Folder(sanitize_folder_for_export(folder, redactor)),
+        })
+        .collect()
+}
+
+/// Produce an export/sync-safe copy of a [`Collection`] with all secret-flagged
+/// variables, credentials, proxy passwords and sensitive headers replaced by
+/// [`REDACTED_PLACEHOLDER`] while keeping `{{variable}}` references intact.
+pub fn sanitize_collection_for_export(
+    collection: &Collection,
+    extra_redactor: Option<&Redactor>,
+) -> Collection {
+    let mut redactor = extra_redactor.cloned().unwrap_or_default();
+    redactor.register_collection(collection);
+    redactor.register_url_encoded_variants_for_existing();
+    Collection {
+        id: collection.id,
+        name: redactor.redact(&collection.name),
+        description: collection
+            .description
+            .as_ref()
+            .map(|description| redactor.redact(description)),
+        variables: sanitize_variables_for_export(&collection.variables, &redactor),
+        auth: redact_auth(&collection.auth, &redactor),
+        scripts: sanitize_scripts_for_export(&collection.scripts, &redactor),
+        items: sanitize_items_for_export(&collection.items, &redactor),
+    }
+}
+
+/// Produce an export/sync-safe copy of an [`Environment`] with secret-flagged
+/// variable literals replaced by [`REDACTED_PLACEHOLDER`] while keeping
+/// `{{variable}}` references intact.
+pub fn sanitize_environment_for_export(
+    environment: &Environment,
+    extra_redactor: Option<&Redactor>,
+) -> Environment {
+    let mut redactor = extra_redactor.cloned().unwrap_or_default();
+    redactor.register_environment(environment);
+    redactor.register_url_encoded_variants_for_existing();
+    Environment {
+        id: environment.id,
+        name: redactor.redact(&environment.name),
+        variables: sanitize_variables_for_export(&environment.variables, &redactor),
+    }
 }
