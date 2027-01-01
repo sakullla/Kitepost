@@ -747,7 +747,7 @@ fn parse_url(
     value: Option<&Value>,
     path: &str,
     warnings: &mut Vec<ImportWarning>,
-) -> Result<(String, Vec<Param>)> {
+) -> Result<(String, Vec<Param>, Vec<Param>)> {
     let Some(value) = value else {
         return Err(corrupt(path, "请求缺少 url"));
     };
@@ -756,23 +756,27 @@ fn parse_url(
             if raw.trim().is_empty() {
                 return Err(corrupt(path, "url 不能为空"));
             }
-            Ok(split_url_query(raw))
+            let (base, query) = split_url_query(raw);
+            Ok((base, query, Vec::new()))
         }
         Value::Object(obj) => {
-            if let Some(vars) = obj.get("variable") {
-                let has_vars = match vars {
-                    Value::Array(items) => !items.is_empty(),
-                    Value::Null => false,
-                    _ => true,
-                };
-                if has_vars {
+            let path_params = match obj.get("variable") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(Value::Array(_)) => parse_param_list(
+                    obj.get("variable"),
+                    &format!("{path}.variable"),
+                    warnings,
+                    "URL 路径参数",
+                )?,
+                Some(_) => {
                     push_warning(
                         warnings,
                         format!("{path}.variable"),
-                        "不支持 Postman 路径变量定义，请手动改写为 {{变量}} 引用",
+                        "URL 路径变量 variable 不是数组，已忽略",
                     );
+                    Vec::new()
                 }
-            }
+            };
             if let Some(hash) = obj.get("hash") {
                 let has_hash = match hash {
                     Value::Null => false,
@@ -808,7 +812,7 @@ fn parse_url(
             if base.trim().is_empty() {
                 return Err(corrupt(format!("{path}.raw"), "url 不能为空"));
             }
-            Ok((base, query))
+            Ok((base, query, path_params))
         }
         _ => Err(corrupt(path, "url 必须为字符串或对象")),
     }
@@ -1273,13 +1277,15 @@ fn parse_request_item(
     let request_value = obj.get("request").cloned().unwrap_or(Value::Null);
     match request_value {
         Value::String(raw) => {
-            let (base, query) = parse_url(Some(&Value::String(raw)), &request_path, warnings)?;
+            let (base, query, path_params) =
+                parse_url(Some(&Value::String(raw)), &request_path, warnings)?;
             Ok(Request {
                 id: Uuid::new_v4(),
                 name,
                 description: item_description,
                 method: HttpMethod::Get,
                 url: base,
+                path_params,
                 query,
                 headers: Vec::new(),
                 body: RequestBody::None,
@@ -1312,7 +1318,8 @@ fn parse_request_item(
                     HttpMethod::Get
                 }
             };
-            let (url, query) = parse_url(req.get("url"), &format!("{request_path}.url"), warnings)?;
+            let (url, query, path_params) =
+                parse_url(req.get("url"), &format!("{request_path}.url"), warnings)?;
             let headers = parse_param_list(
                 req.get("header"),
                 &format!("{request_path}.header"),
@@ -1345,6 +1352,7 @@ fn parse_request_item(
                 description: request_description,
                 method,
                 url,
+                path_params,
                 query,
                 headers,
                 body,
@@ -1886,7 +1894,7 @@ fn encode_query_part(input: &str) -> String {
 }
 
 fn url_to_value(request: &Request) -> Value {
-    if request.query.is_empty() {
+    if request.query.is_empty() && request.path_params.is_empty() {
         return json!(request.url);
     }
     let query_values: Vec<Value> = request.query.iter().map(param_to_postman).collect();
@@ -1907,10 +1915,17 @@ fn url_to_value(request: &Request) -> Value {
     } else {
         format!("{}?{}", request.url, pairs.join("&"))
     };
-    json!({
-        "raw": raw,
-        "query": query_values,
-    })
+    let mut map = Map::new();
+    map.insert("raw".into(), json!(raw));
+    if !request.query.is_empty() {
+        map.insert("query".into(), Value::Array(query_values));
+    }
+    if !request.path_params.is_empty() {
+        let variable_values: Vec<Value> =
+            request.path_params.iter().map(param_to_postman).collect();
+        map.insert("variable".into(), Value::Array(variable_values));
+    }
+    Value::Object(map)
 }
 
 fn item_to_value(item: &Item) -> Value {

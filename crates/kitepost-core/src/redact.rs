@@ -36,6 +36,15 @@ const WHATWG_QUERY_ENCODE_SET: &AsciiSet = &CONTROLS
     .add(b'>')
     .add(b'\'');
 
+/// RFC 3986 unreserved path-segment encode set: encodes every non-alphanumeric
+/// character except `-`, `_`, `.`, `~` (so `/`, `?`, `#`, `%`, spaces, etc. are
+/// percent-encoded consistently with path-parameter substitution).
+pub(crate) const PATH_SEGMENT_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~');
+
 /// A reusable set of sensitive values.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Redactor {
@@ -95,6 +104,14 @@ impl Redactor {
         let query_encoded = utf8_percent_encode(raw, WHATWG_QUERY_ENCODE_SET).to_string();
         if query_encoded != raw && query_encoded != form_encoded && query_encoded != pct_encoded {
             self.insert_secret_entry(&query_encoded);
+        }
+        let path_encoded = utf8_percent_encode(raw, PATH_SEGMENT_ENCODE_SET).to_string();
+        if path_encoded != raw
+            && path_encoded != form_encoded
+            && path_encoded != pct_encoded
+            && path_encoded != query_encoded
+        {
+            self.insert_secret_entry(&path_encoded);
         }
     }
 
@@ -360,6 +377,42 @@ pub fn redact_cookie_header_value(value: &str, redactor: &Redactor) -> String {
     parts.join("; ")
 }
 
+/// Structurally redact the cookie value inside a `Set-Cookie` response header
+/// while keeping the cookie name and non-secret attributes (such as `Path`,
+/// `HttpOnly`, `Secure`, `SameSite`) visible for timeline diagnosis.
+pub fn redact_set_cookie_header_value(value: &str, redactor: &Redactor) -> String {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut segments = trimmed.split(';');
+    let mut out = Vec::new();
+    if let Some(first) = segments.next() {
+        let first = first.trim();
+        match first.split_once('=') {
+            Some((name, raw_val)) => {
+                let safe_name = redactor.redact(name.trim());
+                let val = raw_val.trim();
+                let safe_val = if val.is_empty() {
+                    String::new()
+                } else {
+                    REDACTED_PLACEHOLDER.to_string()
+                };
+                out.push(format!("{safe_name}={safe_val}"));
+            }
+            None if !first.is_empty() => out.push(REDACTED_PLACEHOLDER.to_string()),
+            None => {}
+        }
+    }
+    for attr in segments {
+        let attr = attr.trim();
+        if !attr.is_empty() {
+            out.push(redactor.redact(attr));
+        }
+    }
+    out.join("; ")
+}
+
 /// Returns true only when the whole string is a single `{{variable}}`
 /// reference (whitespace trimmed). Such references are not secrets and should
 /// survive history/export sanitisation.
@@ -540,6 +593,11 @@ pub fn redact_request_snapshot(request: &Request, redactor: &Redactor) -> Reques
             .map(|description| redactor.redact(description)),
         method: request.method,
         url: redactor.redact(&request.url),
+        path_params: request
+            .path_params
+            .iter()
+            .map(|p| redact_param(p, redactor))
+            .collect(),
         query: request
             .query
             .iter()

@@ -22,6 +22,7 @@ pub use error::{ErrorKind, KitepostError, Result};
 pub use model::*;
 pub use redact::{Redactor, REDACTED_PLACEHOLDER};
 pub use store::Workspace;
+pub use template::{extract_path_param_names, BUILTIN_DYNAMIC_VARIABLES};
 
 /// Crate version surfaced by the CLI skeleton and desktop shell.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

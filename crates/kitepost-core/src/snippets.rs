@@ -301,7 +301,7 @@ fn prepare_snippet(
         RequestBody::None | RequestBody::UrlEncoded { .. } => {}
     }
 
-    let full_url = build_full_url(&sanitized.url, &query);
+    let full_url = build_full_url(&sanitized.url, &sanitized.path_params, &query);
 
     PreparedSnippet {
         method: sanitized.method,

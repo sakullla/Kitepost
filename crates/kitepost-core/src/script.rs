@@ -431,6 +431,9 @@ pub struct ScriptRunResult {
     /// Number of non-empty scripts actually executed.
     #[serde(default)]
     pub executed_scripts: usize,
+    /// Total wall-clock duration of executed scripts in milliseconds.
+    #[serde(default)]
+    pub duration_ms: u64,
 }
 
 impl ScriptRunResult {
@@ -441,6 +444,7 @@ impl ScriptRunResult {
             assertions: Vec::new(),
             failure: None,
             executed_scripts: 0,
+            duration_ms: 0,
         }
     }
 
@@ -565,6 +569,7 @@ pub fn run_scripts<S: AsRef<str>>(
     request_path: &str,
     config: &ScriptConfig,
 ) -> ScriptRunResult {
+    let started = Instant::now();
     let mut result = ScriptRunResult::from_context(context);
 
     for (index, script) in scripts.iter().enumerate() {
@@ -616,6 +621,7 @@ pub fn run_scripts<S: AsRef<str>>(
     }
     result.request_should_send = context.request_should_send;
     result.passed = result.failure.is_none() && result.assertions.iter().all(|a| a.passed);
+    result.duration_ms = started.elapsed().as_millis() as u64;
     result
 }
 

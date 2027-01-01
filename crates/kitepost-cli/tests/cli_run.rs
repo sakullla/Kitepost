@@ -1923,3 +1923,142 @@ fn cli_help_documents_transport_overrides() {
     assert!(text.contains("--no-follow-redirects"), "{text}");
     assert!(text.contains("--proxy"), "{text}");
 }
+
+// ---------------------------------------------------------------------------
+// T1: CLI path parameters, built-in dynamic variables & redaction / exit codes
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cli_supports_path_params_dynamic_variables_and_exit_code_5_on_missing() {
+    let server = StdServer::start();
+    let mut workspace = new_workspace();
+    let mut env = demo_environment(&server.base_url());
+    env.variables
+        .push(Variable::new("dynSecret", "env-sec-{{$uuid}}").secret());
+    workspace.workspace.save_environment(env).unwrap();
+
+    // 1. Valid path params + built-in dynamic variables -> exit 0, encoded path & redacted report.
+    let mut ok_col = Collection::new("PathAndDynamic");
+    let mut req = Request::new(
+        "Fetch User Item",
+        HttpMethod::Post,
+        "{{baseUrl}}/users/:userId/items/:itemId",
+    );
+    req.path_params = vec![
+        Param::new("userId", "alice/1"),
+        Param::new("itemId", "item 2"),
+    ];
+    req.headers = vec![
+        Param::new("X-Request-Id", "{{$uuid}}"),
+        Param::new("X-Dynamic-Secret", "hdr-sec-{{$uuid}}").secret(),
+        Param::new("X-Env-Dynamic", "{{dynSecret}}"),
+    ];
+    req.body = RequestBody::Raw {
+        content_type: "application/json".to_string(),
+        text: r#"{"ts":"{{$timestamp}}","iso":"{{$isoTimestamp}}","n":"{{$randomInt}}"}"#
+            .to_string(),
+    };
+    req.scripts.push_post_response(
+        r#"
+        pm.test("status 200", () => pm.response.to.have.status(200));
+        pm.test("encoded path received", () => {
+            const body = pm.response.json();
+            pm.expect(body.path).to.eql("/users/alice%2F1/items/item%202");
+        });
+        "#,
+    );
+    ok_col.items.push(Item::Request(req));
+    workspace.workspace.save_collection(ok_col).unwrap();
+
+    let output = run_cli(&run_args(
+        &workspace.dir,
+        "PathAndDynamic",
+        "Dev",
+        &["--report", "json"],
+    ));
+    assert_eq!(exit_code(&output), 0, "stderr:\n{}", stderr_text(&output));
+    let report_json = parse_json_stdout(&output);
+    assert_eq!(report_json["exit_code"], 0);
+    assert!(
+        report_json["requests"][0].get("timeline").is_none(),
+        "CI JSON report must not include timeline"
+    );
+
+    let recorded = server.recorded();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].path, "/users/alice%2F1/items/item%202");
+    let hdr_uuid = recorded[0]
+        .header("x-request-id")
+        .expect("x-request-id header");
+    assert_eq!(hdr_uuid.len(), 36, "{hdr_uuid}");
+    assert!(
+        hdr_uuid.bytes().enumerate().all(|(idx, b)| match idx {
+            8 | 13 | 18 | 23 => b == b'-',
+            14 => b == b'4',
+            _ => b.is_ascii_hexdigit(),
+        }),
+        "expected UUID v4 format: {hdr_uuid}"
+    );
+    let hdr_secret = recorded[0]
+        .header("x-dynamic-secret")
+        .expect("x-dynamic-secret header");
+    let env_secret = recorded[0]
+        .header("x-env-dynamic")
+        .expect("x-env-dynamic header");
+    assert!(hdr_secret.starts_with("hdr-sec-"));
+    assert!(env_secret.starts_with("env-sec-"));
+
+    let stdout = stdout_text(&output);
+    assert!(!stdout.contains(hdr_secret), "stdout leaked hdr secret");
+    assert!(!stdout.contains(env_secret), "stdout leaked env secret");
+    for entry in fs::read_dir(workspace.dir.join("history")).unwrap() {
+        let content = fs::read_to_string(entry.unwrap().path()).unwrap();
+        assert!(!content.contains(hdr_secret), "history leaked hdr secret");
+        assert!(!content.contains(env_secret), "history leaked env secret");
+        assert!(!content.contains("timeline"));
+    }
+
+    // 2. Missing path param -> exit code 5 (MissingVariable / preflight input).
+    let mut missing_path_col = Collection::new("MissingPathParam");
+    let req_missing_path = Request::new("Missing", HttpMethod::Get, "{{baseUrl}}/users/:userId");
+    missing_path_col.items.push(Item::Request(req_missing_path));
+    workspace
+        .workspace
+        .save_collection(missing_path_col)
+        .unwrap();
+
+    let output = run_cli(&run_args(
+        &workspace.dir,
+        "MissingPathParam",
+        "Dev",
+        &["--report", "json"],
+    ));
+    assert_eq!(exit_code(&output), 5, "stderr:\n{}", stderr_text(&output));
+    let json = parse_json_stdout(&output);
+    assert_eq!(json["exit_code"], 5);
+    assert_eq!(json["requests"][0]["error"]["kind"], "input");
+
+    // 3. Unknown built-in dynamic `$` variable -> exit code 5.
+    let mut unknown_dyn_col = Collection::new("UnknownDynamicVar");
+    let req_unknown = Request::new(
+        "UnknownDyn",
+        HttpMethod::Get,
+        "{{baseUrl}}/echo?id={{$notARealDynamicVar}}",
+    );
+    unknown_dyn_col.items.push(Item::Request(req_unknown));
+    workspace
+        .workspace
+        .save_collection(unknown_dyn_col)
+        .unwrap();
+
+    let output = run_cli(&run_args(
+        &workspace.dir,
+        "UnknownDynamicVar",
+        "Dev",
+        &["--report", "json"],
+    ));
+    assert_eq!(exit_code(&output), 5, "stderr:\n{}", stderr_text(&output));
+    let json = parse_json_stdout(&output);
+    assert_eq!(json["exit_code"], 5);
+    assert_eq!(json["requests"][0]["error"]["kind"], "missing_variable");
+}

@@ -492,10 +492,17 @@ fn import_collection_reports_unconvertible_fields_with_paths_and_reasons() {
         imported.warnings
     );
     assert!(
-        has_warning("item[0].request.url.variable", "路径变量"),
-        "{:?}",
+        !imported
+            .warnings
+            .iter()
+            .any(|w| w.path == "item[0].request.url.variable"),
+        "url.variable should now map to path_params without warning: {:?}",
         imported.warnings
     );
+    let first_req = imported.collection.items[0]
+        .as_request()
+        .expect("first item is request");
+    assert_eq!(first_req.path_params, vec![Param::new("id", "1")]);
     assert!(
         has_warning("item[0].request.url.hash", "hash"),
         "{:?}",

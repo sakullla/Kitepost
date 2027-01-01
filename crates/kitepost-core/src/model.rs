@@ -403,6 +403,72 @@ pub struct SentRequestSummary {
     pub follow_redirects: bool,
 }
 
+/// Summary of a script execution stage (pre-request or post-response) recorded
+/// inside [`RequestTimeline`]. Never carries variable values, only key names.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ScriptTimelineStage {
+    #[serde(default)]
+    pub executed_scripts: usize,
+    #[serde(default)]
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub error_count: usize,
+    #[serde(default)]
+    pub changed_variable_keys: Vec<String>,
+    #[serde(default)]
+    pub assertions_passed: usize,
+    #[serde(default)]
+    pub assertions_failed: usize,
+}
+
+/// Redacted record of one HTTP hop (initial request or redirect hop) inside
+/// [`RequestTimeline`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HttpHopRecord {
+    /// 1-based hop sequence number.
+    pub index: usize,
+    pub method: HttpMethod,
+    pub url: String,
+    #[serde(default)]
+    pub tls_verification_skipped: bool,
+    #[serde(default)]
+    pub proxy_mode: ProxyMode,
+    #[serde(default)]
+    pub request_headers: Vec<(String, String)>,
+    #[serde(default)]
+    pub attached_cookie_names: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redirect_location: Option<String>,
+    #[serde(default)]
+    pub response_headers: Vec<(String, String)>,
+    #[serde(default)]
+    pub set_cookie_names: Vec<String>,
+    #[serde(default)]
+    pub duration_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// In-memory end-to-end execution timeline for one request. Kept in memory for
+/// UI inspection; never persisted into `history/` or CI JSON reports.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RequestTimeline {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_script: Option<ScriptTimelineStage>,
+    #[serde(default)]
+    pub hops: Vec<HttpHopRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_script: Option<ScriptTimelineStage>,
+    #[serde(default)]
+    pub total_duration_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_stage: Option<String>,
+}
+
 impl Default for RequestBody {
     fn default() -> Self {
         Self::None
@@ -518,6 +584,8 @@ pub struct Request {
     pub description: Option<String>,
     pub method: HttpMethod,
     pub url: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub path_params: Vec<Param>,
     #[serde(default)]
     pub query: Vec<Param>,
     #[serde(default)]
@@ -544,6 +612,7 @@ impl Request {
             description: None,
             method,
             url: url.into(),
+            path_params: Vec::new(),
             query: Vec::new(),
             headers: Vec::new(),
             body: RequestBody::None,
@@ -935,6 +1004,7 @@ const REQUEST_FIELDS: &[&str] = &[
     "description",
     "method",
     "url",
+    "path_params",
     "query",
     "headers",
     "body",
@@ -1168,6 +1238,12 @@ fn scan_request_object(
         known.push("type");
     }
     scan_known(object, &known, base, source, out);
+    scan_params(
+        object.get("path_params"),
+        &joined_path(base, "path_params"),
+        source,
+        out,
+    );
     scan_params(
         object.get("query"),
         &joined_path(base, "query"),

@@ -915,6 +915,7 @@ async fn missing_variables_report_names_and_locations_and_block_sending() {
         description: None,
         method: HttpMethod::Post,
         url: format!("{}/{{{{urlVar}}}}", server.url("/echo")),
+        path_params: Vec::new(),
         query: vec![
             Param::new("q", "{{queryVar}}"),
             Param::new("d", "{{disabledQueryVar}}").disabled(),

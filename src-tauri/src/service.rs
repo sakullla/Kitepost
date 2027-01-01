@@ -2932,6 +2932,7 @@ fn build_request_redactor(
         .unwrap_or_default();
     let effective_auth = resolve_auth(collection, &folders, request);
     register_auth_secrets(&effective_auth, &mut redactor);
+    register_params_secret_values(&request.path_params, &mut redactor);
     register_params_secret_values(&request.query, &mut redactor);
     register_params_secret_values(&request.headers, &mut redactor);
     if let RequestBody::UrlEncoded { params } = &request.body {

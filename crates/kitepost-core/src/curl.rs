@@ -1105,7 +1105,8 @@ fn posix_quote(value: &str) -> String {
     out
 }
 
-pub(crate) fn build_full_url(url: &str, query: &[Param]) -> String {
+pub(crate) fn build_full_url(url: &str, path_params: &[Param], query: &[Param]) -> String {
+    let substituted = crate::template::substitute_path_params_for_snippet(url, path_params);
     let pairs: Vec<String> = query
         .iter()
         .filter(|param| param.enabled)
@@ -1118,11 +1119,11 @@ pub(crate) fn build_full_url(url: &str, query: &[Param]) -> String {
         })
         .collect();
     if pairs.is_empty() {
-        url.to_string()
-    } else if url.contains('?') {
-        format!("{url}&{}", pairs.join("&"))
+        substituted
+    } else if substituted.contains('?') {
+        format!("{substituted}&{}", pairs.join("&"))
     } else {
-        format!("{url}?{}", pairs.join("&"))
+        format!("{substituted}?{}", pairs.join("&"))
     }
 }
 
@@ -1321,7 +1322,7 @@ pub fn export_curl_with_context(
         }
     }
 
-    let full_url = build_full_url(&sanitized.url, &query);
+    let full_url = build_full_url(&sanitized.url, &sanitized.path_params, &query);
 
     let mut args: Vec<String> = Vec::new();
     args.push("curl".to_string());

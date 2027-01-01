@@ -1208,6 +1208,7 @@ fn report_format_and_exit_code_helpers_are_stable() {
         error: None,
         response: None,
         sent_request: None,
+        timeline: None,
     };
     let make = |requests: Vec<RequestResult>| RunReport {
         run_id: Uuid::new_v4(),

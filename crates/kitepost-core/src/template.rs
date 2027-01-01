@@ -8,15 +8,115 @@
 //! errors, and missing variables are collected together with their field
 //! location so callers can block the send and show every problem at once.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::ops::Range;
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::error::{ErrorKind, KitepostError, Result};
 use crate::model::{
     Auth, Collection, Environment, Folder, FormPart, Param, Request, RequestBody, Variable,
 };
+use crate::redact::PATH_SEGMENT_ENCODE_SET;
+
+/// Built-in dynamic variable names evaluated on demand when not shadowed by a
+/// user-defined variable in scope.
+pub const BUILTIN_DYNAMIC_VARIABLES: &[&str] = &[
+    "$uuid",
+    "$guid",
+    "$timestamp",
+    "$timestampMs",
+    "$isoTimestamp",
+    "$randomInt",
+    "$randomString",
+    "$randomEmail",
+    "$randomBoolean",
+];
+
+/// Returns true when `name` is one of the 9 built-in dynamic variables.
+pub fn is_builtin_dynamic_variable(name: &str) -> bool {
+    BUILTIN_DYNAMIC_VARIABLES.contains(&name)
+}
+
+fn format_utc_rfc3339(now: SystemTime) -> String {
+    let dur = now.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let total_secs = dur.as_secs() as i64;
+    let millis = dur.subsec_millis();
+    let days = total_secs.div_euclid(86_400);
+    let secs_of_day = total_secs.rem_euclid(86_400);
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+
+    // Howard Hinnant's civil-from-days algorithm (proleptic Gregorian calendar).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
+}
+
+/// Evaluate a built-in dynamic variable (`$uuid`, `$guid`, `$timestamp`,
+/// `$timestampMs`, `$isoTimestamp`, `$randomInt`, `$randomString`,
+/// `$randomEmail`, `$randomBoolean`). Returns `None` for unknown names.
+pub fn resolve_dynamic_variable(name: &str) -> Option<String> {
+    match name {
+        "$uuid" | "$guid" => Some(Uuid::new_v4().to_string()),
+        "$timestamp" => {
+            let secs = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            Some(secs.to_string())
+        }
+        "$timestampMs" => {
+            let millis = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis();
+            Some(millis.to_string())
+        }
+        "$isoTimestamp" => Some(format_utc_rfc3339(SystemTime::now())),
+        "$randomInt" => {
+            let bytes = Uuid::new_v4().into_bytes();
+            let raw = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            Some((raw % 1001).to_string())
+        }
+        "$randomString" => {
+            const ALNUM: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+            let bytes = Uuid::new_v4().into_bytes();
+            let mut out = String::with_capacity(16);
+            for b in bytes {
+                out.push(ALNUM[(b as usize) % ALNUM.len()] as char);
+            }
+            Some(out)
+        }
+        "$randomEmail" => {
+            const LOWER: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+            let bytes = Uuid::new_v4().into_bytes();
+            let mut local = String::with_capacity(8);
+            for &b in &bytes[..8] {
+                local.push(LOWER[(b as usize) % LOWER.len()] as char);
+            }
+            Some(format!("user_{local}@example.com"))
+        }
+        "$randomBoolean" => {
+            let b = Uuid::new_v4().into_bytes()[0];
+            Some(if b & 1 == 1 { "true" } else { "false" }.to_string())
+        }
+        _ => None,
+    }
+}
 
 /// Maximum nesting depth allowed while recursively expanding variable values.
 pub const MAX_TEMPLATE_DEPTH: usize = 32;
@@ -196,6 +296,7 @@ impl VariableLookup for VariableScope {
 #[serde(rename_all = "snake_case")]
 pub enum VariableLocation {
     Url,
+    PathParam,
     Query,
     Header,
     Body,
@@ -207,6 +308,7 @@ impl VariableLocation {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Url => "url",
+            Self::PathParam => "path_param",
             Self::Query => "query",
             Self::Header => "header",
             Self::Body => "body",
@@ -218,6 +320,7 @@ impl VariableLocation {
     pub fn label(self) -> &'static str {
         match self {
             Self::Url => "URL",
+            Self::PathParam => "路径参数",
             Self::Query => "查询参数",
             Self::Header => "请求头",
             Self::Body => "请求体",
@@ -328,6 +431,7 @@ fn resolve_inner<L: VariableLookup + ?Sized>(
     lookup: &L,
     stack: &mut Vec<String>,
     missing: &mut Vec<String>,
+    mut secret_tracker: Option<(&BTreeSet<String>, &mut Vec<String>)>,
 ) -> std::result::Result<String, TemplateFailure> {
     let mut out = String::with_capacity(input.len());
     let mut index = 0usize;
@@ -339,30 +443,40 @@ fn resolve_inner<L: VariableLookup + ?Sized>(
                 let raw_name = &input[index + 2..close];
                 let name = raw_name.trim();
                 if !name.is_empty() {
-                    match lookup.lookup(name) {
-                        None => {
-                            if !missing.iter().any(|existing| existing == name) {
-                                missing.push(name.to_string());
-                            }
-                            out.push_str(&input[index..close + 2]);
+                    if let Some(value) = lookup.lookup(name) {
+                        if let Some(position) = stack.iter().position(|entry| entry == name) {
+                            let mut chain = stack[position..].to_vec();
+                            chain.push(name.to_string());
+                            return Err(TemplateFailure::Cycle(chain));
                         }
-                        Some(value) => {
-                            if let Some(position) = stack.iter().position(|entry| entry == name) {
-                                let mut chain = stack[position..].to_vec();
-                                chain.push(name.to_string());
-                                return Err(TemplateFailure::Cycle(chain));
-                            }
-                            if stack.len() >= MAX_TEMPLATE_DEPTH {
-                                return Err(TemplateFailure::DepthExceeded {
-                                    variable: name.to_string(),
-                                    limit: MAX_TEMPLATE_DEPTH,
-                                });
-                            }
-                            stack.push(name.to_string());
-                            let resolved = resolve_inner(&value, lookup, stack, missing)?;
-                            stack.pop();
-                            out.push_str(&resolved);
+                        if stack.len() >= MAX_TEMPLATE_DEPTH {
+                            return Err(TemplateFailure::DepthExceeded {
+                                variable: name.to_string(),
+                                limit: MAX_TEMPLATE_DEPTH,
+                            });
                         }
+                        stack.push(name.to_string());
+                        let resolved = resolve_inner(
+                            &value,
+                            lookup,
+                            stack,
+                            missing,
+                            secret_tracker.as_mut().map(|(s, c)| (*s, &mut **c)),
+                        )?;
+                        stack.pop();
+                        if let Some((secret_names, collected)) = secret_tracker.as_mut() {
+                            if secret_names.contains(name) && !resolved.is_empty() {
+                                collected.push(resolved.clone());
+                            }
+                        }
+                        out.push_str(&resolved);
+                    } else if let Some(dynamic_value) = resolve_dynamic_variable(name) {
+                        out.push_str(&dynamic_value);
+                    } else {
+                        if !missing.iter().any(|existing| existing == name) {
+                            missing.push(name.to_string());
+                        }
+                        out.push_str(&input[index..close + 2]);
                     }
                     index = close + 2;
                     continue;
@@ -387,7 +501,7 @@ pub fn resolve_str<L: VariableLookup + ?Sized>(
 ) -> std::result::Result<String, TemplateFailure> {
     let mut stack = Vec::new();
     let mut missing = Vec::new();
-    let resolved = resolve_inner(input, lookup, &mut stack, &mut missing)?;
+    let resolved = resolve_inner(input, lookup, &mut stack, &mut missing, None)?;
     if missing.is_empty() {
         Ok(resolved)
     } else {
@@ -426,6 +540,8 @@ pub fn missing_variables_from_error(error: &KitepostError) -> Vec<MissingVariabl
 struct RequestResolver<'a> {
     scope: &'a VariableScope,
     missing: Vec<MissingVariable>,
+    secret_names: Option<&'a BTreeSet<String>>,
+    resolved_secrets: Vec<String>,
 }
 
 impl RequestResolver<'_> {
@@ -438,7 +554,10 @@ impl RequestResolver<'_> {
         let field = field.into();
         let mut stack = Vec::new();
         let mut names = Vec::new();
-        let resolved = resolve_inner(input, self.scope, &mut stack, &mut names)
+        let tracker = self
+            .secret_names
+            .map(|secret_names| (secret_names, &mut self.resolved_secrets));
+        let resolved = resolve_inner(input, self.scope, &mut stack, &mut names, tracker)
             .map_err(|failure| failure.into_error(Some(&field)))?;
         for name in names {
             self.missing.push(MissingVariable {
@@ -482,12 +601,41 @@ pub fn resolve_request(
     effective_auth: &Auth,
     scope: &VariableScope,
 ) -> Result<Request> {
+    resolve_request_inner(request, effective_auth, scope, None).map(|(resolved, _)| resolved)
+}
+
+/// Single-pass request template resolution that additionally collects the
+/// exact resolved values of every variable whose name is in `secret_names`
+/// (including secret variables whose templates contain built-in dynamic
+/// variables such as `{{$uuid}}`).
+pub fn resolve_request_with_secrets(
+    request: &Request,
+    effective_auth: &Auth,
+    scope: &VariableScope,
+    secret_names: &BTreeSet<String>,
+) -> Result<(Request, Vec<String>)> {
+    resolve_request_inner(request, effective_auth, scope, Some(secret_names))
+}
+
+fn resolve_request_inner(
+    request: &Request,
+    effective_auth: &Auth,
+    scope: &VariableScope,
+    secret_names: Option<&BTreeSet<String>>,
+) -> Result<(Request, Vec<String>)> {
     let mut resolver = RequestResolver {
         scope,
         missing: Vec::new(),
+        secret_names,
+        resolved_secrets: Vec::new(),
     };
 
     let url = resolver.field(&request.url, VariableLocation::Url, "url")?;
+
+    let mut path_params = request.path_params.clone();
+    for (index, param) in path_params.iter_mut().enumerate() {
+        resolver.param(param, VariableLocation::PathParam, "path_params", index)?;
+    }
 
     let mut query = request.query.clone();
     for (index, param) in query.iter_mut().enumerate() {
@@ -598,18 +746,270 @@ pub fn resolve_request(
         return Err(missing_variable_error(&resolver.missing));
     }
 
-    Ok(Request {
-        id: request.id,
-        name: request.name.clone(),
-        description: request.description.clone(),
-        method: request.method,
-        url,
-        query,
-        headers,
-        body,
-        auth,
-        scripts: request.scripts.clone(),
-        timeout_ms: request.timeout_ms,
-        http_options: request.http_options.clone(),
-    })
+    Ok((
+        Request {
+            id: request.id,
+            name: request.name.clone(),
+            description: request.description.clone(),
+            method: request.method,
+            url,
+            path_params,
+            query,
+            headers,
+            body,
+            auth,
+            scripts: request.scripts.clone(),
+            timeout_ms: request.timeout_ms,
+            http_options: request.http_options.clone(),
+        },
+        resolver.resolved_secrets,
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// URL path parameter (`:name`) extraction & substitution
+// ---------------------------------------------------------------------------
+
+fn skip_template_span(input: &str, index: usize) -> Option<usize> {
+    if input[index..].starts_with("{{") {
+        if let Some(rel_end) = input[index + 2..].find("}}") {
+            return Some(index + 2 + rel_end + 2);
+        }
+    }
+    None
+}
+
+fn find_path_range(url: &str) -> Option<Range<usize>> {
+    // 1. Stop before query `?` or fragment `#` outside `{{...}}`.
+    let mut path_end = url.len();
+    let mut i = 0usize;
+    while i < url.len() {
+        if let Some(next) = skip_template_span(url, i) {
+            i = next;
+            continue;
+        }
+        let b = url.as_bytes()[i];
+        if b == b'?' || b == b'#' {
+            path_end = i;
+            break;
+        }
+        i += 1;
+    }
+
+    let prefix = &url[..path_end];
+
+    // 2. Locate `://` before any `/` (outside `{{...}}`).
+    let mut scheme_sep: Option<usize> = None;
+    let mut first_slash: Option<usize> = None;
+    let mut j = 0usize;
+    while j < prefix.len() {
+        if let Some(next) = skip_template_span(prefix, j) {
+            j = next;
+            continue;
+        }
+        if prefix[j..].starts_with("://") {
+            scheme_sep = Some(j);
+            break;
+        }
+        if prefix.as_bytes()[j] == b'/' {
+            first_slash = Some(j);
+            break;
+        }
+        j += 1;
+    }
+
+    if let Some(sep) = scheme_sep {
+        let mut k = sep + 3;
+        while k < prefix.len() {
+            if let Some(next) = skip_template_span(prefix, k) {
+                k = next;
+                continue;
+            }
+            if prefix.as_bytes()[k] == b'/' {
+                return Some(k..path_end);
+            }
+            k += 1;
+        }
+        None
+    } else {
+        first_slash.map(|start| start..path_end)
+    }
+}
+
+fn split_path_segments_outside_templates(path: &str) -> Vec<&str> {
+    let mut segments = Vec::new();
+    let mut seg_start = 0usize;
+    let mut i = 0usize;
+    while i < path.len() {
+        if let Some(next) = skip_template_span(path, i) {
+            i = next;
+            continue;
+        }
+        if path.as_bytes()[i] == b'/' {
+            segments.push(&path[seg_start..i]);
+            seg_start = i + 1;
+        }
+        i += 1;
+    }
+    segments.push(&path[seg_start..]);
+    segments
+}
+
+fn is_valid_path_param_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    let first = bytes[0];
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return false;
+    }
+    bytes[1..]
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Extract `:name` path parameter names from the path portion of `url`,
+/// preserving first-appearance order and deduplicating repeats.
+///
+/// Strictly excludes schemes (`https://`), ports (`:8080`), userinfo
+/// (`user:pass@`), query strings (`?a=:b`), fragments (`#c:d`), custom colon
+/// suffixes (`/v1/items:batchGet`) and anything inside `{{...}}` templates.
+pub fn extract_path_param_names(url: &str) -> Vec<String> {
+    let Some(range) = find_path_range(url) else {
+        return Vec::new();
+    };
+    let path = &url[range];
+    let mut names = Vec::new();
+    for segment in split_path_segments_outside_templates(path) {
+        if let Some(name) = segment.strip_prefix(':') {
+            if is_valid_path_param_name(name) && !names.iter().any(|existing| existing == name) {
+                names.push(name.to_string());
+            }
+        }
+    }
+    names
+}
+
+/// Strictly substitute `:name` path parameters in `url` using enabled
+/// `path_params` entries, percent-encoding each value for a URL path segment.
+///
+/// Returns [`ErrorKind::Input`] when any `:name` placeholder in the URL path
+/// is missing, disabled or empty.
+pub fn substitute_path_params(url: &str, path_params: &[Param]) -> Result<String> {
+    let Some(range) = find_path_range(url) else {
+        return Ok(url.to_string());
+    };
+    let mut values = BTreeMap::<&str, &str>::new();
+    for param in path_params {
+        if param.enabled && !param.key.is_empty() {
+            values.insert(param.key.as_str(), param.value.as_str());
+        }
+    }
+    let path = &url[range.clone()];
+    let segments = split_path_segments_outside_templates(path);
+    let mut rebuilt = Vec::with_capacity(segments.len());
+    for segment in segments {
+        if let Some(name) = segment.strip_prefix(':') {
+            if is_valid_path_param_name(name) {
+                match values.get(name).copied() {
+                    Some(val) if !val.is_empty() => {
+                        rebuilt.push(utf8_percent_encode(val, PATH_SEGMENT_ENCODE_SET).to_string());
+                        continue;
+                    }
+                    _ => {
+                        return Err(
+                            KitepostError::input(format!("缺少路径参数 :{name} 的有效值"))
+                                .with_path(format!("path_params.{name}"))
+                                .with_details(serde_json::json!({ "path_param": name })),
+                        );
+                    }
+                }
+            }
+        }
+        rebuilt.push(segment.to_string());
+    }
+    let mut out = String::with_capacity(url.len());
+    out.push_str(&url[..range.start]);
+    out.push_str(&rebuilt.join("/"));
+    out.push_str(&url[range.end..]);
+    Ok(out)
+}
+
+/// Snippet path-segment encode set: encodes `/`, `?`, `#`, `%`, spaces, etc.,
+/// while leaving `*` readable so `***REDACTED***` stays intact.
+const SNIPPET_PATH_SEGMENT_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~')
+    .remove(b'*');
+
+fn encode_snippet_path_segment(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut literal_start = 0usize;
+    let mut i = 0usize;
+    while i < value.len() {
+        if let Some(next) = skip_template_span(value, i) {
+            if literal_start < i {
+                out.push_str(
+                    &utf8_percent_encode(&value[literal_start..i], SNIPPET_PATH_SEGMENT_ENCODE_SET)
+                        .to_string(),
+                );
+            }
+            out.push_str(&value[i..next]);
+            i = next;
+            literal_start = i;
+            continue;
+        }
+        let ch = value[i..].chars().next().expect("valid char boundary");
+        i += ch.len_utf8();
+    }
+    if literal_start < value.len() {
+        out.push_str(
+            &utf8_percent_encode(&value[literal_start..], SNIPPET_PATH_SEGMENT_ENCODE_SET)
+                .to_string(),
+        );
+    }
+    out
+}
+
+/// Lenient path-parameter substitution for cURL and 6-language code snippet
+/// generation: substitutes enabled non-empty `path_params` with path-segment
+/// encoding while keeping `{{...}}` template references and `***REDACTED***`
+/// readable; unpopulated `:name` placeholders remain in place.
+pub(crate) fn substitute_path_params_for_snippet(url: &str, path_params: &[Param]) -> String {
+    let Some(range) = find_path_range(url) else {
+        return url.to_string();
+    };
+    let mut values = BTreeMap::<&str, &str>::new();
+    for param in path_params {
+        if param.enabled && !param.key.is_empty() {
+            values.insert(param.key.as_str(), param.value.as_str());
+        }
+    }
+    if values.is_empty() {
+        return url.to_string();
+    }
+    let path = &url[range.clone()];
+    let segments = split_path_segments_outside_templates(path);
+    let mut rebuilt = Vec::with_capacity(segments.len());
+    for segment in segments {
+        if let Some(name) = segment.strip_prefix(':') {
+            if is_valid_path_param_name(name) {
+                if let Some(val) = values.get(name).copied() {
+                    if !val.is_empty() {
+                        rebuilt.push(encode_snippet_path_segment(val));
+                        continue;
+                    }
+                }
+            }
+        }
+        rebuilt.push(segment.to_string());
+    }
+    let mut out = String::with_capacity(url.len());
+    out.push_str(&url[..range.start]);
+    out.push_str(&rebuilt.join("/"));
+    out.push_str(&url[range.end..]);
+    out
 }
