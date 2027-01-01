@@ -674,7 +674,7 @@ describe("R11 Cookie 管理器、R12 OpenAPI 导入、R13 6 语言代码片段�
 
     await renderApp(backend);
     fireEvent.click(screen.getByRole("button", { name: /^POST\s+创建用户$/ }));
-    fireEvent.click(screen.getByRole("button", { name: "导出 cURL" }));
+    fireEvent.click(screen.getByRole("button", { name: "代码片段" }));
 
     const dialog = await screen.findByRole("dialog", { name: "代码片段" });
     expect(within(dialog).getByTestId("code-snippet-output")).toHaveAttribute("data-language", "shell");

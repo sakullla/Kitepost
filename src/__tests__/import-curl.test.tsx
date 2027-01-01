@@ -212,7 +212,7 @@ describe("导入导出与 cURL", () => {
 
     await renderApp(backend);
     fireEvent.click(screen.getByRole("button", { name: /^POST\s+登录$/ }));
-    fireEvent.click(screen.getByRole("button", { name: "导出 cURL" }));
+    fireEvent.click(screen.getByRole("button", { name: "代码片段" }));
 
     const output = await screen.findByLabelText("cURL 命令输出");
     await waitFor(() => {
@@ -231,7 +231,7 @@ describe("导入导出与 cURL", () => {
     expect(exportSpy.mock.calls[1][1]).toBe(false);
     const prevText = output.textContent;
     fireEvent.click(screen.getAllByRole("button", { name: "关闭" })[0]);
-    fireEvent.click(screen.getByRole("button", { name: "导出 cURL" }));
+    fireEvent.click(screen.getByRole("button", { name: "代码片段" }));
     expect(screen.getByLabelText("cURL 包含敏感明文")).not.toBeChecked();
     await waitFor(() => {
       expect(exportSpy.mock.calls.at(-1)?.[1]).toBe(true);

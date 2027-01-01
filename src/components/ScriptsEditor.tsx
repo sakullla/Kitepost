@@ -1,4 +1,5 @@
 import { useRef } from "react";
+import { Plus, Search, Trash2 } from "lucide-react";
 
 import { addScriptEvent, removeScriptEvent, updateScriptEventCode } from "../lib";
 import type { ScriptStage, Scripts } from "../types";
@@ -7,6 +8,7 @@ import { CodeEditor, type CodeEditorHandle } from "./CodeEditor";
 interface ScriptsEditorProps {
   scripts: Scripts;
   onChange: (scripts: Scripts) => void;
+  fillHeight?: boolean;
 }
 
 interface ScriptSnippet {
@@ -78,8 +80,9 @@ const STAGES: {
   },
 ];
 
-export function ScriptsEditor({ scripts, onChange }: ScriptsEditorProps) {
+export function ScriptsEditor({ scripts, onChange, fillHeight = false }: ScriptsEditorProps) {
   const editorRefs = useRef<Map<number, CodeEditorHandle>>(new Map());
+  const singleScriptFill = fillHeight && scripts.events.length === 1;
 
   const insertSnippet = (eventIndex: number, code: string) => {
     const handle = editorRefs.current.get(eventIndex);
@@ -93,15 +96,20 @@ export function ScriptsEditor({ scripts, onChange }: ScriptsEditorProps) {
   };
 
   return (
-    <div className="scripts-editor">
+    <div className={`scripts-editor${singleScriptFill ? " fill-height" : ""}`}>
       {STAGES.map(({ stage, label, addLabel, placeholder }) => {
         const entries = scripts.events
           .map((event, index) => ({ event, index }))
           .filter(({ event }) => event.stage === stage);
         const snippets = SCRIPT_SNIPPETS[stage];
+        const stageFill = singleScriptFill && entries.length === 1;
 
         return (
-          <section className="script-stage" key={stage} aria-label={label}>
+          <section
+            className={`script-stage${stageFill ? " fill-height" : ""}`}
+            key={stage}
+            aria-label={label}
+          >
             <div className="script-stage-head">
               <h3>{label}</h3>
               <button
@@ -109,12 +117,16 @@ export function ScriptsEditor({ scripts, onChange }: ScriptsEditorProps) {
                 className="secondary-button small"
                 onClick={() => onChange(addScriptEvent(scripts, stage))}
               >
+                <Plus size={12} strokeWidth={2} aria-hidden="true" />
                 {addLabel}
               </button>
             </div>
             {entries.length === 0 && <p className="muted">暂无{label}</p>}
             {entries.map(({ event, index }, position) => (
-              <div className="script-event" key={`${stage}-${index}`}>
+              <div
+                className={`script-event${stageFill ? " fill-height" : ""}`}
+                key={`${stage}-${index}`}
+              >
                 <div className="script-event-head">
                   <span className="script-event-title">
                     {label} {position + 1}
@@ -122,18 +134,20 @@ export function ScriptsEditor({ scripts, onChange }: ScriptsEditorProps) {
                   <div className="script-event-actions">
                     <button
                       type="button"
-                      className="link-button"
+                      className="link-button inline-icon-link"
                       aria-label={`查找${label} ${position + 1}`}
                       onClick={() => editorRefs.current.get(index)?.openSearch()}
                     >
+                      <Search size={12} strokeWidth={1.8} aria-hidden="true" />
                       查找
                     </button>
                     <button
                       type="button"
-                      className="link-button danger"
+                      className="link-button danger inline-icon-link"
                       aria-label={`删除${label} ${position + 1}`}
                       onClick={() => onChange(removeScriptEvent(scripts, index))}
                     >
+                      <Trash2 size={12} strokeWidth={1.8} aria-hidden="true" />
                       删除
                     </button>
                   </div>
@@ -147,7 +161,8 @@ export function ScriptsEditor({ scripts, onChange }: ScriptsEditorProps) {
                       className="snippet-chip-button"
                       onClick={() => insertSnippet(index, snippet.code)}
                     >
-                      ＋ {snippet.label}
+                      <Plus size={11} strokeWidth={2} aria-hidden="true" />
+                      {snippet.label}
                     </button>
                   ))}
                 </div>
@@ -160,8 +175,8 @@ export function ScriptsEditor({ scripts, onChange }: ScriptsEditorProps) {
                   ariaLabel={`${label} ${position + 1}`}
                   value={event.code}
                   placeholder={placeholder}
-                  minHeight={130}
-                  maxHeight={320}
+                  minHeight={140}
+                  fillHeight={stageFill}
                   onChange={(nextCode) =>
                     onChange(updateScriptEventCode(scripts, index, nextCode))
                   }

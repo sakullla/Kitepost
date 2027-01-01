@@ -1,8 +1,10 @@
 import { useEffect, useState } from "react";
+import { Eye, EyeOff } from "lucide-react";
 
 import { authSummary } from "../lib";
 import type { Auth } from "../types";
 import type { ResolvedVariable } from "../variables";
+import { SelectMenu, type SelectOption } from "./ui/SelectMenu";
 import { VariableInput } from "./VariableInput";
 
 interface AuthEditorProps {
@@ -15,6 +17,19 @@ interface AuthEditorProps {
   canAddToEnvironment?: boolean;
   canAddToCollection?: boolean;
 }
+
+const AUTH_TYPE_OPTIONS: readonly SelectOption<Auth["type"]>[] = [
+  { value: "inherit", label: "继承上级", description: "沿用所属文件夹或集合的鉴权设置" },
+  { value: "none", label: "无鉴权（显式）", description: "不附加任何继承凭据" },
+  { value: "basic", label: "Basic 认证", description: "HTTP Basic 用户名与密码" },
+  { value: "bearer", label: "Bearer Token", description: "Authorization: Bearer <token>" },
+  { value: "api_key", label: "API Key", description: "通过请求头或查询参数携带密钥" },
+];
+
+const API_KEY_LOCATION_OPTIONS: readonly SelectOption<"header" | "query">[] = [
+  { value: "header", label: "Header" },
+  { value: "query", label: "Query" },
+];
 
 function changeType(current: Auth, type: Auth["type"]): Auth {
   switch (type) {
@@ -52,20 +67,15 @@ export function AuthEditor({
 
   return (
     <div className="auth-editor">
-      <label className="field">
+      <div className="field">
         <span>鉴权类型</span>
-        <select
-          aria-label="鉴权类型"
+        <SelectMenu
+          ariaLabel="鉴权类型"
           value={auth.type}
-          onChange={(event) => onChange(changeType(auth, event.target.value as Auth["type"]))}
-        >
-          <option value="inherit">继承上级</option>
-          <option value="none">无鉴权（显式）</option>
-          <option value="basic">Basic 认证</option>
-          <option value="bearer">Bearer Token</option>
-          <option value="api_key">API Key</option>
-        </select>
-      </label>
+          options={AUTH_TYPE_OPTIONS}
+          onChange={(nextType) => onChange(changeType(auth, nextType))}
+        />
+      </div>
 
       {auth.type === "inherit" && (
         <p className="hint" data-testid="effective-auth">
@@ -115,6 +125,11 @@ export function AuthEditor({
                 aria-pressed={showSecret}
                 onClick={() => setShowSecret((visible) => !visible)}
               >
+                {showSecret ? (
+                  <EyeOff size={13} strokeWidth={1.8} aria-hidden="true" />
+                ) : (
+                  <Eye size={13} strokeWidth={1.8} aria-hidden="true" />
+                )}
                 {showSecret ? "隐藏" : "显示"}
               </button>
             </div>
@@ -145,6 +160,11 @@ export function AuthEditor({
               aria-pressed={showSecret}
               onClick={() => setShowSecret((visible) => !visible)}
             >
+              {showSecret ? (
+                <EyeOff size={13} strokeWidth={1.8} aria-hidden="true" />
+              ) : (
+                <Eye size={13} strokeWidth={1.8} aria-hidden="true" />
+              )}
               {showSecret ? "隐藏" : "显示"}
             </button>
           </div>
@@ -153,22 +173,15 @@ export function AuthEditor({
 
       {auth.type === "api_key" && (
         <div className="field-row">
-          <label className="field">
+          <div className="field">
             <span>位置</span>
-            <select
-              aria-label="API Key 位置"
+            <SelectMenu
+              ariaLabel="API Key 位置"
               value={auth.location}
-              onChange={(event) =>
-                onChange({
-                  ...auth,
-                  location: event.target.value as "header" | "query",
-                })
-              }
-            >
-              <option value="header">Header</option>
-              <option value="query">Query</option>
-            </select>
-          </label>
+              options={API_KEY_LOCATION_OPTIONS}
+              onChange={(location) => onChange({ ...auth, location })}
+            />
+          </div>
           <label className="field">
             <span>名称</span>
             <VariableInput
@@ -204,6 +217,11 @@ export function AuthEditor({
                 aria-pressed={showSecret}
                 onClick={() => setShowSecret((visible) => !visible)}
               >
+                {showSecret ? (
+                  <EyeOff size={13} strokeWidth={1.8} aria-hidden="true" />
+                ) : (
+                  <Eye size={13} strokeWidth={1.8} aria-hidden="true" />
+                )}
                 {showSecret ? "隐藏" : "显示"}
               </button>
             </div>

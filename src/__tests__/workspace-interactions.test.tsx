@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
 import App from "../App";
@@ -161,15 +161,20 @@ describe("集合、历史、环境与鉴权交互", () => {
     expect(screen.getByTestId("effective-auth")).toHaveTextContent("继承上级配置");
     expect(screen.getByTestId("effective-auth")).toHaveTextContent("Bearer Token");
 
-    const authSelect = screen.getByLabelText("鉴权类型") as HTMLSelectElement;
-    fireEvent.change(authSelect, { target: { value: "basic" } });
+    const pickSelect = (label: string, option: string | RegExp) => {
+      fireEvent.click(screen.getByRole("combobox", { name: label }));
+      const listbox = screen.getByRole("listbox", { name: label });
+      fireEvent.click(within(listbox).getByRole("option", { name: option }));
+    };
+
+    pickSelect("鉴权类型", /Basic 认证/);
     expect(screen.getByLabelText("Basic 用户名")).toBeInTheDocument();
     expect(screen.getByLabelText("Basic 密码")).toBeInTheDocument();
-    fireEvent.change(authSelect, { target: { value: "api_key" } });
-    expect(screen.getByLabelText("API Key 位置")).toBeInTheDocument();
+    pickSelect("鉴权类型", /API Key/);
+    expect(screen.getByRole("combobox", { name: "API Key 位置" })).toBeInTheDocument();
     expect(screen.getByLabelText("API Key 名称")).toBeInTheDocument();
 
-    fireEvent.change(authSelect, { target: { value: "none" } });
+    pickSelect("鉴权类型", /无鉴权/);
     expect(screen.getByTestId("effective-auth")).toHaveTextContent("显式无鉴权");
     expect(screen.getByTestId("effective-auth")).toHaveTextContent(
       "不发送任何继承的凭据",
@@ -297,7 +302,7 @@ describe("集合、历史、环境与鉴权交互", () => {
     expect(await screen.findByRole("button", { name: "选择环境 测试环境" })).toBeInTheDocument();
     expect(await screen.findByLabelText("环境名称")).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: "添加变量" }));
+    // Ghost row is immediately ready to type without clicking an add button.
     fireEvent.change(screen.getByLabelText("变量名 1"), { target: { value: "baseUrl" } });
     fireEvent.change(screen.getByLabelText("变量值 1"), {
       target: { value: "http://test.local" },

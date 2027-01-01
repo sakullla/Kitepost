@@ -281,3 +281,155 @@ export function isCurlCommand(text: string): boolean {
   if (!trimmed) return false;
   return /^(?:\$\s*)?curl(?:\s+|$)/i.test(trimmed) && /\s/.test(trimmed);
 }
+
+// ---------------------------------------------------------------------------
+// URL path parameter (`:name`) extraction & sync (mirrors kitepost-core)
+// ---------------------------------------------------------------------------
+
+function skipTemplateSpan(input: string, index: number): number | null {
+  if (input[index] === "{" && input[index + 1] === "{") {
+    const closeIdx = input.indexOf("}}", index + 2);
+    if (closeIdx >= 0) {
+      return closeIdx + 2;
+    }
+  }
+  return null;
+}
+
+function findPathRange(url: string): { start: number; end: number } | null {
+  // 1. Stop before query `?` or fragment `#` outside `{{...}}`.
+  let pathEnd = url.length;
+  let i = 0;
+  while (i < url.length) {
+    const skipped = skipTemplateSpan(url, i);
+    if (skipped !== null) {
+      i = skipped;
+      continue;
+    }
+    const ch = url[i];
+    if (ch === "?" || ch === "#") {
+      pathEnd = i;
+      break;
+    }
+    i += 1;
+  }
+
+  const prefix = url.slice(0, pathEnd);
+
+  // 2. Locate `://` before any `/` (outside `{{...}}`).
+  let schemeSep: number | null = null;
+  let firstSlash: number | null = null;
+  let j = 0;
+  while (j < prefix.length) {
+    const skipped = skipTemplateSpan(prefix, j);
+    if (skipped !== null) {
+      j = skipped;
+      continue;
+    }
+    if (prefix.startsWith("://", j)) {
+      schemeSep = j;
+      break;
+    }
+    if (prefix[j] === "/") {
+      firstSlash = j;
+      break;
+    }
+    j += 1;
+  }
+
+  if (schemeSep !== null) {
+    let k = schemeSep + 3;
+    while (k < prefix.length) {
+      const skipped = skipTemplateSpan(prefix, k);
+      if (skipped !== null) {
+        k = skipped;
+        continue;
+      }
+      if (prefix[k] === "/") {
+        return { start: k, end: pathEnd };
+      }
+      k += 1;
+    }
+    return null;
+  }
+  return firstSlash !== null ? { start: firstSlash, end: pathEnd } : null;
+}
+
+function splitPathSegmentsOutsideTemplates(path: string): string[] {
+  const segments: string[] = [];
+  let segStart = 0;
+  let i = 0;
+  while (i < path.length) {
+    const skipped = skipTemplateSpan(path, i);
+    if (skipped !== null) {
+      i = skipped;
+      continue;
+    }
+    if (path[i] === "/") {
+      segments.push(path.slice(segStart, i));
+      segStart = i + 1;
+    }
+    i += 1;
+  }
+  segments.push(path.slice(segStart));
+  return segments;
+}
+
+const VALID_PATH_PARAM_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+/**
+ * Extract `:name` path parameter names from the path portion of `url`,
+ * preserving first-appearance order and deduplicating repeats.
+ *
+ * Strictly excludes schemes (`https://`), ports (`:8080`), userinfo
+ * (`user:pass@`), query strings (`?a=:b`), fragments (`#c:d`), colon suffixes
+ * (`/v1/items:batchGet`) and anything inside `{{...}}` templates.
+ */
+export function extractPathParamNames(url: string): string[] {
+  const range = findPathRange(url);
+  if (!range) return [];
+  const path = url.slice(range.start, range.end);
+  const names: string[] = [];
+  const seen = new Set<string>();
+  for (const segment of splitPathSegmentsOutsideTemplates(path)) {
+    if (segment.startsWith(":")) {
+      const name = segment.slice(1);
+      if (VALID_PATH_PARAM_NAME.test(name) && !seen.has(name)) {
+        seen.add(name);
+        names.push(name);
+      }
+    }
+  }
+  return names;
+}
+
+/**
+ * Synchronize `path_params` entries with the `:param` placeholders currently
+ * present in `url`. Preserves existing values, enabled flags, and secret flags
+ * for matching keys while removing stale keys and appending new keys in URL order.
+ */
+export function syncPathParamsWithUrl(
+  url: string,
+  existing: Param[] | undefined,
+): Param[] {
+  const names = extractPathParamNames(url);
+  if (names.length === 0) return [];
+  const existingMap = new Map<string, Param>();
+  for (const param of existing ?? []) {
+    if (param.key && !existingMap.has(param.key)) {
+      existingMap.set(param.key, param);
+    }
+  }
+  return names.map((name) => {
+    const found = existingMap.get(name);
+    if (found) {
+      return found;
+    }
+    return {
+      key: name,
+      value: "",
+      enabled: true,
+      secret: false,
+    };
+  });
+}

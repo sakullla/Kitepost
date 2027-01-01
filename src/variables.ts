@@ -5,6 +5,149 @@ const MAX_RESOLVE_DEPTH = 32;
 
 export type VariableSourceKind = "environment" | "folder" | "collection";
 
+export type VariableTokenStatus = "resolved" | "secret" | "missing" | "dynamic";
+
+export interface DynamicVariableInfo {
+  key: string;
+  label: string;
+  description: string;
+  example: string;
+}
+
+export const BUILTIN_DYNAMIC_VARIABLES: readonly DynamicVariableInfo[] = [
+  {
+    key: "$uuid",
+    label: "UUID v4",
+    description: "发送时动态生成随机 UUID v4",
+    example: "550e8400-e29b-41d4-a716-446655440000",
+  },
+  {
+    key: "$guid",
+    label: "GUID",
+    description: "发送时动态生成随机 UUID v4（$uuid 别名）",
+    example: "550e8400-e29b-41d4-a716-446655440000",
+  },
+  {
+    key: "$timestamp",
+    label: "Unix 秒级时间戳",
+    description: "发送时动态生成当前 Unix 时间戳（秒）",
+    example: "1735689600",
+  },
+  {
+    key: "$timestampMs",
+    label: "Unix 毫秒时间戳",
+    description: "发送时动态生成当前 Unix 时间戳（毫秒）",
+    example: "1735689600123",
+  },
+  {
+    key: "$isoTimestamp",
+    label: "ISO 8601 UTC 时间",
+    description: "发送时动态生成 RFC 3339 UTC 时间",
+    example: "2027-01-01T00:00:00.000Z",
+  },
+  {
+    key: "$randomInt",
+    label: "随机整数",
+    description: "发送时动态生成 0–1000 随机整数",
+    example: "427",
+  },
+  {
+    key: "$randomString",
+    label: "随机字符串",
+    description: "发送时动态生成 16 位字母数字串",
+    example: "aB9xK2mP7qR4tW1z",
+  },
+  {
+    key: "$randomEmail",
+    label: "随机邮箱",
+    description: "发送时动态生成随机测试邮箱",
+    example: "user_a8f2k9m1@example.com",
+  },
+  {
+    key: "$randomBoolean",
+    label: "随机布尔值",
+    description: "发送时动态生成 true 或 false",
+    example: "true",
+  },
+];
+
+const DYNAMIC_VAR_MAP = new Map<string, DynamicVariableInfo>(
+  BUILTIN_DYNAMIC_VARIABLES.map((item) => [item.key, item]),
+);
+
+export function getDynamicVariableInfo(name: string): DynamicVariableInfo | undefined {
+  return DYNAMIC_VAR_MAP.get(name);
+}
+
+export function isBuiltinDynamicVariable(name: string): boolean {
+  return DYNAMIC_VAR_MAP.has(name);
+}
+
+export function filterDynamicVariables(query: string): DynamicVariableInfo[] {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return [...BUILTIN_DYNAMIC_VARIABLES];
+  const matches = BUILTIN_DYNAMIC_VARIABLES.filter(
+    (item) =>
+      item.key.toLowerCase().includes(needle) ||
+      item.label.toLowerCase().includes(needle) ||
+      item.description.toLowerCase().includes(needle),
+  );
+  matches.sort((a, b) => {
+    const aKey = a.key.toLowerCase();
+    const bKey = b.key.toLowerCase();
+    const aPrefix = aKey.startsWith(needle) || aKey.slice(1).startsWith(needle) ? 0 : 1;
+    const bPrefix = bKey.startsWith(needle) || bKey.slice(1).startsWith(needle) ? 0 : 1;
+    if (aPrefix !== bPrefix) return aPrefix - bPrefix;
+    return a.key.localeCompare(b.key);
+  });
+  return matches;
+}
+
+export interface ClassifiedVariableToken {
+  name: string;
+  status: VariableTokenStatus;
+  secret: boolean;
+  resolved?: ResolvedVariable;
+  dynamic?: DynamicVariableInfo;
+}
+
+/**
+ * Classify a `{{name}}` token using exact `kitepost-core::template` precedence:
+ * 1. User-defined variable in scope (shadows built-in dynamic variables)
+ * 2. Built-in dynamic variable (`$uuid`, `$timestamp`, etc.)
+ * 3. Missing variable (including unknown `$foo` variables)
+ */
+export function classifyVariableToken(
+  name: string,
+  scope?: Map<string, ResolvedVariable>,
+  fieldSecret = false,
+): ClassifiedVariableToken {
+  const resolved = scope?.get(name);
+  if (resolved) {
+    const secret = fieldSecret || resolved.secret;
+    return {
+      name,
+      status: secret ? "secret" : "resolved",
+      secret,
+      resolved,
+    };
+  }
+  const dynamic = getDynamicVariableInfo(name);
+  if (dynamic) {
+    return {
+      name,
+      status: "dynamic",
+      secret: fieldSecret,
+      dynamic,
+    };
+  }
+  return {
+    name,
+    status: "missing",
+    secret: false,
+  };
+}
+
 export interface ResolvedVariable {
   key: string;
   rawValue: string;

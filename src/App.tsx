@@ -36,6 +36,7 @@ import {
   findRequestContext,
   findRequestInCollection,
   itemToFolder,
+  itemToRequest,
   newId,
   normalizeError,
 } from "./lib";
@@ -1668,6 +1669,52 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
     [backend, reloadWorkspace, runAction],
   );
 
+  const openSaveRequestModalForTab = useCallback((tabId: string) => {
+    const current = workbenchRef.current.tabs.find((item) => item.id === tabId);
+    if (!current || current.kind !== "request" || current.curlBlocked) return;
+    setSaveModal({
+      title: "保存请求到集合",
+      draft: clone(current.draft),
+      sourceTabId: current.id,
+    });
+  }, []);
+
+  const requestRevertRequestTab = useCallback(
+    (tabId: string) => {
+      const current = workbenchRef.current.tabs.find((item) => item.id === tabId);
+      if (!current || current.kind !== "request" || !current.collectionId || !current.dirty) {
+        return;
+      }
+      const collection = collections.find((c) => c.id === current.collectionId);
+      const saved = collection ? findRequestInCollection(collection, current.draft.id) : null;
+      if (!saved) return;
+      const savedRequest = clone(itemToRequest(saved));
+      const title = current.draft.name.trim() || savedRequest.name || "未命名请求";
+      setConfirmation({
+        title: `还原「${title}」的未保存修改？`,
+        message: "将丢弃当前草稿的所有未保存更改，恢复为上次已保存的状态。",
+        action: "确认还原",
+        proceed: () => {
+          setWorkbench((state) =>
+            updateTab(state, tabId, (latest) =>
+              latest.kind === "request"
+                ? {
+                    ...latest,
+                    draft: savedRequest,
+                    dirty: false,
+                    curlWarnings: [],
+                    curlBlocked: false,
+                  }
+                : latest,
+            ),
+          );
+          pushToast("info", `已还原请求「${savedRequest.name}」到上次保存状态`);
+        },
+      });
+    },
+    [collections, pushToast],
+  );
+
   // ---------------------------------------------------------------------
   // Derived view data
   // ---------------------------------------------------------------------
@@ -1688,7 +1735,12 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
         environments,
         activeEnvironmentId,
       });
-      return { effective, inheritLabel: "上级配置", variableScope };
+      return {
+        effective,
+        inheritLabel: "上级配置",
+        variableScope,
+        breadcrumbSegments: [] as string[],
+      };
     }
     const context = findRequestContext(collection, activeTab.draft.id);
     const folders = context?.folders ?? [];
@@ -1699,7 +1751,8 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
       collection,
       folders,
     });
-    return { effective, inheritLabel: "上级配置", variableScope };
+    const breadcrumbSegments = [collection.name, ...folders.map((folder) => folder.name)];
+    return { effective, inheritLabel: "上级配置", variableScope, breadcrumbSegments };
   }, [activeEnvironmentId, activeTab, collections, environments]);
 
   const containerAuthContext = useMemo(() => {
@@ -1797,25 +1850,14 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
       if (current.collectionId) {
         void saveRequestTab(current.id);
       } else {
-        const selectedTarget =
-          document.querySelector<HTMLSelectElement>('select[aria-label="保存到集合"]')?.value ||
-          collections[0]?.id;
-        if (selectedTarget) {
-          void saveRequestTabAs(current.id, selectedTarget);
-        } else {
-          setSaveModal({
-            title: "保存请求到集合",
-            draft: clone(current.draft),
-            sourceTabId: current.id,
-          });
-        }
+        openSaveRequestModalForTab(current.id);
       }
     } else if (current.kind === "container") {
       void saveContainerTab(current.id);
     } else if (current.kind === "environment") {
       void saveEnvironmentTab(current.id);
     }
-  }, [collections, saveContainerTab, saveEnvironmentTab, saveRequestTab, saveRequestTabAs]);
+  }, [openSaveRequestModalForTab, saveContainerTab, saveEnvironmentTab, saveRequestTab]);
 
   const handleShortcutFocusUrl = useCallback(() => {
     const input = document.querySelector<HTMLInputElement>(".request-editor .url-input");
@@ -2064,6 +2106,7 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
                         key={activeRequestTab.id}
                         draft={activeRequestTab.draft}
                         collectionId={activeRequestTab.collectionId}
+                        breadcrumbSegments={requestEditorContext.breadcrumbSegments}
                         draftKind={activeRequestTab.source}
                         dirty={activeRequestTab.dirty}
                         collections={collections}
@@ -2087,7 +2130,9 @@ export default function App({ backend = tauriBackend }: { backend?: Backend }) {
                         onSend={() => void sendTab(activeRequestTab.id)}
                         onCancel={() => void cancelTab(activeRequestTab.id)}
                         onSave={() => void saveRequestTab(activeRequestTab.id)}
+                        onOpenSaveModal={() => openSaveRequestModalForTab(activeRequestTab.id)}
                         onSaveAs={(target) => void saveRequestTabAs(activeRequestTab.id, target)}
+                        onRevert={() => requestRevertRequestTab(activeRequestTab.id)}
                         onAckCurlWarnings={() => ackCurlWarnings(activeRequestTab.id)}
                         onExportCurl={() => setShowCurlExport(true)}
                       />

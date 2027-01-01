@@ -23,6 +23,12 @@ function enter(label: string, value: string) {
   fireEvent.change(screen.getByLabelText(label), { target: { value } });
 }
 
+function chooseOption(comboboxLabel: string, optionLabel: string | RegExp) {
+  fireEvent.click(screen.getByRole("combobox", { name: comboboxLabel }));
+  const listbox = screen.getByRole("listbox", { name: comboboxLabel });
+  fireEvent.click(within(listbox).getByRole("option", { name: optionLabel }));
+}
+
 function enterCode(label: string, value: string) {
   const el = screen.getByLabelText(label);
   const view = EditorView.findFromDOM(el);
@@ -67,14 +73,16 @@ describe("日常调试", () => {
     fireEvent.click(screen.getByRole("button", { name: /新建临时请求/ }));
     enter("请求名称", "健康检查");
     enter("请求 URL", "http://127.0.0.1/ping");
-    click("添加参数");
     enter("参数名 1", "version");
     fireEvent.keyDown(window, { key: "w", metaKey: true });
     expect(screen.getByRole("dialog")).toHaveTextContent("健康检查");
     click("取消");
     expect(screen.getByLabelText("参数名 1")).toHaveValue("version");
     fireEvent.keyDown(window, { key: "s", metaKey: true });
+    const saveDialog = await screen.findByRole("dialog", { name: "保存请求到集合" });
+    // Pressing Cmd+S again while save modal is open does not duplicate creation.
     fireEvent.keyDown(window, { key: "s", metaKey: true });
+    fireEvent.click(within(saveDialog).getByRole("button", { name: "确认保存" }));
     await screen.findByRole("button", { name: "保存请求" });
     expect(backend.callsFor("createRequest")).toHaveLength(1);
     expect(backend.callsFor("saveRequest")).toHaveLength(0);
@@ -155,7 +163,7 @@ describe("日常调试", () => {
     await open(backend);
     fireEvent.keyDown(window, { key: "n", ctrlKey: true });
     fireEvent.click(screen.getByRole("tab", { name: "请求体" }));
-    enter("请求体类型", "raw");
+    chooseOption("请求体类型", /原始文本/);
     const raw = String.raw`{"id":9007199254740993,"id":1.00,"text":"a, \"b\" {{key}}","children":[{},[]]}`;
     enterCode("请求体内容", raw);
     click("格式化 JSON");
@@ -175,9 +183,9 @@ describe("日常调试", () => {
     await open(backend);
     fireEvent.keyDown(window, { key: "n", ctrlKey: true });
     enter("请求 URL", "http://127.0.0.1/upload");
-    enter("请求方法", "POST");
+    chooseOption("请求方法", "POST");
     fireEvent.click(screen.getByRole("tab", { name: "请求体" }));
-    enter("请求体类型", "multipart");
+    chooseOption("请求体类型", /multipart/);
     click("添加文件");
     enter("表单部分名称 1", "file");
     click("选择文件 1");

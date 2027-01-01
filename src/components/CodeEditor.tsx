@@ -41,12 +41,10 @@ import {
   highlightActiveLine,
   highlightActiveLineGutter,
   highlightSpecialChars,
-  hoverTooltip,
   keymap,
   lineNumbers,
   placeholder as cmPlaceholder,
   type DecorationSet,
-  type Tooltip,
   type ViewUpdate,
 } from "@codemirror/view";
 import { tags } from "@lezer/highlight";
@@ -54,11 +52,14 @@ import {
   forwardRef,
   useEffect,
   useImperativeHandle,
+  useMemo,
   useRef,
   useState,
 } from "react";
 
 import {
+  classifyVariableToken,
+  filterDynamicVariables,
   filterScopeVariables,
   findCompletionTrigger,
   getSafePreviewValue,
@@ -66,7 +67,11 @@ import {
   sourceKindShortLabel,
   type ResolvedVariable,
 } from "../variables";
-import { VariableChips } from "./VariableInput";
+import {
+  VariablePreviewPopover,
+  claimActiveVariablePopover,
+  releaseActiveVariablePopover,
+} from "./VariableInput";
 
 const EDITOR_DEFAULT_KEYMAP = defaultKeymap.filter(
   (binding) => binding.key !== "Mod-Enter" && binding.mac !== "Mod-Enter",
@@ -388,7 +393,12 @@ const kitepostHighlightStyle = HighlightStyle.define([
   { tag: [tags.meta], color: "var(--cm-syntax-comment)" },
 ]);
 
-function createThemeExtension(isDark: boolean, minHeight: number, maxHeight?: number): Extension {
+function createThemeExtension(
+  isDark: boolean,
+  minHeight: number,
+  maxHeight?: number,
+  fillHeight = false,
+): Extension {
   return EditorView.theme(
     {
       "&": {
@@ -399,6 +409,15 @@ function createThemeExtension(isDark: boolean, minHeight: number, maxHeight?: nu
         fontFamily: "var(--mono-font)",
         fontSize: "12.5px",
         lineHeight: "1.55",
+        ...(fillHeight
+          ? {
+              height: "100%",
+              flex: "1 1 0",
+              minHeight: `${minHeight}px`,
+              display: "flex",
+              flexDirection: "column",
+            }
+          : {}),
       },
       "&.cm-focused": {
         outline: "none",
@@ -406,8 +425,9 @@ function createThemeExtension(isDark: boolean, minHeight: number, maxHeight?: nu
         boxShadow: "0 0 0 2px var(--focus-ring)",
       },
       ".cm-scroller": {
-        minHeight: `${minHeight}px`,
-        maxHeight: maxHeight ? `${maxHeight}px` : "420px",
+        minHeight: fillHeight ? "0" : `${minHeight}px`,
+        maxHeight: fillHeight ? "none" : maxHeight ? `${maxHeight}px` : "420px",
+        ...(fillHeight ? { flex: "1 1 0" } : {}),
         overflow: "auto",
         fontFamily: "var(--mono-font)",
       },
@@ -488,6 +508,12 @@ function createThemeExtension(isDark: boolean, minHeight: number, maxHeight?: nu
         borderRadius: "3px",
         padding: "0 2px",
       },
+      ".cm-var-dynamic": {
+        backgroundColor: "var(--var-dynamic-bg)",
+        color: "var(--var-dynamic-fg)",
+        borderRadius: "3px",
+        padding: "0 2px",
+      },
       ".cm-var-missing": {
         backgroundColor: "var(--var-missing-bg)",
         color: "var(--var-missing-fg)",
@@ -514,20 +540,25 @@ function createVariableHighlighter(
       const tokens = parseTemplateTokens(slice);
       for (const token of tokens) {
         if (token.type !== "variable" || !token.name) continue;
-        const resolved = scope.get(token.name);
-        const cls = !resolved
-          ? "cm-var-missing"
-          : resolved.secret
-            ? "cm-var-secret"
-            : "cm-var-resolved";
+        const classified = classifyVariableToken(token.name, scope);
+        const cls =
+          classified.status === "missing"
+            ? "cm-var-missing"
+            : classified.status === "secret"
+              ? "cm-var-secret"
+              : classified.status === "dynamic"
+                ? "cm-var-dynamic"
+                : "cm-var-resolved";
         builder.add(
           from + token.start,
           from + token.end,
           Decoration.mark({
             class: cls,
             attributes: {
+              "data-testid": `var-token-${token.name}`,
               "data-var-name": token.name,
-              "data-var-status": !resolved ? "missing" : resolved.secret ? "secret" : "resolved",
+              "data-var-status": classified.status,
+              "data-var-secret": classified.secret ? "true" : "false",
             },
           }),
         );
@@ -558,117 +589,6 @@ function createVariableHighlighter(
   );
 }
 
-function createVariableHoverTooltip(
-  scopeRef: React.MutableRefObject<Map<string, ResolvedVariable> | undefined>,
-  actionsRef: React.MutableRefObject<{
-    onAddMissingVariable?: (name: string, target: "environment" | "collection") => void;
-    canAddToEnvironment: boolean;
-    canAddToCollection: boolean;
-  }>,
-): Extension {
-  return hoverTooltip((view, pos): Tooltip | null => {
-    const scope = scopeRef.current;
-    if (!scope) return null;
-
-    const line = view.state.doc.lineAt(pos);
-    const offset = pos - line.from;
-    const tokens = parseTemplateTokens(line.text);
-    const hit = tokens.find(
-      (token) =>
-        token.type === "variable" &&
-        token.name &&
-        offset >= token.start &&
-        offset <= token.end,
-    );
-    if (!hit || !hit.name) return null;
-
-    const varName = hit.name;
-    const resolved = scope.get(varName);
-    const preview = resolved ? getSafePreviewValue(resolved) : null;
-
-    return {
-      pos: line.from + hit.start,
-      end: line.from + hit.end,
-      above: true,
-      create() {
-        const dom = document.createElement("div");
-        dom.className = "cm-var-tooltip";
-        dom.setAttribute("role", "tooltip");
-        dom.setAttribute("data-testid", "cm-variable-hover-tooltip");
-
-        const head = document.createElement("div");
-        head.className = "var-popover-head";
-        const nameCode = document.createElement("code");
-        nameCode.textContent = `{{${varName}}}`;
-        head.appendChild(nameCode);
-
-        const badge = document.createElement("span");
-        if (!resolved) {
-          badge.className = "var-popover-badge missing";
-          badge.textContent = "未定义";
-        } else {
-          badge.className = "var-popover-badge source";
-          badge.textContent = resolved.sourceLabel;
-        }
-        head.appendChild(badge);
-        dom.appendChild(head);
-
-        const body = document.createElement("div");
-        body.className = "var-popover-body";
-
-        if (!resolved) {
-          const note = document.createElement("p");
-          note.className = "var-popover-note";
-          note.textContent = "当前作用域未定义此变量。";
-          body.appendChild(note);
-
-          const { onAddMissingVariable, canAddToEnvironment, canAddToCollection } =
-            actionsRef.current;
-          if (onAddMissingVariable && (canAddToEnvironment || canAddToCollection)) {
-            const actions = document.createElement("div");
-            actions.className = "var-popover-actions";
-            if (canAddToEnvironment) {
-              const btn = document.createElement("button");
-              btn.type = "button";
-              btn.className = "primary-button small";
-              btn.textContent = "去环境添加";
-              btn.addEventListener("click", () => {
-                actionsRef.current.onAddMissingVariable?.(varName, "environment");
-              });
-              actions.appendChild(btn);
-            }
-            if (canAddToCollection) {
-              const btn = document.createElement("button");
-              btn.type = "button";
-              btn.className = "secondary-button small";
-              btn.textContent = "去集合添加";
-              btn.addEventListener("click", () => {
-                actionsRef.current.onAddMissingVariable?.(varName, "collection");
-              });
-              actions.appendChild(btn);
-            }
-            body.appendChild(actions);
-          }
-        } else if (preview) {
-          if (preview.redacted) {
-            const secretPill = document.createElement("span");
-            secretPill.className = "var-secret-pill";
-            secretPill.textContent = "敏感值已脱敏";
-            body.appendChild(secretPill);
-          }
-          const valueCode = document.createElement("code");
-          valueCode.className = "var-popover-value";
-          valueCode.textContent = preview.text;
-          body.appendChild(valueCode);
-        }
-
-        dom.appendChild(body);
-        return { dom };
-      },
-    };
-  });
-}
-
 function readIsDarkTheme(): boolean {
   if (typeof document === "undefined") return false;
   return document.documentElement.dataset.theme === "dark";
@@ -691,6 +611,7 @@ export interface CodeEditorProps {
   lineWrap?: boolean;
   minHeight?: number;
   maxHeight?: number;
+  fillHeight?: boolean;
   className?: string;
   variableScope?: Map<string, ResolvedVariable>;
   onAddMissingVariable?: (name: string, target: "environment" | "collection") => void;
@@ -712,6 +633,7 @@ export const CodeEditor = forwardRef<CodeEditorHandle, CodeEditorProps>(function
     lineWrap = true,
     minHeight = 140,
     maxHeight,
+    fillHeight = false,
     className,
     variableScope,
     onAddMissingVariable,
@@ -723,8 +645,10 @@ export const CodeEditor = forwardRef<CodeEditorHandle, CodeEditorProps>(function
   },
   ref,
 ) {
+  const wrapperRef = useRef<HTMLDivElement>(null);
   const hostRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<EditorView | null>(null);
+  const closePopoverTimerRef = useRef<number | null>(null);
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
   const onFocusRef = useRef(onFocus);
@@ -733,19 +657,48 @@ export const CodeEditor = forwardRef<CodeEditorHandle, CodeEditorProps>(function
   onBlurRef.current = onBlur;
   const scopeRef = useRef(variableScope);
   scopeRef.current = variableScope;
-  const varActionsRef = useRef({
-    onAddMissingVariable,
-    canAddToEnvironment,
-    canAddToCollection,
-  });
-  varActionsRef.current = {
-    onAddMissingVariable,
-    canAddToEnvironment,
-    canAddToCollection,
-  };
   const syncingExternalRef = useRef(false);
 
   const [isDark, setIsDark] = useState<boolean>(readIsDarkTheme);
+  const [activeVarName, setActiveVarName] = useState<string | null>(null);
+
+  const clearCloseTimer = () => {
+    if (closePopoverTimerRef.current !== null) {
+      window.clearTimeout(closePopoverTimerRef.current);
+      closePopoverTimerRef.current = null;
+    }
+  };
+
+  const scheduleClosePopover = () => {
+    clearCloseTimer();
+    closePopoverTimerRef.current = window.setTimeout(() => {
+      setActiveVarName(null);
+      closePopoverTimerRef.current = null;
+    }, 140);
+  };
+
+  const closeOwnPopoverRef = useRef<() => void>(() => undefined);
+  closeOwnPopoverRef.current = () => {
+    clearCloseTimer();
+    setActiveVarName(null);
+  };
+  const stableDismissRef = useRef<() => void>(() => {
+    closeOwnPopoverRef.current();
+  });
+
+  useEffect(() => {
+    const dismiss = stableDismissRef.current;
+    if (activeVarName) {
+      claimActiveVariablePopover(dismiss);
+    } else {
+      releaseActiveVariablePopover(dismiss);
+    }
+    return () => releaseActiveVariablePopover(dismiss);
+  }, [activeVarName]);
+
+  useEffect(() => {
+    return () => clearCloseTimer();
+  }, []);
 
   const compartmentsRef = useRef<{
     language: Compartment;
@@ -787,26 +740,44 @@ export const CodeEditor = forwardRef<CodeEditorHandle, CodeEditorProps>(function
     if (isReadOnly) return [];
     const completionSource = (context: CompletionContext): CompletionResult | null => {
       const scope = scopeRef.current;
-      if (!scope || scope.size === 0) return null;
+      if (!scope) return null;
       const line = context.state.doc.lineAt(context.pos);
       const offsetInLine = context.pos - line.from;
       const trigger = findCompletionTrigger(line.text, offsetInLine);
       if (!trigger) return null;
-      const matches = filterScopeVariables(scope, trigger.query);
-      if (matches.length === 0) return null;
+
+      const scopeMatches = filterScopeVariables(scope, trigger.query);
+      const scopeKeys = new Set(scopeMatches.map((entry) => entry.key));
+      const dynamicMatches = filterDynamicVariables(trigger.query).filter(
+        (entry) => !scopeKeys.has(entry.key),
+      );
+
+      if (scopeMatches.length === 0 && dynamicMatches.length === 0) return null;
+
       return {
         from: line.from + trigger.start,
         to: line.from + trigger.end,
-        options: matches.map((entry) => {
-          const preview = getSafePreviewValue(entry);
-          return {
+        options: [
+          ...scopeMatches.map((entry) => {
+            const preview = getSafePreviewValue(entry);
+            return {
+              label: `{{${entry.key}}}`,
+              displayLabel: entry.key,
+              section: "当前作用域变量",
+              detail: `${sourceKindShortLabel(entry.sourceKind)}${preview.redacted ? " · 敏感" : ""}`,
+              info: preview.redacted ? `${preview.text}（敏感变量）` : preview.text,
+              apply: `{{${entry.key}}}`,
+            };
+          }),
+          ...dynamicMatches.map((entry) => ({
             label: `{{${entry.key}}}`,
             displayLabel: entry.key,
-            detail: `${sourceKindShortLabel(entry.sourceKind)}${preview.redacted ? " · 敏感" : ""}`,
-            info: preview.redacted ? `${preview.text}（敏感变量）` : preview.text,
+            section: "内置动态变量",
+            detail: `动态 · ${entry.label}`,
+            info: entry.description,
             apply: `{{${entry.key}}}`,
-          };
-        }),
+          })),
+        ],
       };
     };
     return autocompletion({
@@ -837,7 +808,6 @@ export const CodeEditor = forwardRef<CodeEditorHandle, CodeEditorProps>(function
       search({ top: true }),
       syntaxHighlighting(kitepostHighlightStyle),
       createVariableHighlighter(scopeRef),
-      createVariableHoverTooltip(scopeRef, varActionsRef),
       // Filter Mod-Enter out of defaultKeymap so global Ctrl/⌘+Enter send shortcut is never swallowed.
       keymap.of([
         ...closeBracketsKeymap,
@@ -848,7 +818,7 @@ export const CodeEditor = forwardRef<CodeEditorHandle, CodeEditorProps>(function
         ...completionKeymap,
       ]),
       comps.language.of(resolveLanguageExtension(language)),
-      comps.theme.of(createThemeExtension(isDark, minHeight, maxHeight)),
+      comps.theme.of(createThemeExtension(isDark, minHeight, maxHeight, fillHeight)),
       comps.readOnly.of([
         EditorState.readOnly.of(readOnly),
         EditorView.editable.of(!readOnly),
@@ -867,6 +837,25 @@ export const CodeEditor = forwardRef<CodeEditorHandle, CodeEditorProps>(function
       EditorView.updateListener.of((update) => {
         if (update.docChanged && !syncingExternalRef.current) {
           onChangeRef.current?.(update.state.doc.toString());
+        }
+        if (update.selectionSet && scopeRef.current && update.view.hasFocus) {
+          const pos = update.state.selection.main.head;
+          const line = update.state.doc.lineAt(pos);
+          const offset = pos - line.from;
+          const tokens = parseTemplateTokens(line.text);
+          const hit = tokens.find(
+            (token) =>
+              token.type === "variable" &&
+              token.name &&
+              offset >= token.start &&
+              offset <= token.end,
+          );
+          if (hit?.name) {
+            clearCloseTimer();
+            setActiveVarName(hit.name);
+          } else {
+            setActiveVarName(null);
+          }
         }
         if (update.focusChanged) {
           if (update.view.hasFocus) onFocusRef.current?.();
@@ -921,9 +910,11 @@ export const CodeEditor = forwardRef<CodeEditorHandle, CodeEditorProps>(function
     const comps = compartmentsRef.current;
     if (!view || !comps) return;
     view.dispatch({
-      effects: comps.theme.reconfigure(createThemeExtension(isDark, minHeight, maxHeight)),
+      effects: comps.theme.reconfigure(
+        createThemeExtension(isDark, minHeight, maxHeight, fillHeight),
+      ),
     });
-  }, [isDark, minHeight, maxHeight]);
+  }, [fillHeight, isDark, maxHeight, minHeight]);
 
   useEffect(() => {
     const view = viewRef.current;
@@ -1008,21 +999,50 @@ export const CodeEditor = forwardRef<CodeEditorHandle, CodeEditorProps>(function
     [readOnly],
   );
 
+  const activeClassified = useMemo(() => {
+    if (!activeVarName || !variableScope) return null;
+    return classifyVariableToken(activeVarName, variableScope);
+  }, [activeVarName, variableScope]);
+
   return (
     <div
-      className={`code-editor-wrapper${readOnly ? " readonly" : ""}${className ? ` ${className}` : ""}`}
+      ref={wrapperRef}
+      className={`code-editor-wrapper${fillHeight ? " fill-height" : ""}${readOnly ? " readonly" : ""}${
+        className ? ` ${className}` : ""
+      }`}
       data-language={language}
       data-theme={isDark ? "dark" : "light"}
+      data-fill-height={fillHeight ? "true" : "false"}
       data-testid={dataTestId}
+      onMouseOver={(event) => {
+        if (!variableScope) return;
+        const tokenEl = (event.target as HTMLElement | null)?.closest?.<HTMLElement>("[data-var-name]");
+        if (tokenEl?.dataset.varName) {
+          clearCloseTimer();
+          setActiveVarName(tokenEl.dataset.varName);
+        }
+      }}
+      onMouseLeave={() => {
+        if (activeVarName) {
+          scheduleClosePopover();
+        }
+      }}
+      onKeyDown={(event) => {
+        if (event.key === "Escape" && activeVarName) {
+          setActiveVarName(null);
+        }
+      }}
     >
       <div ref={hostRef} className="code-editor-host" />
-      {variableScope && (
-        <VariableChips
-          value={value}
-          variableScope={variableScope}
+      {activeClassified && (
+        <VariablePreviewPopover
+          classified={activeClassified}
           onAddMissingVariable={readOnly ? undefined : onAddMissingVariable}
           canAddToEnvironment={canAddToEnvironment}
           canAddToCollection={canAddToCollection}
+          onClose={() => setActiveVarName(null)}
+          onMouseEnter={clearCloseTimer}
+          onMouseLeave={scheduleClosePopover}
         />
       )}
     </div>

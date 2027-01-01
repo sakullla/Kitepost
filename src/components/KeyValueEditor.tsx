@@ -1,4 +1,14 @@
 import { useEffect, useId, useRef, useState } from "react";
+import {
+  ArrowDown,
+  ArrowUp,
+  Eye,
+  EyeOff,
+  FileCode2,
+  GripVertical,
+  Lock,
+  Trash2,
+} from "lucide-react";
 
 import { maskValue } from "../lib";
 import type { Param, Variable } from "../types";
@@ -60,6 +70,10 @@ export interface KeyValueRow {
   value: string;
   enabled: boolean;
   secret: boolean;
+}
+
+function isBlankRow(row: KeyValueRow): boolean {
+  return row.key === "" && row.value === "" && row.enabled && !row.secret;
 }
 
 export function serializeBulkText(
@@ -154,7 +168,6 @@ interface BaseKvEditorProps<T extends KeyValueRow> {
   valueHeader: string;
   keyPlaceholder: string;
   valuePlaceholder: string;
-  addLabel: string;
   emptyText: string;
   bulkSeparator: ":" | "=";
   suggestHeaders?: boolean;
@@ -165,6 +178,12 @@ interface BaseKvEditorProps<T extends KeyValueRow> {
   filterQuery?: string;
   allowBulkEdit?: boolean;
   allowReorder?: boolean;
+  allowGhostRow?: boolean;
+  allowDelete?: boolean;
+  keyReadOnly?: boolean;
+  keyPrefix?: string;
+  showEnableToggle?: boolean;
+  highlightEmptyValue?: boolean;
 }
 
 function BaseKeyValueEditor<T extends KeyValueRow>({
@@ -175,7 +194,6 @@ function BaseKeyValueEditor<T extends KeyValueRow>({
   valueHeader,
   keyPlaceholder,
   valuePlaceholder,
-  addLabel,
   emptyText,
   bulkSeparator,
   suggestHeaders = false,
@@ -186,10 +204,17 @@ function BaseKeyValueEditor<T extends KeyValueRow>({
   filterQuery = "",
   allowBulkEdit = true,
   allowReorder = true,
+  allowGhostRow = true,
+  allowDelete = true,
+  keyReadOnly = false,
+  keyPrefix,
+  showEnableToggle = true,
+  highlightEmptyValue = false,
 }: BaseKvEditorProps<T>) {
   const idPrefix = useId();
   const nextRowIdRef = useRef(1);
   const rowIdsRef = useRef<string[]>([]);
+  const ghostRowIdRef = useRef<string>(`row-ghost-${nextRowIdRef.current++}`);
   const localMutationRef = useRef(false);
 
   // Keep stable internal row IDs aligned with `items` length so reveal state
@@ -239,6 +264,22 @@ function BaseKeyValueEditor<T extends KeyValueRow>({
     commitChange(items.map((item, i) => (i === index ? ({ ...item, ...patch } as T) : item)));
   };
 
+  const updateGhostRow = (patch: Partial<KeyValueRow>) => {
+    const nextRow: KeyValueRow = {
+      key: patch.key ?? "",
+      value: patch.value ?? "",
+      enabled: patch.enabled ?? true,
+      secret: patch.secret ?? false,
+    };
+    if (isBlankRow(nextRow)) return;
+    // Promote the ghost row's React key to the newly created row so the active
+    // <input> DOM node keeps focus and caret position without interruption.
+    const promotedId = ghostRowIdRef.current;
+    ghostRowIdRef.current = `row-ghost-${nextRowIdRef.current++}`;
+    rowIdsRef.current = [...rowIds, promotedId];
+    commitChange([...items, nextRow as T]);
+  };
+
   const toggleRevealed = (index: number) => {
     const rowId = rowIds[index];
     if (!rowId) return;
@@ -285,14 +326,6 @@ function BaseKeyValueEditor<T extends KeyValueRow>({
     commitChange(nextItems);
   };
 
-  const addRow = () => {
-    rowIdsRef.current = [...rowIds, `row-${nextRowIdRef.current++}`];
-    commitChange([
-      ...items,
-      { key: "", value: "", enabled: true, secret: false } as T,
-    ]);
-  };
-
   const enterBulkMode = () => {
     const revealedIndices = new Set<number>();
     items.forEach((_, idx) => {
@@ -325,6 +358,11 @@ function BaseKeyValueEditor<T extends KeyValueRow>({
       }
       return false;
     });
+
+  const hasTrailingEmptyRow = items.length > 0 && isBlankRow(items[items.length - 1]);
+  const showGhostRow = allowGhostRow && !needle && !hasTrailingEmptyRow;
+  const ghostIndex = items.length;
+  const hasActionsCol = allowReorder || allowDelete;
 
   const headerNameListId = `${idPrefix}-header-names`;
 
@@ -361,10 +399,11 @@ function BaseKeyValueEditor<T extends KeyValueRow>({
           ) : (
             <button
               type="button"
-              className="secondary-button small"
+              className="kv-bulk-trigger"
               aria-label={`批量编辑${kindLabel}`}
               onClick={enterBulkMode}
             >
+              <FileCode2 size={13} strokeWidth={1.8} aria-hidden="true" />
               批量编辑
             </button>
           )}
@@ -393,37 +432,39 @@ function BaseKeyValueEditor<T extends KeyValueRow>({
         </div>
       ) : (
         <>
-          {items.length === 0 && <p className="muted">{emptyText}</p>}
+          {!allowGhostRow && items.length === 0 && <p className="muted">{emptyText}</p>}
           {items.length > 0 && visibleEntries.length === 0 && (
             <p className="muted">没有匹配的{kindLabel}</p>
           )}
-          {visibleEntries.length > 0 && (
-            <table className="kv-table">
+          {(visibleEntries.length > 0 || showGhostRow) && (
+            <table className="kv-table kv-ghost-grid">
               <thead>
                 <tr>
                   {allowReorder && <th className="kv-col-drag" aria-label="排序" />}
-                  <th className="kv-col-check">启用</th>
+                  {showEnableToggle && <th className="kv-col-check">启用</th>}
                   <th>{keyHeader}</th>
                   <th>{valueHeader}</th>
                   <th className="kv-col-check">敏感</th>
-                  <th className="kv-col-actions">操作</th>
+                  {hasActionsCol && <th className="kv-col-actions">操作</th>}
                 </tr>
               </thead>
               <tbody>
-                {visibleEntries.map(({ item, index, rowId }) => {
+                {[
+                  ...visibleEntries.map(({ item, index, rowId }) => {
                   const masked = item.secret && !isRowRevealed(index);
                   const valueSuggestions = suggestHeaders
                     ? COMMON_HEADER_VALUES[item.key.trim().toLowerCase()]
                     : undefined;
                   const valueListId = valueSuggestions ? `${idPrefix}-val-${rowId}` : undefined;
                   const canReorderThisRow = allowReorder && !needle;
+                  const valueMissing = highlightEmptyValue && item.value.trim() === "";
 
                   return (
                     <tr
                       key={rowId}
-                      className={
-                        dragOverIndex === index && dragIndex !== index ? "kv-row-drag-over" : ""
-                      }
+                      className={`kv-row${!item.enabled ? " kv-row-disabled" : ""}${
+                        dragOverIndex === index && dragIndex !== index ? " kv-row-drag-over" : ""
+                      }`}
                       draggable={canReorderThisRow}
                       onDragStart={(event) => {
                         if (!canReorderThisRow) return;
@@ -456,26 +497,39 @@ function BaseKeyValueEditor<T extends KeyValueRow>({
                       {allowReorder && (
                         <td className="kv-drag-cell">
                           <span
-                            className="kv-drag-handle"
+                            className="kv-drag-handle kv-row-hover-reveal"
                             title={canReorderThisRow ? "拖拽调整顺序" : "清空搜索后可排序"}
                             aria-hidden="true"
                           >
-                            ⠿
+                            <GripVertical size={13} strokeWidth={1.75} />
                           </span>
                         </td>
                       )}
-                      <td className="kv-check-cell">
-                        <input
-                          type="checkbox"
-                          aria-label={`启用${kindLabel} ${index + 1}`}
-                          checked={item.enabled}
-                          onChange={(event) => update(index, { enabled: event.target.checked })}
-                        />
-                      </td>
-                      <td>
-                        {variableScope ? (
+                      {showEnableToggle && (
+                        <td className="kv-check-cell">
+                          <input
+                            type="checkbox"
+                            aria-label={`启用${kindLabel} ${index + 1}`}
+                            checked={item.enabled}
+                            onChange={(event) => update(index, { enabled: event.target.checked })}
+                          />
+                        </td>
+                      )}
+                      <td className="kv-key-cell">
+                        {keyReadOnly ? (
+                          <div className="kv-readonly-key">
+                            {keyPrefix && <span className="kv-key-prefix">{keyPrefix}</span>}
+                            <input
+                              aria-label={`${kindLabel}名 ${index + 1}`}
+                              value={item.key}
+                              readOnly
+                              className="kv-grid-input kv-readonly-key-input"
+                            />
+                          </div>
+                        ) : variableScope ? (
                           <VariableInput
                             aria-label={`${kindLabel}名 ${index + 1}`}
+                            className="kv-grid-input"
                             value={item.key}
                             placeholder={keyPlaceholder}
                             list={suggestHeaders ? headerNameListId : undefined}
@@ -488,6 +542,7 @@ function BaseKeyValueEditor<T extends KeyValueRow>({
                         ) : (
                           <input
                             aria-label={`${kindLabel}名 ${index + 1}`}
+                            className="kv-grid-input"
                             value={item.key}
                             placeholder={keyPlaceholder}
                             list={suggestHeaders ? headerNameListId : undefined}
@@ -495,7 +550,7 @@ function BaseKeyValueEditor<T extends KeyValueRow>({
                           />
                         )}
                       </td>
-                      <td className="kv-value-cell">
+                      <td className={`kv-value-cell${valueMissing ? " kv-value-required" : ""}`}>
                         {valueListId && valueSuggestions && (
                           <datalist id={valueListId}>
                             {valueSuggestions.map((option) => (
@@ -507,6 +562,7 @@ function BaseKeyValueEditor<T extends KeyValueRow>({
                           {variableScope && !masked ? (
                             <VariableInput
                               aria-label={`${kindLabel}值 ${index + 1}`}
+                              className="kv-grid-input"
                               value={item.value}
                               placeholder={valuePlaceholder}
                               list={valueListId}
@@ -520,6 +576,7 @@ function BaseKeyValueEditor<T extends KeyValueRow>({
                           ) : (
                             <input
                               aria-label={`${kindLabel}值 ${index + 1}`}
+                              className="kv-grid-input"
                               value={masked ? maskValue(item.value) : item.value}
                               readOnly={masked}
                               placeholder={valuePlaceholder}
@@ -530,68 +587,159 @@ function BaseKeyValueEditor<T extends KeyValueRow>({
                           {item.secret && (
                             <button
                               type="button"
-                              className="link-button"
+                              className="kv-secret-reveal-btn"
                               aria-label={`${masked ? "显示" : "隐藏"}${kindLabel}值 ${index + 1}`}
+                              title={masked ? "显示敏感值" : "隐藏敏感值"}
                               onClick={() => toggleRevealed(index)}
                             >
-                              {masked ? "显示" : "隐藏"}
+                              {masked ? (
+                                <Eye size={13} strokeWidth={1.8} aria-hidden="true" />
+                              ) : (
+                                <EyeOff size={13} strokeWidth={1.8} aria-hidden="true" />
+                              )}
+                              <span>{masked ? "显示" : "隐藏"}</span>
                             </button>
                           )}
                         </div>
                       </td>
                       <td className="kv-check-cell">
-                        <input
-                          type="checkbox"
-                          aria-label={`敏感${kindLabel} ${index + 1}`}
-                          checked={item.secret}
-                          onChange={(event) => update(index, { secret: event.target.checked })}
-                        />
-                      </td>
-                      <td className="kv-actions-cell">
-                        <div className="kv-actions-inline">
-                          {allowReorder && (
-                            <>
-                              <button
-                                type="button"
-                                className="icon-mini-button"
-                                aria-label={`上移${kindLabel} ${index + 1}`}
-                                title="上移"
-                                disabled={!canReorderThisRow || index === 0}
-                                onClick={() => moveRow(index, index - 1)}
-                              >
-                                ↑
-                              </button>
-                              <button
-                                type="button"
-                                className="icon-mini-button"
-                                aria-label={`下移${kindLabel} ${index + 1}`}
-                                title="下移"
-                                disabled={!canReorderThisRow || index === items.length - 1}
-                                onClick={() => moveRow(index, index + 1)}
-                              >
-                                ↓
-                              </button>
-                            </>
+                        <label
+                          className={`kv-secret-check-wrap${item.secret ? " is-secret" : " kv-row-hover-reveal"}`}
+                          title="标记为敏感项（日志与导出默认脱敏）"
+                        >
+                          <input
+                            type="checkbox"
+                            aria-label={`敏感${kindLabel} ${index + 1}`}
+                            checked={item.secret}
+                            onChange={(event) => update(index, { secret: event.target.checked })}
+                          />
+                          {item.secret && (
+                            <Lock size={11} strokeWidth={2} className="kv-secret-lock-icon" aria-hidden="true" />
                           )}
-                          <button
-                            type="button"
-                            className="link-button danger"
-                            aria-label={`删除${kindLabel} ${index + 1}`}
-                            onClick={() => removeAt(index)}
-                          >
-                            删除
-                          </button>
-                        </div>
+                        </label>
                       </td>
+                      {hasActionsCol && (
+                        <td className="kv-actions-cell">
+                          <div className="kv-actions-inline kv-row-hover-reveal">
+                            {allowReorder && (
+                              <>
+                                <button
+                                  type="button"
+                                  className="icon-mini-button"
+                                  aria-label={`上移${kindLabel} ${index + 1}`}
+                                  title="上移"
+                                  disabled={!canReorderThisRow || index === 0}
+                                  onClick={() => moveRow(index, index - 1)}
+                                >
+                                  <ArrowUp size={12} strokeWidth={1.9} aria-hidden="true" />
+                                </button>
+                                <button
+                                  type="button"
+                                  className="icon-mini-button"
+                                  aria-label={`下移${kindLabel} ${index + 1}`}
+                                  title="下移"
+                                  disabled={!canReorderThisRow || index === items.length - 1}
+                                  onClick={() => moveRow(index, index + 1)}
+                                >
+                                  <ArrowDown size={12} strokeWidth={1.9} aria-hidden="true" />
+                                </button>
+                              </>
+                            )}
+                            {allowDelete && (
+                              <button
+                                type="button"
+                                className="icon-mini-button danger"
+                                aria-label={`删除${kindLabel} ${index + 1}`}
+                                title="删除"
+                                onClick={() => removeAt(index)}
+                              >
+                                <Trash2 size={12} strokeWidth={1.9} aria-hidden="true" />
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      )}
                     </tr>
                   );
-                })}
+                }),
+                ...(showGhostRow
+                  ? [
+                      <tr
+                        key={ghostRowIdRef.current}
+                        className="kv-row kv-ghost-row"
+                        data-testid="kv-ghost-row"
+                      >
+                        {allowReorder && <td className="kv-drag-cell" />}
+                        {showEnableToggle && (
+                          <td className="kv-check-cell">
+                            <input
+                              type="checkbox"
+                              tabIndex={-1}
+                              aria-label={`启用${kindLabel} ${ghostIndex + 1}`}
+                              checked
+                              disabled
+                            />
+                          </td>
+                        )}
+                        <td className="kv-key-cell">
+                          {variableScope ? (
+                            <VariableInput
+                              aria-label={`${kindLabel}名 ${ghostIndex + 1}`}
+                              className="kv-grid-input"
+                              value=""
+                              placeholder={`输入${keyPlaceholder}自动新增…`}
+                              list={suggestHeaders ? headerNameListId : undefined}
+                              variableScope={variableScope}
+                              onAddMissingVariable={onAddMissingVariable}
+                              canAddToEnvironment={canAddToEnvironment}
+                              canAddToCollection={canAddToCollection}
+                              onChange={(val) => updateGhostRow({ key: val })}
+                            />
+                          ) : (
+                            <input
+                              aria-label={`${kindLabel}名 ${ghostIndex + 1}`}
+                              className="kv-grid-input"
+                              value=""
+                              placeholder={`输入${keyPlaceholder}自动新增…`}
+                              list={suggestHeaders ? headerNameListId : undefined}
+                              onChange={(event) => updateGhostRow({ key: event.target.value })}
+                            />
+                          )}
+                        </td>
+                        <td className="kv-value-cell">
+                          <div className="kv-value-inline">
+                            {variableScope ? (
+                              <VariableInput
+                                aria-label={`${kindLabel}值 ${ghostIndex + 1}`}
+                                className="kv-grid-input"
+                                value=""
+                                placeholder={valuePlaceholder}
+                                variableScope={variableScope}
+                                onAddMissingVariable={onAddMissingVariable}
+                                canAddToEnvironment={canAddToEnvironment}
+                                canAddToCollection={canAddToCollection}
+                                onChange={(val) => updateGhostRow({ value: val })}
+                              />
+                            ) : (
+                              <input
+                                aria-label={`${kindLabel}值 ${ghostIndex + 1}`}
+                                className="kv-grid-input"
+                                value=""
+                                placeholder={valuePlaceholder}
+                                onChange={(event) => updateGhostRow({ value: event.target.value })}
+                              />
+                            )}
+                          </div>
+                        </td>
+                        <td className="kv-check-cell" />
+                        {hasActionsCol && <td className="kv-actions-cell" />}
+                      </tr>,
+                    ]
+                  : []),
+                ]}
               </tbody>
             </table>
           )}
-          <button type="button" className="secondary-button" onClick={addRow}>
-            {addLabel}
-          </button>
         </>
       )}
     </div>
@@ -602,7 +750,6 @@ interface ParamListEditorProps {
   params: Param[];
   onChange: (params: Param[]) => void;
   kindLabel: string;
-  addLabel?: string;
   emptyText?: string;
   suggestHeaders?: boolean;
   bulkSeparator?: ":" | "=";
@@ -616,7 +763,6 @@ export function ParamListEditor({
   params,
   onChange,
   kindLabel,
-  addLabel,
   emptyText,
   suggestHeaders = false,
   bulkSeparator,
@@ -634,10 +780,53 @@ export function ParamListEditor({
       valueHeader="值"
       keyPlaceholder="名称"
       valuePlaceholder="值"
-      addLabel={addLabel ?? `添加${kindLabel}`}
       emptyText={emptyText ?? `暂无${kindLabel}`}
       bulkSeparator={bulkSeparator ?? (suggestHeaders ? ":" : "=")}
       suggestHeaders={suggestHeaders}
+      variableScope={variableScope}
+      onAddMissingVariable={onAddMissingVariable}
+      canAddToEnvironment={canAddToEnvironment}
+      canAddToCollection={canAddToCollection}
+    />
+  );
+}
+
+interface PathParamListEditorProps {
+  params: Param[];
+  onChange: (params: Param[]) => void;
+  variableScope?: Map<string, ResolvedVariable>;
+  onAddMissingVariable?: (name: string, target: "environment" | "collection") => void;
+  canAddToEnvironment?: boolean;
+  canAddToCollection?: boolean;
+}
+
+export function PathParamListEditor({
+  params,
+  onChange,
+  variableScope,
+  onAddMissingVariable,
+  canAddToEnvironment,
+  canAddToCollection,
+}: PathParamListEditorProps) {
+  return (
+    <BaseKeyValueEditor
+      items={params}
+      onChange={onChange}
+      kindLabel="路径参数"
+      keyHeader="路径占位符"
+      valueHeader="参数值"
+      keyPlaceholder="参数名"
+      valuePlaceholder="填写路径值或 {{变量}}（必填）"
+      emptyText="URL 中未检测到 :param 路径参数"
+      bulkSeparator="="
+      allowBulkEdit={false}
+      allowReorder={false}
+      allowGhostRow={false}
+      allowDelete={false}
+      keyReadOnly
+      keyPrefix=":"
+      showEnableToggle={false}
+      highlightEmptyValue
       variableScope={variableScope}
       onAddMissingVariable={onAddMissingVariable}
       canAddToEnvironment={canAddToEnvironment}
@@ -668,7 +857,6 @@ export function VariablesEditor({
       valueHeader="变量值"
       keyPlaceholder="变量名"
       valuePlaceholder="变量值"
-      addLabel="添加变量"
       emptyText="暂无变量"
       bulkSeparator="="
       filterQuery={filterQuery}

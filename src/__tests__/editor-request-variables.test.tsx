@@ -37,6 +37,12 @@ function writeCmDoc(label: string, text: string) {
   });
 }
 
+function chooseOption(comboboxLabel: string, optionLabel: string | RegExp) {
+  fireEvent.click(screen.getByRole("combobox", { name: comboboxLabel }));
+  const listbox = screen.getByRole("listbox", { name: comboboxLabel });
+  fireEvent.click(within(listbox).getByRole("option", { name: optionLabel }));
+}
+
 describe("R4 CodeMirror 6 代码编辑器接入（请求体与脚本）", () => {
   it("请求体接入 CodeMirror 6，支持 JSON/XML/HTML/文本预设、行号/折叠/查找、无损 JSON 格式化与明暗主题联动", async () => {
     const backend = new MemoryBackend({});
@@ -44,7 +50,7 @@ describe("R4 CodeMirror 6 代码编辑器接入（请求体与脚本）", () => 
 
     fireEvent.click(screen.getByRole("button", { name: /新建临时请求/ }));
     fireEvent.click(screen.getByRole("tab", { name: "请求体" }));
-    fireEvent.change(screen.getByLabelText("请求体类型"), { target: { value: "raw" } });
+    chooseOption("请求体类型", /原始文本/);
 
     const host = screen.getByTestId("raw-body-editor");
     expect(host).toHaveAttribute("data-language", "json");
@@ -104,12 +110,12 @@ describe("R4 CodeMirror 6 代码编辑器接入（请求体与脚本）", () => 
 
     // Pre-request script with snippet insertion
     fireEvent.click(screen.getByRole("button", { name: "添加前置脚本" }));
-    fireEvent.click(screen.getByRole("button", { name: "＋ 设置环境变量" }));
+    fireEvent.click(screen.getByRole("button", { name: "设置环境变量" }));
     expect(readCmDoc("前置脚本 1")).toContain('pm.environment.set("key", "value")');
 
     // Post-response script with status 200 assertion snippet
     fireEvent.click(screen.getByRole("button", { name: "添加响应脚本" }));
-    fireEvent.click(screen.getByRole("button", { name: "＋ 状态码 200 断言" }));
+    fireEvent.click(screen.getByRole("button", { name: "状态码 200 断言" }));
     expect(readCmDoc("响应脚本 1")).toContain("pm.test(");
     expect(readCmDoc("响应脚本 1")).toContain("pm.response.to.have.status(200)");
 
@@ -406,7 +412,7 @@ describe("R5 请求构建效率增强", () => {
 
     await waitFor(() => {
       expect(importSpy).toHaveBeenCalledTimes(1);
-      expect(screen.getByLabelText("请求方法")).toHaveValue("POST");
+      expect(screen.getByRole("combobox", { name: "请求方法" })).toHaveAttribute("data-value", "POST");
     });
     expect(screen.getByLabelText("请求 URL")).toHaveValue("https://127.0.0.1:8787/echo");
     expect(screen.getByTestId("curl-warnings")).toHaveTextContent("-L");
@@ -492,7 +498,7 @@ describe("R5 请求构建效率增强", () => {
 
     // Binary body
     fireEvent.click(screen.getByRole("tab", { name: "请求体" }));
-    fireEvent.change(screen.getByLabelText("请求体类型"), { target: { value: "binary" } });
+    chooseOption("请求体类型", /二进制文件/);
     fireEvent.click(screen.getByRole("button", { name: "选择二进制文件" }));
     await waitFor(() => {
       expect(screen.getByLabelText("二进制文件路径")).toHaveValue("/tmp/payload.bin");
@@ -504,7 +510,7 @@ describe("R5 请求构建效率增强", () => {
 
     // Auth show/hide toggle for Bearer, Basic, API Key
     fireEvent.click(screen.getByRole("tab", { name: "鉴权" }));
-    fireEvent.change(screen.getByLabelText("鉴权类型"), { target: { value: "bearer" } });
+    chooseOption("鉴权类型", /Bearer Token/);
     const tokenInput = screen.getByLabelText("Bearer Token");
     expect(tokenInput).toHaveAttribute("type", "password");
     fireEvent.change(tokenInput, { target: { value: "my-token" } });
@@ -516,10 +522,10 @@ describe("R5 请求构建效率增强", () => {
 
     // Per-request HTTP transport & Cookie overrides
     fireEvent.click(screen.getByRole("tab", { name: "设置" }));
-    fireEvent.change(screen.getByLabelText("单请求跟随重定向"), { target: { value: "false" } });
-    fireEvent.change(screen.getByLabelText("单请求 TLS 校验"), { target: { value: "false" } });
-    fireEvent.change(screen.getByLabelText("单请求自动发送 Cookie"), { target: { value: "false" } });
-    fireEvent.change(screen.getByLabelText("单请求代理模式"), { target: { value: "custom" } });
+    chooseOption("单请求跟随重定向", /关闭/);
+    chooseOption("单请求 TLS 校验", /跳过校验/);
+    chooseOption("单请求自动发送 Cookie", "关闭");
+    chooseOption("单请求代理模式", /自定义代理/);
     fireEvent.change(screen.getByLabelText("单请求代理 URL"), {
       target: { value: "socks5://127.0.0.1:1080" },
     });
@@ -614,22 +620,25 @@ describe("R6 变量智能提示、悬停预览与独立环境管理视图", () =
 
     fireEvent.click(screen.getByRole("button", { name: /^GET\s+安全接口$/ }));
 
-    // URL chip for baseUrl is resolved; hover reveals actual URL and source.
-    const baseUrlChip = screen.getByTestId("var-chip-baseUrl");
-    expect(baseUrlChip).toHaveAttribute("data-var-status", "resolved");
-    expect(baseUrlChip).toHaveAttribute("data-var-secret", "false");
-    fireEvent.mouseEnter(baseUrlChip);
+    // Zero .var-chips-row below inputs — highlighting is inline inside the mirror backdrop.
+    expect(document.querySelector(".var-chips-row")).toBeNull();
+
+    // URL inline token for baseUrl is resolved; hover reveals actual URL and source.
+    const baseUrlToken = screen.getByTestId("var-token-baseUrl");
+    expect(baseUrlToken).toHaveAttribute("data-var-status", "resolved");
+    expect(baseUrlToken).toHaveAttribute("data-var-secret", "false");
+    fireEvent.mouseEnter(baseUrlToken);
     const popover = screen.getByTestId("variable-preview-popover");
     expect(popover).toHaveTextContent("http://127.0.0.1:8787");
     expect(popover).toHaveTextContent("环境 · 开发");
-    fireEvent.mouseLeave(baseUrlChip);
+    fireEvent.mouseLeave(baseUrlToken);
 
-    // Header chip for secret apiKey is resolved + secret; hover redacts and NEVER exposes SECRET_VAL.
+    // Header inline token for secret apiKey is secret; hover redacts and NEVER exposes SECRET_VAL.
     fireEvent.click(screen.getByRole("tab", { name: "请求头" }));
-    const apiKeyChip = screen.getByTestId("var-chip-apiKey");
-    expect(apiKeyChip).toHaveAttribute("data-var-status", "resolved");
-    expect(apiKeyChip).toHaveAttribute("data-var-secret", "true");
-    fireEvent.mouseEnter(apiKeyChip);
+    const apiKeyToken = screen.getByTestId("var-token-apiKey");
+    expect(apiKeyToken).toHaveAttribute("data-var-status", "secret");
+    expect(apiKeyToken).toHaveAttribute("data-var-secret", "true");
+    fireEvent.mouseEnter(apiKeyToken);
     const secretPopover = screen.getByTestId("variable-preview-popover");
     expect(secretPopover).toHaveTextContent(REDACTED_VALUE);
     expect(secretPopover).toHaveTextContent("敏感");
@@ -644,11 +653,11 @@ describe("R6 变量智能提示、悬停预览与独立环境管理视图", () =
     expect(urlInput).toHaveValue("{{baseUrl}}");
     expect(backend.callsFor("sendRequest")).toHaveLength(0);
 
-    // Missing variable shows missing highlight & "去环境添加" jumps directly to EnvironmentWorkspace!
+    // Missing variable shows inline missing highlight & "去环境添加" jumps directly to EnvironmentWorkspace!
     fireEvent.change(urlInput, { target: { value: "{{baseUrl}}/{{missingVar}}" } });
-    const missingChip = screen.getByTestId("var-chip-missingVar");
-    expect(missingChip).toHaveAttribute("data-var-status", "missing");
-    fireEvent.mouseEnter(missingChip);
+    const missingToken = screen.getByTestId("var-token-missingVar");
+    expect(missingToken).toHaveAttribute("data-var-status", "missing");
+    fireEvent.mouseEnter(missingToken);
     fireEvent.click(screen.getByRole("button", { name: "去环境添加" }));
 
     expect(await screen.findByLabelText("环境设置")).toBeInTheDocument();
@@ -656,7 +665,7 @@ describe("R6 变量智能提示、悬停预览与独立环境管理视图", () =
     expect(screen.getByLabelText("变量名 3")).toHaveValue("missingVar");
   });
 
-  it("Raw 请求体 CodeMirror 编辑器支持变量安全悬停/聚焦预览（敏感脱敏）与缺失变量一键跳转添加", async () => {
+  it("Raw 请求体 CodeMirror 编辑器支持内联变量安全悬停/聚焦预览（敏感脱敏）与缺失变量一键跳转添加", async () => {
     const dev = makeEnvironment("开发", [
       { key: "baseUrl", value: "http://127.0.0.1:8787", enabled: true, secret: false },
       { key: "apiKey", value: "BODY_SECRET_VALUE", enabled: true, secret: true },
@@ -682,30 +691,31 @@ describe("R6 变量智能提示、悬停预览与独立环境管理视图", () =
     fireEvent.click(screen.getByRole("tab", { name: "请求体" }));
 
     const bodyHost = screen.getByTestId("raw-body-editor");
+    expect(bodyHost.querySelector(".var-chips-row")).toBeNull();
 
-    // 1. Defined non-secret variable preview inside raw body editor.
-    const baseChip = within(bodyHost).getByTestId("var-chip-baseUrl");
-    expect(baseChip).toHaveAttribute("data-var-status", "resolved");
-    expect(baseChip).toHaveAttribute("data-var-secret", "false");
-    fireEvent.focus(baseChip);
+    // 1. Defined non-secret variable preview inside raw body editor via inline CodeMirror mark.
+    const baseToken = within(bodyHost).getByTestId("var-token-baseUrl");
+    expect(baseToken).toHaveAttribute("data-var-status", "resolved");
+    expect(baseToken).toHaveAttribute("data-var-secret", "false");
+    fireEvent.mouseOver(baseToken);
     const basePopover = within(bodyHost).getByTestId("variable-preview-popover");
     expect(basePopover).toHaveTextContent("http://127.0.0.1:8787");
     expect(basePopover).toHaveTextContent("环境 · 开发");
 
     // 2. Defined secret variable preview redacts value and NEVER exposes BODY_SECRET_VALUE.
-    const secretChip = within(bodyHost).getByTestId("var-chip-apiKey");
-    expect(secretChip).toHaveAttribute("data-var-status", "resolved");
-    expect(secretChip).toHaveAttribute("data-var-secret", "true");
-    fireEvent.mouseEnter(secretChip);
+    const secretToken = within(bodyHost).getByTestId("var-token-apiKey");
+    expect(secretToken).toHaveAttribute("data-var-status", "secret");
+    expect(secretToken).toHaveAttribute("data-var-secret", "true");
+    fireEvent.mouseOver(secretToken);
     const secretPopover = within(bodyHost).getByTestId("variable-preview-popover");
     expect(secretPopover).toHaveTextContent(REDACTED_VALUE);
     expect(secretPopover).toHaveTextContent("敏感");
     expect(document.body.textContent).not.toContain("BODY_SECRET_VALUE");
 
-    // 3. Missing variable chip allows jumping directly to EnvironmentWorkspace to add it.
-    const missingChip = within(bodyHost).getByTestId("var-chip-missingBodyVar");
-    expect(missingChip).toHaveAttribute("data-var-status", "missing");
-    fireEvent.mouseEnter(missingChip);
+    // 3. Missing variable inline mark allows jumping directly to EnvironmentWorkspace to add it.
+    const missingToken = within(bodyHost).getByTestId("var-token-missingBodyVar");
+    expect(missingToken).toHaveAttribute("data-var-status", "missing");
+    fireEvent.mouseOver(missingToken);
     fireEvent.click(within(bodyHost).getByRole("button", { name: "去环境添加" }));
 
     expect(await screen.findByLabelText("环境设置")).toBeInTheDocument();

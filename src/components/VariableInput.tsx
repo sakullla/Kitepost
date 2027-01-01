@@ -7,161 +7,175 @@ import {
   type ClipboardEvent,
   type FocusEvent,
   type KeyboardEvent,
+  type MouseEvent,
 } from "react";
+import { AlertTriangle, Lock, Sparkles } from "lucide-react";
 
 import {
-  extractVariableNames,
+  classifyVariableToken,
+  filterDynamicVariables,
   filterScopeVariables,
   findCompletionTrigger,
   getSafePreviewValue,
+  parseTemplateTokens,
   sourceKindShortLabel,
+  type ClassifiedVariableToken,
   type CompletionTrigger,
+  type DynamicVariableInfo,
   type ResolvedVariable,
+  type TemplateToken,
 } from "../variables";
 
-export interface VariableChipsProps {
-  value: string;
-  variableScope?: Map<string, ResolvedVariable>;
+let dismissActiveVariablePopover: (() => void) | null = null;
+
+export function claimActiveVariablePopover(dismiss: () => void) {
+  if (dismissActiveVariablePopover && dismissActiveVariablePopover !== dismiss) {
+    dismissActiveVariablePopover();
+  }
+  dismissActiveVariablePopover = dismiss;
+}
+
+export function releaseActiveVariablePopover(dismiss: () => void) {
+  if (dismissActiveVariablePopover === dismiss) {
+    dismissActiveVariablePopover = null;
+  }
+}
+
+export interface VariablePreviewPopoverProps {
+  classified: ClassifiedVariableToken;
+  fieldSecret?: boolean;
   onAddMissingVariable?: (name: string, target: "environment" | "collection") => void;
   canAddToEnvironment?: boolean;
   canAddToCollection?: boolean;
-  fieldSecret?: boolean;
+  onClose?: () => void;
+  onMouseEnter?: () => void;
+  onMouseLeave?: () => void;
+  style?: React.CSSProperties;
 }
 
-export function VariableChips({
-  value,
-  variableScope,
+export function VariablePreviewPopover({
+  classified,
+  fieldSecret = false,
   onAddMissingVariable,
   canAddToEnvironment = true,
   canAddToCollection = false,
-  fieldSecret = false,
-}: VariableChipsProps) {
-  const [hoveredVar, setHoveredVar] = useState<string | null>(null);
-
-  const referencedVars = useMemo(() => {
-    if (!variableScope) return [];
-    return extractVariableNames(value);
-  }, [value, variableScope]);
-
-  useEffect(() => {
-    if (hoveredVar && !referencedVars.includes(hoveredVar)) {
-      setHoveredVar(null);
-    }
-  }, [hoveredVar, referencedVars]);
-
-  if (!variableScope || referencedVars.length === 0) {
-    return null;
-  }
+  onClose,
+  onMouseEnter,
+  onMouseLeave,
+  style,
+}: VariablePreviewPopoverProps) {
+  const { name, status, resolved, dynamic } = classified;
+  const preview = resolved ? getSafePreviewValue(resolved, fieldSecret) : null;
+  const isUnknownDynamic = status === "missing" && name.startsWith("$");
 
   return (
-    <div className="var-chips-row" data-testid="variable-chips">
-      {referencedVars.map((varName) => {
-        const resolved = variableScope.get(varName);
-        const isMissing = !resolved;
-        const preview = resolved ? getSafePreviewValue(resolved, fieldSecret) : null;
-        const isSecret = Boolean(preview?.redacted);
-        const chipState = isMissing ? "missing" : isSecret ? "secret" : "resolved";
-        const open = hoveredVar === varName;
-
-        return (
-          <span
-            key={varName}
-            className="var-chip-anchor"
-            onMouseEnter={() => setHoveredVar(varName)}
-            onMouseLeave={() => setHoveredVar((current) => (current === varName ? null : current))}
-            onBlur={(event) => {
-              if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
-                setHoveredVar((current) => (current === varName ? null : current));
-              }
-            }}
-          >
-            <button
-              type="button"
-              className={`var-chip ${chipState}`}
-              data-testid={`var-chip-${varName}`}
-              data-var-status={isMissing ? "missing" : "resolved"}
-              data-var-secret={isSecret ? "true" : "false"}
-              aria-label={
-                isMissing
-                  ? `变量 ${varName}（未定义）`
-                  : isSecret
-                    ? `变量 ${varName}（已解析，敏感）`
-                    : `变量 ${varName}（已解析）`
-              }
-              onFocus={() => setHoveredVar(varName)}
-              onClick={() => setHoveredVar((current) => (current === varName ? null : varName))}
-            >
-              {isMissing ? "⚠ " : isSecret ? "🔒 " : ""}
-              {`{{${varName}}}`}
-            </button>
-
-            {open && (
-              <div
-                className="var-popover"
-                role="tooltip"
-                data-testid="variable-preview-popover"
-              >
-                <div className="var-popover-head">
-                  <code>{`{{${varName}}}`}</code>
-                  {isMissing ? (
-                    <span className="var-popover-badge missing">未定义</span>
-                  ) : (
-                    <span className="var-popover-badge source">{resolved.sourceLabel}</span>
-                  )}
-                </div>
-                {isMissing ? (
-                  <div className="var-popover-body">
-                    <p className="var-popover-note">当前作用域未定义此变量。</p>
-                    {onAddMissingVariable && (
-                      <div className="var-popover-actions">
-                        {canAddToEnvironment && (
-                          <button
-                            type="button"
-                            className="primary-button small"
-                            onClick={() => {
-                              setHoveredVar(null);
-                              onAddMissingVariable(varName, "environment");
-                            }}
-                          >
-                            去环境添加
-                          </button>
-                        )}
-                        {canAddToCollection && (
-                          <button
-                            type="button"
-                            className="secondary-button small"
-                            onClick={() => {
-                              setHoveredVar(null);
-                              onAddMissingVariable(varName, "collection");
-                            }}
-                          >
-                            去集合添加
-                          </button>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                ) : (
-                  <div className="var-popover-body">
-                    {preview?.redacted && (
-                      <span className="var-secret-pill">敏感值已脱敏</span>
-                    )}
-                    <code
-                      className="var-popover-value"
-                      data-testid="variable-preview-value"
-                    >
-                      {preview?.text}
-                    </code>
-                  </div>
-                )}
-              </div>
-            )}
+    <div
+      className="var-popover"
+      role="tooltip"
+      data-testid="variable-preview-popover"
+      data-var-name={name}
+      data-var-status={status}
+      style={style}
+      onMouseEnter={onMouseEnter}
+      onMouseLeave={onMouseLeave}
+    >
+      <div className="var-popover-head">
+        <code>{`{{${name}}}`}</code>
+        {status === "missing" && (
+          <span className="var-popover-badge missing">
+            <AlertTriangle size={11} strokeWidth={2} aria-hidden="true" />
+            未定义
           </span>
-        );
-      })}
+        )}
+        {status === "dynamic" && (
+          <span className="var-popover-badge dynamic">
+            <Sparkles size={11} strokeWidth={2} aria-hidden="true" />
+            内置动态变量
+          </span>
+        )}
+        {(status === "resolved" || status === "secret") && resolved && (
+          <span className="var-popover-badge source">{resolved.sourceLabel}</span>
+        )}
+      </div>
+
+      {status === "missing" && (
+        <div className="var-popover-body">
+          <p className="var-popover-note">
+            {isUnknownDynamic
+              ? "未知内置动态变量，发送时将被阻止。"
+              : "当前作用域未定义此变量。"}
+          </p>
+          {onAddMissingVariable && (canAddToEnvironment || canAddToCollection) && (
+            <div className="var-popover-actions">
+              {canAddToEnvironment && (
+                <button
+                  type="button"
+                  className="primary-button small"
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={() => {
+                    onClose?.();
+                    onAddMissingVariable(name, "environment");
+                  }}
+                >
+                  去环境添加
+                </button>
+              )}
+              {canAddToCollection && (
+                <button
+                  type="button"
+                  className="secondary-button small"
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={() => {
+                    onClose?.();
+                    onAddMissingVariable(name, "collection");
+                  }}
+                >
+                  去集合添加
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {status === "dynamic" && dynamic && (
+        <div className="var-popover-body">
+          <p className="var-popover-note">{dynamic.description}</p>
+          {fieldSecret && (
+            <span className="var-secret-pill">
+              <Lock size={10} strokeWidth={2} aria-hidden="true" />
+              敏感字段发送后自动脱敏
+            </span>
+          )}
+          <div className="var-popover-example-row">
+            <span className="var-popover-example-label">示例</span>
+            <code className="var-popover-value" data-testid="variable-preview-value">
+              {dynamic.example}
+            </code>
+          </div>
+        </div>
+      )}
+
+      {(status === "resolved" || status === "secret") && preview && (
+        <div className="var-popover-body">
+          {preview.redacted && (
+            <span className="var-secret-pill">
+              <Lock size={10} strokeWidth={2} aria-hidden="true" />
+              敏感值已脱敏
+            </span>
+          )}
+          <code className="var-popover-value" data-testid="variable-preview-value">
+            {preview.text}
+          </code>
+        </div>
+      )}
     </div>
   );
 }
+
+type AutocompleteItem =
+  | { kind: "scope"; key: string; entry: ResolvedVariable }
+  | { kind: "dynamic"; key: string; entry: DynamicVariableInfo };
 
 export interface VariableInputProps {
   value: string;
@@ -220,7 +234,12 @@ export const VariableInput = forwardRef<HTMLInputElement, VariableInputProps>(
     },
     forwardedRef,
   ) {
+    const wrapperRef = useRef<HTMLDivElement | null>(null);
     const innerRef = useRef<HTMLInputElement | null>(null);
+    const backdropRef = useRef<HTMLDivElement | null>(null);
+    const backdropContentRef = useRef<HTMLDivElement | null>(null);
+    const closeTimerRef = useRef<number | null>(null);
+
     const setRefs = (el: HTMLInputElement | null) => {
       innerRef.current = el;
       if (typeof forwardedRef === "function") {
@@ -232,36 +251,182 @@ export const VariableInput = forwardRef<HTMLInputElement, VariableInputProps>(
 
     const [trigger, setTrigger] = useState<CompletionTrigger | null>(null);
     const [activeIndex, setActiveIndex] = useState(0);
+    const [isComposing, setIsComposing] = useState(false);
+    const [previewToken, setPreviewToken] = useState<{
+      name: string;
+      start: number;
+      leftOffset: number;
+    } | null>(null);
 
-    const suggestions = useMemo(() => {
-      if (!trigger || !variableScope || variableScope.size === 0) return [];
-      return filterScopeVariables(variableScope, trigger.query).slice(0, 12);
+    const tokens = useMemo<TemplateToken[]>(() => {
+      if (!variableScope || type === "password" || !value) return [];
+      return parseTemplateTokens(value);
+    }, [type, value, variableScope]);
+
+    const variableTokens = useMemo(
+      () => tokens.filter((t): t is TemplateToken & { name: string } => t.type === "variable" && Boolean(t.name)),
+      [tokens],
+    );
+
+    const showBackdrop = Boolean(
+      variableScope && type !== "password" && variableTokens.length > 0 && !isComposing,
+    );
+
+    const hasMissing = useMemo(
+      () =>
+        variableTokens.some(
+          (t) => classifyVariableToken(t.name, variableScope, fieldSecret).status === "missing",
+        ),
+      [fieldSecret, variableScope, variableTokens],
+    );
+
+    const { scopeSuggestions, dynamicSuggestions, flatSuggestions } = useMemo(() => {
+      if (!trigger || !variableScope) {
+        return {
+          scopeSuggestions: [] as ResolvedVariable[],
+          dynamicSuggestions: [] as DynamicVariableInfo[],
+          flatSuggestions: [] as AutocompleteItem[],
+        };
+      }
+      const scopeList = filterScopeVariables(variableScope, trigger.query).slice(0, 10);
+      const scopeKeys = new Set(scopeList.map((item) => item.key));
+      const dynamicList = filterDynamicVariables(trigger.query).filter(
+        (item) => !scopeKeys.has(item.key),
+      );
+      const flat: AutocompleteItem[] = [
+        ...scopeList.map((entry) => ({ kind: "scope" as const, key: entry.key, entry })),
+        ...dynamicList.map((entry) => ({ kind: "dynamic" as const, key: entry.key, entry })),
+      ];
+      return {
+        scopeSuggestions: scopeList,
+        dynamicSuggestions: dynamicList,
+        flatSuggestions: flat,
+      };
     }, [trigger, variableScope]);
 
     useEffect(() => {
       setActiveIndex(0);
-    }, [trigger?.query, suggestions.length]);
+    }, [trigger?.query, flatSuggestions.length]);
 
-    const referencedVars = useMemo(() => {
-      if (!variableScope) return [];
-      return extractVariableNames(value);
-    }, [value, variableScope]);
+    useEffect(() => {
+      if (!previewToken) return;
+      const stillExists = variableTokens.some(
+        (token) => token.name === previewToken.name && token.start === previewToken.start,
+      );
+      if (!stillExists) {
+        setPreviewToken(null);
+      }
+    }, [previewToken, variableTokens]);
+
+    useEffect(() => {
+      return () => {
+        if (closeTimerRef.current !== null) {
+          window.clearTimeout(closeTimerRef.current);
+        }
+      };
+    }, []);
+
+    const clearCloseTimer = () => {
+      if (closeTimerRef.current !== null) {
+        window.clearTimeout(closeTimerRef.current);
+        closeTimerRef.current = null;
+      }
+    };
+
+    const scheduleClosePreview = () => {
+      clearCloseTimer();
+      closeTimerRef.current = window.setTimeout(() => {
+        setPreviewToken(null);
+        closeTimerRef.current = null;
+      }, 120);
+    };
+
+    const syncBackdropScroll = () => {
+      const input = innerRef.current;
+      const content = backdropContentRef.current;
+      if (!input || !content) return;
+      content.style.transform = `translateX(${-input.scrollLeft}px)`;
+    };
+
+    useEffect(() => {
+      syncBackdropScroll();
+    }, [value, showBackdrop]);
+
+    const computeTokenLeftOffset = (tokenStart: number): number => {
+      const wrapper = wrapperRef.current;
+      const mark = backdropRef.current?.querySelector<HTMLElement>(
+        `[data-var-start="${tokenStart}"]`,
+      );
+      if (!wrapper || !mark) return 0;
+      const wrapRect = wrapper.getBoundingClientRect();
+      const markRect = mark.getBoundingClientRect();
+      if (wrapRect.width === 0 && markRect.left === 0) return 0;
+      return Math.max(0, Math.min(markRect.left - wrapRect.left, Math.max(0, wrapRect.width - 220)));
+    };
+
+    const closeOwnPopoverRef = useRef<() => void>(() => undefined);
+    closeOwnPopoverRef.current = () => {
+      clearCloseTimer();
+      setPreviewToken(null);
+    };
+    const stableDismissRef = useRef<() => void>(() => {
+      closeOwnPopoverRef.current();
+    });
+
+    useEffect(() => {
+      const dismiss = stableDismissRef.current;
+      return () => releaseActiveVariablePopover(dismiss);
+    }, []);
+
+    const openPreviewForToken = (token: { name: string; start: number }) => {
+      clearCloseTimer();
+      claimActiveVariablePopover(stableDismissRef.current);
+      setPreviewToken({
+        name: token.name,
+        start: token.start,
+        leftOffset: computeTokenLeftOffset(token.start),
+      });
+    };
+
+    const updateCursorPreview = (nextValue: string, cursorPos: number | null) => {
+      if (!variableScope || type === "password" || cursorPos === null) {
+        return;
+      }
+      const nextTokens = parseTemplateTokens(nextValue);
+      const hit = nextTokens.find(
+        (token): token is TemplateToken & { name: string } =>
+          token.type === "variable" &&
+          Boolean(token.name) &&
+          cursorPos >= token.start &&
+          cursorPos <= token.end,
+      );
+      if (hit) {
+        openPreviewForToken({ name: hit.name, start: hit.start });
+      } else {
+        setPreviewToken(null);
+      }
+    };
 
     const updateTriggerFromInput = (nextValue: string, cursorPos: number | null) => {
-      if (readOnly || disabled || !variableScope || variableScope.size === 0) {
+      if (readOnly || disabled || !variableScope) {
         setTrigger(null);
         return;
       }
       const pos = cursorPos ?? nextValue.length;
-      setTrigger(findCompletionTrigger(nextValue, pos));
+      const nextTrigger = findCompletionTrigger(nextValue, pos);
+      setTrigger(nextTrigger);
+      if (nextTrigger) {
+        setPreviewToken(null);
+      }
     };
 
-    const applyCompletion = (variable: ResolvedVariable) => {
+    const applyCompletion = (key: string) => {
       if (!trigger) return;
-      const inserted = `{{${variable.key}}}`;
+      const inserted = `{{${key}}}`;
       const nextValue = value.slice(0, trigger.start) + inserted + value.slice(trigger.end);
       const nextCursor = trigger.start + inserted.length;
       setTrigger(null);
+      setPreviewToken(null);
       onChange(nextValue);
       requestAnimationFrame(() => {
         const input = innerRef.current;
@@ -272,26 +437,27 @@ export const VariableInput = forwardRef<HTMLInputElement, VariableInputProps>(
           } catch {
             // Some input types do not support selection ranges.
           }
+          syncBackdropScroll();
         }
       });
     };
 
     const handleKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
-      if (trigger && suggestions.length > 0) {
+      if (trigger && flatSuggestions.length > 0) {
         if (event.key === "ArrowDown") {
           event.preventDefault();
-          setActiveIndex((idx) => (idx + 1) % suggestions.length);
+          setActiveIndex((idx) => (idx + 1) % flatSuggestions.length);
           return;
         }
         if (event.key === "ArrowUp") {
           event.preventDefault();
-          setActiveIndex((idx) => (idx - 1 + suggestions.length) % suggestions.length);
+          setActiveIndex((idx) => (idx - 1 + flatSuggestions.length) % flatSuggestions.length);
           return;
         }
         if ((event.key === "Enter" || event.key === "Tab") && !event.nativeEvent.isComposing) {
           event.preventDefault();
-          const chosen = suggestions[activeIndex] ?? suggestions[0];
-          if (chosen) applyCompletion(chosen);
+          const chosen = flatSuggestions[activeIndex] ?? flatSuggestions[0];
+          if (chosen) applyCompletion(chosen.key);
           return;
         }
         if (event.key === "Escape") {
@@ -301,109 +467,284 @@ export const VariableInput = forwardRef<HTMLInputElement, VariableInputProps>(
           return;
         }
       }
+      if (event.key === "Escape" && previewToken) {
+        event.preventDefault();
+        event.stopPropagation();
+        setPreviewToken(null);
+        return;
+      }
       onKeyDown?.(event);
     };
 
-    const hasMissing = referencedVars.some((varName) => !variableScope?.has(varName));
+    const handleInputMouseMove = (event: MouseEvent<HTMLInputElement>) => {
+      if (!showBackdrop || !backdropRef.current || (trigger && flatSuggestions.length > 0)) {
+        return;
+      }
+      const marks = backdropRef.current.querySelectorAll<HTMLElement>("[data-var-name]");
+      for (const mark of marks) {
+        const rect = mark.getBoundingClientRect();
+        if (rect.width === 0 && rect.height === 0) continue;
+        if (
+          event.clientX >= rect.left &&
+          event.clientX <= rect.right &&
+          event.clientY >= rect.top &&
+          event.clientY <= rect.bottom
+        ) {
+          const varName = mark.dataset.varName;
+          const varStart = Number.parseInt(mark.dataset.varStart ?? "0", 10);
+          if (varName) {
+            if (previewToken?.name !== varName || previewToken.start !== varStart) {
+              openPreviewForToken({ name: varName, start: varStart });
+            } else {
+              clearCloseTimer();
+            }
+          }
+          return;
+        }
+      }
+      if (previewToken) {
+        scheduleClosePreview();
+      }
+    };
+
+    const activeClassified = useMemo(() => {
+      if (!previewToken || !variableScope) return null;
+      return classifyVariableToken(previewToken.name, variableScope, fieldSecret);
+    }, [fieldSecret, previewToken, variableScope]);
+
+    const autocompleteVisible = Boolean(trigger && flatSuggestions.length > 0);
 
     return (
       <div
+        ref={wrapperRef}
         className={`var-input-wrapper${wrapperClassName ? ` ${wrapperClassName}` : ""}${
           hasMissing ? " has-missing-var" : ""
-        }`}
+        }${showBackdrop ? " has-inline-vars" : ""}`}
+        onMouseLeave={() => {
+          if (previewToken) {
+            scheduleClosePreview();
+          }
+        }}
       >
-        <input
-          ref={setRefs}
-          id={id}
-          name={name}
-          type={type}
-          className={className}
-          aria-label={ariaLabel}
-          value={value}
-          placeholder={placeholder}
-          readOnly={readOnly}
-          disabled={disabled}
-          autoFocus={autoFocus}
-          autoComplete={autoComplete}
-          spellCheck={spellCheck}
-          list={list}
-          onChange={(event) => {
-            const nextValue = event.target.value;
-            onChange(nextValue);
-            updateTriggerFromInput(nextValue, event.target.selectionStart);
-          }}
-          onKeyUp={(event) => {
-            if (
-              event.key === "ArrowDown" ||
-              event.key === "ArrowUp" ||
-              event.key === "Escape" ||
-              event.key === "Enter" ||
-              event.key === "Tab"
-            ) {
-              return;
-            }
-            updateTriggerFromInput(event.currentTarget.value, event.currentTarget.selectionStart);
-          }}
-          onClick={(event) => {
-            updateTriggerFromInput(event.currentTarget.value, event.currentTarget.selectionStart);
-          }}
-          onKeyDown={handleKeyDown}
-          onPaste={onPaste}
-          onFocus={onFocus}
-          onBlur={(event) => {
-            // Delay closing so clicks on autocomplete items still register.
-            if (!event.currentTarget.parentElement?.contains(event.relatedTarget as Node | null)) {
-              setTrigger(null);
-            }
-            onBlur?.(event);
-          }}
-        />
+        <div className="var-input-field">
+          {showBackdrop && (
+            <div ref={backdropRef} className="var-input-backdrop" data-testid="var-inline-backdrop">
+              <div ref={backdropContentRef} className="var-input-backdrop-content">
+                {tokens.map((token) => {
+                  if (token.type !== "variable" || !token.name) {
+                    return (
+                      <span key={`t-${token.start}`} className="var-inline-text">
+                        {token.text}
+                      </span>
+                    );
+                  }
+                  const classified = classifyVariableToken(token.name, variableScope, fieldSecret);
+                  return (
+                    <mark
+                      key={`v-${token.start}-${token.name}`}
+                      className={`var-inline-token ${classified.status}`}
+                      data-testid={`var-token-${token.name}`}
+                      data-var-name={token.name}
+                      data-var-start={token.start}
+                      data-var-status={classified.status}
+                      data-var-secret={classified.secret ? "true" : "false"}
+                      onMouseEnter={() => openPreviewForToken({ name: token.name!, start: token.start })}
+                      onMouseLeave={() => scheduleClosePreview()}
+                    >
+                      {token.text}
+                    </mark>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
-        {trigger && suggestions.length > 0 && (
+          <input
+            ref={setRefs}
+            id={id}
+            name={name}
+            type={type}
+            className={`var-input-native${showBackdrop ? " has-backdrop" : ""}${
+              className ? ` ${className}` : ""
+            }`}
+            aria-label={ariaLabel}
+            value={value}
+            placeholder={placeholder}
+            readOnly={readOnly}
+            disabled={disabled}
+            autoFocus={autoFocus}
+            autoComplete={autoComplete}
+            spellCheck={spellCheck}
+            list={list}
+            onCompositionStart={() => setIsComposing(true)}
+            onCompositionEnd={(event) => {
+              setIsComposing(false);
+              updateTriggerFromInput(event.currentTarget.value, event.currentTarget.selectionStart);
+            }}
+            onChange={(event) => {
+              const nextValue = event.target.value;
+              onChange(nextValue);
+              updateTriggerFromInput(nextValue, event.target.selectionStart);
+              syncBackdropScroll();
+            }}
+            onScroll={syncBackdropScroll}
+            onMouseMove={handleInputMouseMove}
+            onKeyUp={(event) => {
+              syncBackdropScroll();
+              if (
+                event.key === "ArrowDown" ||
+                event.key === "ArrowUp" ||
+                event.key === "Escape" ||
+                event.key === "Enter" ||
+                event.key === "Tab"
+              ) {
+                return;
+              }
+              const nextVal = event.currentTarget.value;
+              const pos = event.currentTarget.selectionStart;
+              if (trigger) {
+                updateTriggerFromInput(nextVal, pos);
+              } else {
+                updateCursorPreview(nextVal, pos);
+              }
+            }}
+            onClick={(event) => {
+              const nextVal = event.currentTarget.value;
+              const pos = event.currentTarget.selectionStart;
+              setTrigger(null);
+              updateCursorPreview(nextVal, pos);
+              syncBackdropScroll();
+            }}
+            onSelect={(event) => {
+              if (document.activeElement === event.currentTarget && !trigger) {
+                const nextVal = event.currentTarget.value;
+                const pos = event.currentTarget.selectionStart;
+                updateCursorPreview(nextVal, pos);
+              }
+            }}
+            onKeyDown={handleKeyDown}
+            onPaste={onPaste}
+            onFocus={(event) => {
+              onFocus?.(event);
+            }}
+            onBlur={(event) => {
+              if (!wrapperRef.current?.contains(event.relatedTarget as Node | null)) {
+                setTrigger(null);
+                setPreviewToken(null);
+              }
+              onBlur?.(event);
+            }}
+          />
+        </div>
+
+        {autocompleteVisible && (
           <div
             className="var-autocomplete"
             role="listbox"
             aria-label="变量补全"
             data-testid="variable-autocomplete"
           >
-            {suggestions.map((entry, idx) => {
-              const preview = getSafePreviewValue(entry, fieldSecret);
-              return (
-                <button
-                  key={`${entry.sourceKind}:${entry.key}`}
-                  type="button"
-                  role="option"
-                  aria-selected={idx === activeIndex}
-                  className={`var-autocomplete-item${idx === activeIndex ? " active" : ""}`}
-                  onMouseDown={(event) => {
-                    event.preventDefault();
-                    applyCompletion(entry);
-                  }}
-                >
-                  <span className="var-ac-main">
-                    <code className="var-ac-name">{`{{${entry.key}}}`}</code>
-                    <span className={`var-source-pill ${entry.sourceKind}`}>
-                      {sourceKindShortLabel(entry.sourceKind)}
-                    </span>
-                    {preview.redacted && <span className="var-secret-pill">敏感</span>}
-                  </span>
-                  <span className="var-ac-preview" title={preview.redacted ? "敏感变量已脱敏" : preview.text}>
-                    {preview.text}
-                  </span>
-                </button>
-              );
-            })}
+            {scopeSuggestions.length > 0 && (
+              <div
+                className="var-ac-group"
+                role="group"
+                aria-label="当前作用域变量"
+                data-testid="var-ac-group-scope"
+              >
+                <div className="var-ac-group-title">当前作用域变量</div>
+                {scopeSuggestions.map((entry, idx) => {
+                  const preview = getSafePreviewValue(entry, fieldSecret);
+                  return (
+                    <button
+                      key={`scope:${entry.sourceKind}:${entry.key}`}
+                      type="button"
+                      role="option"
+                      aria-selected={idx === activeIndex}
+                      className={`var-autocomplete-item${idx === activeIndex ? " active" : ""}`}
+                      onMouseEnter={() => setActiveIndex(idx)}
+                      onMouseDown={(event) => {
+                        event.preventDefault();
+                        applyCompletion(entry.key);
+                      }}
+                    >
+                      <span className="var-ac-main">
+                        <code className="var-ac-name">{`{{${entry.key}}}`}</code>
+                        <span className={`var-source-pill ${entry.sourceKind}`}>
+                          {sourceKindShortLabel(entry.sourceKind)}
+                        </span>
+                        {preview.redacted && (
+                          <span className="var-secret-pill">
+                            <Lock size={9} strokeWidth={2.1} aria-hidden="true" />
+                            敏感
+                          </span>
+                        )}
+                      </span>
+                      <span
+                        className="var-ac-preview"
+                        title={preview.redacted ? "敏感变量已脱敏" : preview.text}
+                      >
+                        {preview.text}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            {dynamicSuggestions.length > 0 && (
+              <div
+                className="var-ac-group"
+                role="group"
+                aria-label="内置动态变量"
+                data-testid="var-ac-group-dynamic"
+              >
+                <div className="var-ac-group-title">
+                  <Sparkles size={11} strokeWidth={2} aria-hidden="true" />
+                  内置动态变量
+                </div>
+                {dynamicSuggestions.map((entry, dynIdx) => {
+                  const flatIdx = scopeSuggestions.length + dynIdx;
+                  return (
+                    <button
+                      key={`dynamic:${entry.key}`}
+                      type="button"
+                      role="option"
+                      aria-selected={flatIdx === activeIndex}
+                      className={`var-autocomplete-item${flatIdx === activeIndex ? " active" : ""}`}
+                      onMouseEnter={() => setActiveIndex(flatIdx)}
+                      onMouseDown={(event) => {
+                        event.preventDefault();
+                        applyCompletion(entry.key);
+                      }}
+                    >
+                      <span className="var-ac-main">
+                        <code className="var-ac-name dynamic">{`{{${entry.key}}}`}</code>
+                        <span className="var-source-pill dynamic">动态</span>
+                      </span>
+                      <span className="var-ac-preview" title={entry.description}>
+                        {entry.label}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </div>
         )}
 
-        <VariableChips
-          value={value}
-          variableScope={variableScope}
-          onAddMissingVariable={onAddMissingVariable}
-          canAddToEnvironment={canAddToEnvironment}
-          canAddToCollection={canAddToCollection}
-          fieldSecret={fieldSecret}
-        />
+        {!autocompleteVisible && activeClassified && previewToken && (
+          <VariablePreviewPopover
+            classified={activeClassified}
+            fieldSecret={fieldSecret}
+            onAddMissingVariable={onAddMissingVariable}
+            canAddToEnvironment={canAddToEnvironment}
+            canAddToCollection={canAddToCollection}
+            onClose={() => setPreviewToken(null)}
+            onMouseEnter={clearCloseTimer}
+            onMouseLeave={scheduleClosePreview}
+            style={{ left: `${previewToken.leftOffset}px` }}
+          />
+        )}
       </div>
     );
   },
