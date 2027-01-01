@@ -988,11 +988,13 @@ enum LocalEntity {
         prepared: Collection,
         hash: String,
         summary: String,
+        updated_at_ms: Option<u64>,
     },
     Environment {
         prepared: Environment,
         hash: String,
         summary: String,
+        updated_at_ms: Option<u64>,
     },
 }
 
@@ -1029,6 +1031,13 @@ impl LocalEntity {
         match self {
             Self::Collection { summary, .. } => summary,
             Self::Environment { summary, .. } => summary,
+        }
+    }
+
+    fn updated_at_ms(&self) -> Option<u64> {
+        match self {
+            Self::Collection { updated_at_ms, .. } => *updated_at_ms,
+            Self::Environment { updated_at_ms, .. } => *updated_at_ms,
         }
     }
 
@@ -1235,60 +1244,70 @@ async fn execute_webdav_sync(
         .map(|(_, id)| *id)
         .collect();
 
-    let mut existing_col_names: HashSet<String> = workspace
+    let mut final_col_names: HashMap<Uuid, String> = workspace
         .collections()
         .iter()
         .filter(|c| !deleted_col_ids.contains(&c.id))
-        .map(|c| c.name.clone())
+        .map(|c| (c.id, c.name.clone()))
         .collect();
-    let mut existing_env_names: HashSet<String> = workspace
+    let mut final_env_names: HashMap<Uuid, String> = workspace
         .environments()
         .iter()
         .filter(|e| !deleted_env_ids.contains(&e.id))
-        .map(|e| e.name.clone())
+        .map(|e| (e.id, e.name.clone()))
         .collect();
 
+    // Pass 1: Process PullRemote first so renamed/new remote entities register
+    // their final names before KeepBoth selects unique copy names.
     for (key, action) in &plan {
-        match action {
-            SyncAction::PullRemote => {
-                if let Some(entity) = pulled_entities.get(key) {
-                    match entity {
-                        DownloadedEntity::Collection(col) => {
-                            local_collection_saves.push(col.clone());
-                        }
-                        DownloadedEntity::Environment(env) => {
-                            local_environment_saves.push(env.clone());
-                        }
-                    }
+        if *action != SyncAction::PullRemote {
+            continue;
+        }
+        if let Some(entity) = pulled_entities.get(key) {
+            match entity {
+                DownloadedEntity::Collection(col) => {
+                    final_col_names.insert(col.id, col.name.clone());
+                    local_collection_saves.push(col.clone());
+                }
+                DownloadedEntity::Environment(env) => {
+                    final_env_names.insert(env.id, env.name.clone());
+                    local_environment_saves.push(env.clone());
                 }
             }
-            SyncAction::KeepBoth => {
-                if let Some(entity) = pulled_entities.get(key) {
-                    match entity {
-                        DownloadedEntity::Collection(remote_col) => {
-                            let mut copy = remote_col.clone();
-                            copy.id = Uuid::new_v4();
-                            copy.name = make_unique_copy_name(&copy.name, &existing_col_names);
-                            existing_col_names.insert(copy.name.clone());
-                            validate_collection(&copy)?;
-                            let prepared = prepare_local_collection(&copy, config);
-                            local_collection_saves.push(copy);
-                            keep_both_copies.push(prepared);
-                        }
-                        DownloadedEntity::Environment(remote_env) => {
-                            let mut copy = remote_env.clone();
-                            copy.id = Uuid::new_v4();
-                            copy.name = make_unique_copy_name(&copy.name, &existing_env_names);
-                            existing_env_names.insert(copy.name.clone());
-                            validate_environment(&copy)?;
-                            let prepared = prepare_local_environment(&copy, config);
-                            local_environment_saves.push(copy);
-                            keep_both_copies.push(prepared);
-                        }
-                    }
+        }
+    }
+
+    let mut existing_col_names: HashSet<String> = final_col_names.values().cloned().collect();
+    let mut existing_env_names: HashSet<String> = final_env_names.values().cloned().collect();
+
+    // Pass 2: Process KeepBoth using the post-PullRemote occupied name sets.
+    for (key, action) in &plan {
+        if *action != SyncAction::KeepBoth {
+            continue;
+        }
+        if let Some(entity) = pulled_entities.get(key) {
+            match entity {
+                DownloadedEntity::Collection(remote_col) => {
+                    let mut copy = remote_col.clone();
+                    copy.id = Uuid::new_v4();
+                    copy.name = make_unique_copy_name(&copy.name, &existing_col_names);
+                    existing_col_names.insert(copy.name.clone());
+                    validate_collection(&copy)?;
+                    let prepared = prepare_local_collection(&copy, config, Some(now_ms));
+                    local_collection_saves.push(copy);
+                    keep_both_copies.push(prepared);
+                }
+                DownloadedEntity::Environment(remote_env) => {
+                    let mut copy = remote_env.clone();
+                    copy.id = Uuid::new_v4();
+                    copy.name = make_unique_copy_name(&copy.name, &existing_env_names);
+                    existing_env_names.insert(copy.name.clone());
+                    validate_environment(&copy)?;
+                    let prepared = prepare_local_environment(&copy, config, Some(now_ms));
+                    local_environment_saves.push(copy);
+                    keep_both_copies.push(prepared);
                 }
             }
-            _ => {}
         }
     }
 
@@ -1455,8 +1474,9 @@ async fn execute_webdav_sync(
         }
     }
 
-    // 9. Commit validated local workspace changes (deletes before saves so
-    //    delete+recreate with identical name succeeds cleanly).
+    // 9. Commit validated local workspace changes (deletes before saves, then
+    //    two-phase staging for renames/swaps so intermediate name collisions
+    //    never abort a valid batch).
     let deleted_local = local_deletes.len();
     for (kind, id) in local_deletes {
         match kind {
@@ -1472,12 +1492,8 @@ async fn execute_webdav_sync(
             }
         }
     }
-    for col in local_collection_saves {
-        workspace.save_collection(col)?;
-    }
-    for env in local_environment_saves {
-        workspace.save_environment(env)?;
-    }
+    commit_local_collection_saves(workspace, local_collection_saves)?;
+    commit_local_environment_saves(workspace, local_environment_saves)?;
 
     // 10. Build updated baseline state from synced state.
     let mut next_baseline = SyncBaselineState {
@@ -1552,7 +1568,7 @@ fn plan_bidirectional_entity(
                         id: l.id(),
                         name: l.name().to_string(),
                         conflict_kind: SyncConflictKind::ModifyDelete,
-                        local_updated_at_ms: None,
+                        local_updated_at_ms: l.updated_at_ms(),
                         remote_updated_at_ms: Some(r.updated_at_ms),
                         local_summary: l.summary().to_string(),
                         remote_summary: "远端已删除".to_string(),
@@ -1571,7 +1587,7 @@ fn plan_bidirectional_entity(
                         id: l.id(),
                         name: l.name().to_string(),
                         conflict_kind: SyncConflictKind::ModifyModify,
-                        local_updated_at_ms: None,
+                        local_updated_at_ms: l.updated_at_ms(),
                         remote_updated_at_ms: Some(r.updated_at_ms),
                         local_summary: l.summary().to_string(),
                         remote_summary: r.summary.clone(),
@@ -1595,7 +1611,7 @@ fn plan_bidirectional_entity(
                         id: l.id(),
                         name: l.name().to_string(),
                         conflict_kind: SyncConflictKind::ModifyModify,
-                        local_updated_at_ms: Some(b.updated_at_ms),
+                        local_updated_at_ms: l.updated_at_ms(),
                         remote_updated_at_ms: Some(r.updated_at_ms),
                         local_summary: l.summary().to_string(),
                         remote_summary: r.summary.clone(),
@@ -1612,7 +1628,7 @@ fn plan_bidirectional_entity(
                         id: r.id,
                         name: r.name.clone(),
                         conflict_kind: SyncConflictKind::DeleteModify,
-                        local_updated_at_ms: Some(b.updated_at_ms),
+                        local_updated_at_ms: None,
                         remote_updated_at_ms: Some(r.updated_at_ms),
                         local_summary: "本地已删除".to_string(),
                         remote_summary: r.summary.clone(),
@@ -1629,7 +1645,7 @@ fn plan_bidirectional_entity(
                         id: l.id(),
                         name: l.name().to_string(),
                         conflict_kind: SyncConflictKind::ModifyDelete,
-                        local_updated_at_ms: Some(b.updated_at_ms),
+                        local_updated_at_ms: l.updated_at_ms(),
                         remote_updated_at_ms: remote.map(|r| r.updated_at_ms),
                         local_summary: l.summary().to_string(),
                         remote_summary: "远端已删除".to_string(),
@@ -1641,20 +1657,36 @@ fn plan_bidirectional_entity(
     }
 }
 
+fn local_entity_mtime_ms(workspace: &Workspace, kind: SyncEntityKind, id: Uuid) -> Option<u64> {
+    let path = workspace
+        .root()
+        .join(kind.dir_name())
+        .join(format!("{id}.json"));
+    fs::metadata(path)
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_millis() as u64)
+}
+
 fn snapshot_local_entities(
     workspace: &Workspace,
     config: &WebDavConfig,
 ) -> Result<BTreeMap<String, LocalEntity>> {
     let mut map = BTreeMap::new();
     for collection in workspace.collections() {
-        let entity = prepare_local_collection(collection, config);
+        let updated_at_ms =
+            local_entity_mtime_ms(workspace, SyncEntityKind::Collection, collection.id);
+        let entity = prepare_local_collection(collection, config, updated_at_ms);
         map.insert(
             entity_key(SyncEntityKind::Collection, collection.id),
             entity,
         );
     }
     for environment in workspace.environments() {
-        let entity = prepare_local_environment(environment, config);
+        let updated_at_ms =
+            local_entity_mtime_ms(workspace, SyncEntityKind::Environment, environment.id);
+        let entity = prepare_local_environment(environment, config, updated_at_ms);
         map.insert(
             entity_key(SyncEntityKind::Environment, environment.id),
             entity,
@@ -1663,7 +1695,11 @@ fn snapshot_local_entities(
     Ok(map)
 }
 
-fn prepare_local_collection(collection: &Collection, config: &WebDavConfig) -> LocalEntity {
+fn prepare_local_collection(
+    collection: &Collection,
+    config: &WebDavConfig,
+    updated_at_ms: Option<u64>,
+) -> LocalEntity {
     let prepared = if !config.e2ee_enabled && !config.allow_plaintext_secrets {
         sanitize_collection_for_export(collection, None)
     } else {
@@ -1677,10 +1713,15 @@ fn prepare_local_collection(collection: &Collection, config: &WebDavConfig) -> L
         prepared,
         hash,
         summary,
+        updated_at_ms,
     }
 }
 
-fn prepare_local_environment(environment: &Environment, config: &WebDavConfig) -> LocalEntity {
+fn prepare_local_environment(
+    environment: &Environment,
+    config: &WebDavConfig,
+    updated_at_ms: Option<u64>,
+) -> LocalEntity {
     let prepared = if !config.e2ee_enabled && !config.allow_plaintext_secrets {
         sanitize_environment_for_export(environment, None)
     } else {
@@ -1694,6 +1735,7 @@ fn prepare_local_environment(environment: &Environment, config: &WebDavConfig) -
         prepared,
         hash,
         summary,
+        updated_at_ms,
     }
 }
 
@@ -1813,6 +1855,98 @@ async fn download_and_validate_entity(
                 )));
             }
             Ok(DownloadedEntity::Environment(environment))
+        }
+    }
+}
+
+fn commit_local_collection_saves(workspace: &mut Workspace, saves: Vec<Collection>) -> Result<()> {
+    if saves.is_empty() {
+        return Ok(());
+    }
+
+    let target_by_id: HashMap<Uuid, &str> = saves
+        .iter()
+        .map(|col| (col.id, col.name.as_str()))
+        .collect();
+    let target_names: HashSet<&str> = saves.iter().map(|col| col.name.as_str()).collect();
+    let mut occupied: HashSet<String> = workspace
+        .collections()
+        .iter()
+        .map(|col| col.name.clone())
+        .chain(saves.iter().map(|col| col.name.clone()))
+        .collect();
+
+    // Phase 1: Move existing entities whose current local name blocks another
+    // entity's target name in this batch to temporary unique names first.
+    let mut staged = Vec::new();
+    for existing in workspace.collections() {
+        if let Some(&target_name) = target_by_id.get(&existing.id) {
+            if existing.name != target_name && target_names.contains(existing.name.as_str()) {
+                let mut tmp = existing.clone();
+                tmp.name = make_unique_temp_name(existing.id, &mut occupied);
+                staged.push(tmp);
+            }
+        }
+    }
+    for tmp in staged {
+        workspace.save_collection(tmp)?;
+    }
+
+    // Phase 2: Save every entity with its final validated target name.
+    for col in saves {
+        workspace.save_collection(col)?;
+    }
+    Ok(())
+}
+
+fn commit_local_environment_saves(
+    workspace: &mut Workspace,
+    saves: Vec<Environment>,
+) -> Result<()> {
+    if saves.is_empty() {
+        return Ok(());
+    }
+
+    let target_by_id: HashMap<Uuid, &str> = saves
+        .iter()
+        .map(|env| (env.id, env.name.as_str()))
+        .collect();
+    let target_names: HashSet<&str> = saves.iter().map(|env| env.name.as_str()).collect();
+    let mut occupied: HashSet<String> = workspace
+        .environments()
+        .iter()
+        .map(|env| env.name.clone())
+        .chain(saves.iter().map(|env| env.name.clone()))
+        .collect();
+
+    // Phase 1: Move existing entities whose current local name blocks another
+    // entity's target name in this batch to temporary unique names first.
+    let mut staged = Vec::new();
+    for existing in workspace.environments() {
+        if let Some(&target_name) = target_by_id.get(&existing.id) {
+            if existing.name != target_name && target_names.contains(existing.name.as_str()) {
+                let mut tmp = existing.clone();
+                tmp.name = make_unique_temp_name(existing.id, &mut occupied);
+                staged.push(tmp);
+            }
+        }
+    }
+    for tmp in staged {
+        workspace.save_environment(tmp)?;
+    }
+
+    // Phase 2: Save every entity with its final validated target name.
+    for env in saves {
+        workspace.save_environment(env)?;
+    }
+    Ok(())
+}
+
+fn make_unique_temp_name(id: Uuid, occupied: &mut HashSet<String>) -> String {
+    loop {
+        let candidate = format!("__kitepost_sync_tmp_{id}_{}", Uuid::new_v4());
+        if occupied.insert(candidate.clone()) {
+            return candidate;
         }
     }
 }

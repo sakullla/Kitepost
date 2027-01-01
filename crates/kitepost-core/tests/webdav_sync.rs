@@ -1373,3 +1373,507 @@ async fn webdav_delete_modify_env_keep_both_and_tampered_e2ee_ciphertext() {
 
     handle.abort();
 }
+
+#[tokio::test]
+async fn webdav_rename_reuse_old_name_and_name_swap_commit_without_intermediate_conflict() {
+    let (addr, _store, handle) = start_mock_webdav("alice", "dav-pass").await;
+    let config = make_config(addr, false);
+    let creds = make_creds("dav-pass", None);
+    let transport = WebDavTransportOptions::default();
+
+    let dir_a = TempDir::new().unwrap();
+    let dir_b = TempDir::new().unwrap();
+    let mut ws_a = Workspace::open(dir_a.path()).unwrap();
+    let mut ws_b = Workspace::open(dir_b.path()).unwrap();
+
+    // 1. Seed C1 (high UUID) = "Orders" and E1 (high UUID) = "Prod", plus swap pairs Alpha/Beta & EnvA/EnvB
+    let c1_id = Uuid::parse_str("ffffffff-ffff-4fff-8fff-ffffffffffff").unwrap();
+    let c2_id = Uuid::parse_str("00000000-0000-4000-8000-000000000001").unwrap();
+    let e1_id = Uuid::parse_str("ffffffff-ffff-4fff-8fff-fffffffffffe").unwrap();
+    let e2_id = Uuid::parse_str("00000000-0000-4000-8000-000000000002").unwrap();
+
+    let mut c1 = Collection::new("Orders");
+    c1.id = c1_id;
+    c1.description = Some("original-orders".to_string());
+    ws_a.save_collection(c1).unwrap();
+
+    let mut e1 = Environment::new("Prod");
+    e1.id = e1_id;
+    e1.variables.push(Variable::new("tier", "legacy"));
+    ws_a.save_environment(e1).unwrap();
+
+    let alpha = Collection::new("Alpha");
+    let alpha_id = alpha.id;
+    let beta = Collection::new("Beta");
+    let beta_id = beta.id;
+    ws_a.save_collection(alpha).unwrap();
+    ws_a.save_collection(beta).unwrap();
+
+    let env_a = Environment::new("EnvA");
+    let env_a_id = env_a.id;
+    let env_b = Environment::new("EnvB");
+    let env_b_id = env_b.id;
+    ws_a.save_environment(env_a).unwrap();
+    ws_a.save_environment(env_b).unwrap();
+
+    let mut base_a = sync_webdav(
+        &mut ws_a,
+        &config,
+        &creds,
+        &SyncBaselineState::default(),
+        &transport,
+        SyncMode::Bidirectional,
+    )
+    .await
+    .unwrap()
+    .next_baseline
+    .unwrap();
+    let mut base_b = sync_webdav(
+        &mut ws_b,
+        &config,
+        &creds,
+        &SyncBaselineState::default(),
+        &transport,
+        SyncMode::Bidirectional,
+    )
+    .await
+    .unwrap()
+    .next_baseline
+    .unwrap();
+
+    // 2. On A:
+    //    - Rename C1 (ffff...) "Orders" -> "Orders Archive" and create C2 (0000...) "Orders"
+    //    - Rename E1 (ffff...) "Prod" -> "Prod Archive" and create E2 (0000...) "Prod"
+    //    - Swap Alpha <-> Beta and EnvA <-> EnvB
+    let mut c1_renamed = ws_a.collection(c1_id).unwrap().clone();
+    c1_renamed.name = "Orders Archive".to_string();
+    ws_a.save_collection(c1_renamed).unwrap();
+    let mut c2_new = Collection::new("Orders");
+    c2_new.id = c2_id;
+    c2_new.description = Some("new-orders".to_string());
+    ws_a.save_collection(c2_new).unwrap();
+
+    let mut e1_renamed = ws_a.environment(e1_id).unwrap().clone();
+    e1_renamed.name = "Prod Archive".to_string();
+    ws_a.save_environment(e1_renamed).unwrap();
+    let mut e2_new = Environment::new("Prod");
+    e2_new.id = e2_id;
+    e2_new.variables.push(Variable::new("tier", "v2"));
+    ws_a.save_environment(e2_new).unwrap();
+
+    let mut alpha_tmp = ws_a.collection(alpha_id).unwrap().clone();
+    alpha_tmp.name = "Alpha Tmp".to_string();
+    ws_a.save_collection(alpha_tmp).unwrap();
+    let mut beta_swap = ws_a.collection(beta_id).unwrap().clone();
+    beta_swap.name = "Alpha".to_string();
+    ws_a.save_collection(beta_swap).unwrap();
+    let mut alpha_swap = ws_a.collection(alpha_id).unwrap().clone();
+    alpha_swap.name = "Beta".to_string();
+    ws_a.save_collection(alpha_swap).unwrap();
+
+    let mut env_a_tmp = ws_a.environment(env_a_id).unwrap().clone();
+    env_a_tmp.name = "EnvA Tmp".to_string();
+    ws_a.save_environment(env_a_tmp).unwrap();
+    let mut env_b_swap = ws_a.environment(env_b_id).unwrap().clone();
+    env_b_swap.name = "EnvA".to_string();
+    ws_a.save_environment(env_b_swap).unwrap();
+    let mut env_a_swap = ws_a.environment(env_a_id).unwrap().clone();
+    env_a_swap.name = "EnvB".to_string();
+    ws_a.save_environment(env_a_swap).unwrap();
+
+    base_a = sync_webdav(
+        &mut ws_a,
+        &config,
+        &creds,
+        &base_a,
+        &transport,
+        SyncMode::Bidirectional,
+    )
+    .await
+    .unwrap()
+    .next_baseline
+    .unwrap();
+    let _ = base_a;
+
+    // 3. B syncs -> MUST commit cleanly without intermediate name conflicts
+    let out_b = sync_webdav(
+        &mut ws_b,
+        &config,
+        &creds,
+        &base_b,
+        &transport,
+        SyncMode::Bidirectional,
+    )
+    .await
+    .unwrap();
+    assert_eq!(out_b.status, SyncStatus::Synced);
+    base_b = out_b.next_baseline.unwrap();
+
+    assert_eq!(ws_b.collection(c1_id).unwrap().name, "Orders Archive");
+    assert_eq!(
+        ws_b.collection(c1_id).unwrap().description.as_deref(),
+        Some("original-orders")
+    );
+    assert_eq!(ws_b.collection(c2_id).unwrap().name, "Orders");
+    assert_eq!(
+        ws_b.collection(c2_id).unwrap().description.as_deref(),
+        Some("new-orders")
+    );
+    assert_eq!(ws_b.collection(alpha_id).unwrap().name, "Beta");
+    assert_eq!(ws_b.collection(beta_id).unwrap().name, "Alpha");
+
+    assert_eq!(ws_b.environment(e1_id).unwrap().name, "Prod Archive");
+    assert_eq!(ws_b.environment(e2_id).unwrap().name, "Prod");
+    assert_eq!(ws_b.environment(env_a_id).unwrap().name, "EnvB");
+    assert_eq!(ws_b.environment(env_b_id).unwrap().name, "EnvA");
+
+    // Subsequent sync on B is a clean no-op
+    let noop_b = sync_webdav(
+        &mut ws_b,
+        &config,
+        &creds,
+        &base_b,
+        &transport,
+        SyncMode::Bidirectional,
+    )
+    .await
+    .unwrap();
+    assert_eq!(noop_b.status, SyncStatus::Synced);
+    assert_eq!(noop_b.uploaded_collections, 0);
+    assert_eq!(noop_b.downloaded_collections, 0);
+    assert_eq!(noop_b.uploaded_environments, 0);
+    assert_eq!(noop_b.downloaded_environments, 0);
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn webdav_keep_both_avoids_same_batch_pull_remote_copy_name_collision() {
+    let (addr, _store, handle) = start_mock_webdav("alice", "dav-pass").await;
+    let config = make_config(addr, false);
+    let creds = make_creds("dav-pass", None);
+    let transport = WebDavTransportOptions::default();
+
+    let dir_a = TempDir::new().unwrap();
+    let dir_b = TempDir::new().unwrap();
+    let mut ws_a = Workspace::open(dir_a.path()).unwrap();
+    let mut ws_b = Workspace::open(dir_b.path()).unwrap();
+
+    let shared_col = Collection::new("Shared");
+    let shared_col_id = shared_col.id;
+    let shared_env = Environment::new("Stage");
+    let shared_env_id = shared_env.id;
+    ws_a.save_collection(shared_col).unwrap();
+    ws_a.save_environment(shared_env).unwrap();
+
+    let mut base_a = sync_webdav(
+        &mut ws_a,
+        &config,
+        &creds,
+        &SyncBaselineState::default(),
+        &transport,
+        SyncMode::Bidirectional,
+    )
+    .await
+    .unwrap()
+    .next_baseline
+    .unwrap();
+    let base_b = sync_webdav(
+        &mut ws_b,
+        &config,
+        &creds,
+        &SyncBaselineState::default(),
+        &transport,
+        SyncMode::Bidirectional,
+    )
+    .await
+    .unwrap()
+    .next_baseline
+    .unwrap();
+
+    // A modifies Shared & Stage AND creates entities already occupying the default KeepBoth copy names
+    let mut col_a = ws_a.collection(shared_col_id).unwrap().clone();
+    col_a.description = Some("from-A".to_string());
+    ws_a.save_collection(col_a).unwrap();
+
+    let mut existing_copy_col = Collection::new("Shared (远端副本)");
+    existing_copy_col.description = Some("pulled-sibling-col".to_string());
+    let existing_copy_col_id = existing_copy_col.id;
+    ws_a.save_collection(existing_copy_col).unwrap();
+
+    let mut env_a = ws_a.environment(shared_env_id).unwrap().clone();
+    env_a.variables.push(Variable::new("src", "from-A"));
+    ws_a.save_environment(env_a).unwrap();
+
+    let mut existing_copy_env = Environment::new("Stage (远端副本)");
+    existing_copy_env
+        .variables
+        .push(Variable::new("src", "pulled-sibling-env"));
+    let existing_copy_env_id = existing_copy_env.id;
+    ws_a.save_environment(existing_copy_env).unwrap();
+
+    base_a = sync_webdav(
+        &mut ws_a,
+        &config,
+        &creds,
+        &base_a,
+        &transport,
+        SyncMode::Bidirectional,
+    )
+    .await
+    .unwrap()
+    .next_baseline
+    .unwrap();
+
+    // B modifies Shared & Stage concurrently
+    let mut col_b = ws_b.collection(shared_col_id).unwrap().clone();
+    col_b.description = Some("from-B".to_string());
+    ws_b.save_collection(col_b).unwrap();
+
+    let mut env_b = ws_b.environment(shared_env_id).unwrap().clone();
+    env_b.variables.push(Variable::new("src", "from-B"));
+    ws_b.save_environment(env_b).unwrap();
+
+    // Resolve both conflicts with KeepBoth in the same batch that pulls "Shared (远端副本)" & "Stage (远端副本)"
+    let resolved = resolve_webdav_conflicts(
+        &mut ws_b,
+        &config,
+        &creds,
+        &base_b,
+        &transport,
+        &[
+            ConflictResolution {
+                key: format!("collection:{shared_col_id}"),
+                choice: ConflictResolutionChoice::KeepBoth,
+            },
+            ConflictResolution {
+                key: format!("environment:{shared_env_id}"),
+                choice: ConflictResolutionChoice::KeepBoth,
+            },
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(resolved.status, SyncStatus::Synced);
+
+    // B has all 3 collections & 3 environments without collision
+    assert_eq!(ws_b.collections().len(), 3);
+    assert_eq!(
+        ws_b.collection(shared_col_id)
+            .unwrap()
+            .description
+            .as_deref(),
+        Some("from-B")
+    );
+    assert_eq!(
+        ws_b.collection(existing_copy_col_id)
+            .unwrap()
+            .description
+            .as_deref(),
+        Some("pulled-sibling-col")
+    );
+    assert_eq!(
+        ws_b.collection_by_name("Shared (远端副本 2)")
+            .expect("KeepBoth copy must skip pulled sibling name")
+            .description
+            .as_deref(),
+        Some("from-A")
+    );
+
+    assert_eq!(ws_b.environments().len(), 3);
+    assert_eq!(
+        ws_b.environment(shared_env_id).unwrap().variables[0].value,
+        "from-B"
+    );
+    assert_eq!(
+        ws_b.environment(existing_copy_env_id).unwrap().variables[0].value,
+        "pulled-sibling-env"
+    );
+    assert_eq!(
+        ws_b.environment_by_name("Stage (远端副本 2)")
+            .expect("KeepBoth env copy must skip pulled sibling name")
+            .variables[0]
+            .value,
+        "from-A"
+    );
+
+    // A syncs and converges cleanly to the same 3 collections & 3 environments
+    let out_a = sync_webdav(
+        &mut ws_a,
+        &config,
+        &creds,
+        &base_a,
+        &transport,
+        SyncMode::Bidirectional,
+    )
+    .await
+    .unwrap();
+    assert_eq!(out_a.status, SyncStatus::Synced);
+    assert_eq!(ws_a.collections().len(), 3);
+    assert_eq!(ws_a.environments().len(), 3);
+    assert!(ws_a.collection_by_name("Shared (远端副本 2)").is_some());
+    assert!(ws_a.environment_by_name("Stage (远端副本 2)").is_some());
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn webdav_conflict_reports_actual_local_mtime_for_modify_and_none_for_delete() {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let (addr, _store, handle) = start_mock_webdav("alice", "dav-pass").await;
+    let config = make_config(addr, false);
+    let creds = make_creds("dav-pass", None);
+    let transport = WebDavTransportOptions::default();
+
+    let dir_a = TempDir::new().unwrap();
+    let dir_b = TempDir::new().unwrap();
+    let mut ws_a = Workspace::open(dir_a.path()).unwrap();
+    let mut ws_b = Workspace::open(dir_b.path()).unwrap();
+
+    let c_mm = Collection::new("Conflict MM");
+    let c_md = Collection::new("Conflict MD");
+    let c_dm = Collection::new("Conflict DM");
+    let (mm_id, md_id, dm_id) = (c_mm.id, c_md.id, c_dm.id);
+    ws_a.save_collection(c_mm).unwrap();
+    ws_a.save_collection(c_md).unwrap();
+    ws_a.save_collection(c_dm).unwrap();
+
+    let base_a = sync_webdav(
+        &mut ws_a,
+        &config,
+        &creds,
+        &SyncBaselineState::default(),
+        &transport,
+        SyncMode::Bidirectional,
+    )
+    .await
+    .unwrap()
+    .next_baseline
+    .unwrap();
+    let base_b = sync_webdav(
+        &mut ws_b,
+        &config,
+        &creds,
+        &SyncBaselineState::default(),
+        &transport,
+        SyncMode::Bidirectional,
+    )
+    .await
+    .unwrap()
+    .next_baseline
+    .unwrap();
+    let baseline_mm_ts = base_b
+        .entries
+        .get(&format!("collection:{mm_id}"))
+        .unwrap()
+        .updated_at_ms;
+    let baseline_md_ts = base_b
+        .entries
+        .get(&format!("collection:{md_id}"))
+        .unwrap()
+        .updated_at_ms;
+
+    // Wait so remote push timestamp is strictly after initial baseline
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    // A modifies c_mm, deletes c_md, modifies c_dm and pushes
+    let mut c_mm_a = ws_a.collection(mm_id).unwrap().clone();
+    c_mm_a.description = Some("A-edit".to_string());
+    ws_a.save_collection(c_mm_a).unwrap();
+    ws_a.delete_collection(md_id).unwrap();
+    let mut c_dm_a = ws_a.collection(dm_id).unwrap().clone();
+    c_dm_a.description = Some("A-edit-dm".to_string());
+    ws_a.save_collection(c_dm_a).unwrap();
+    sync_webdav(
+        &mut ws_a,
+        &config,
+        &creds,
+        &base_a,
+        &transport,
+        SyncMode::Bidirectional,
+    )
+    .await
+    .unwrap();
+
+    // Wait so B's local file mtimes are strictly newer than A's push timestamp
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let mut c_mm_b = ws_b.collection(mm_id).unwrap().clone();
+    c_mm_b.description = Some("B-edit".to_string());
+    ws_b.save_collection(c_mm_b).unwrap();
+    let mut c_md_b = ws_b.collection(md_id).unwrap().clone();
+    c_md_b.description = Some("B-edit-md".to_string());
+    ws_b.save_collection(c_md_b).unwrap();
+    ws_b.delete_collection(dm_id).unwrap();
+
+    let read_mtime_ms = |root: &std::path::Path, id: Uuid| -> u64 {
+        std::fs::metadata(root.join("collections").join(format!("{id}.json")))
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+    };
+    let mm_mtime = read_mtime_ms(ws_b.root(), mm_id);
+    let md_mtime = read_mtime_ms(ws_b.root(), md_id);
+
+    let out = sync_webdav(
+        &mut ws_b,
+        &config,
+        &creds,
+        &base_b,
+        &transport,
+        SyncMode::Bidirectional,
+    )
+    .await
+    .unwrap();
+    assert_eq!(out.status, SyncStatus::Conflict);
+    assert_eq!(out.conflicts.len(), 3);
+
+    let mm_conflict = out.conflicts.iter().find(|c| c.id == mm_id).unwrap();
+    assert_eq!(mm_conflict.conflict_kind, SyncConflictKind::ModifyModify);
+    assert_eq!(mm_conflict.local_updated_at_ms, Some(mm_mtime));
+    assert!(mm_conflict.local_updated_at_ms.unwrap() > baseline_mm_ts);
+    assert!(
+        mm_conflict.local_updated_at_ms.unwrap() > mm_conflict.remote_updated_at_ms.unwrap(),
+        "local edit after remote push must report newer local_updated_at_ms"
+    );
+
+    let md_conflict = out.conflicts.iter().find(|c| c.id == md_id).unwrap();
+    assert_eq!(md_conflict.conflict_kind, SyncConflictKind::ModifyDelete);
+    assert_eq!(md_conflict.local_updated_at_ms, Some(md_mtime));
+    assert!(md_conflict.local_updated_at_ms.unwrap() > baseline_md_ts);
+
+    let dm_conflict = out.conflicts.iter().find(|c| c.id == dm_id).unwrap();
+    assert_eq!(dm_conflict.conflict_kind, SyncConflictKind::DeleteModify);
+    assert_eq!(dm_conflict.local_updated_at_ms, None);
+    assert!(dm_conflict.remote_updated_at_ms.is_some());
+
+    // Without baseline (initial conflict on same UUID), local_updated_at_ms still reports actual file mtime
+    let dir_d = TempDir::new().unwrap();
+    let mut ws_d = Workspace::open(dir_d.path()).unwrap();
+    let mut c_mm_d = Collection::new("Conflict MM");
+    c_mm_d.id = mm_id;
+    c_mm_d.description = Some("D-no-baseline-edit".to_string());
+    ws_d.save_collection(c_mm_d).unwrap();
+    let d_mtime = read_mtime_ms(ws_d.root(), mm_id);
+
+    let out_d = sync_webdav(
+        &mut ws_d,
+        &config,
+        &creds,
+        &SyncBaselineState::default(),
+        &transport,
+        SyncMode::Bidirectional,
+    )
+    .await
+    .unwrap();
+    assert_eq!(out_d.status, SyncStatus::Conflict);
+    let d_conflict = out_d.conflicts.iter().find(|c| c.id == mm_id).unwrap();
+    assert_eq!(d_conflict.conflict_kind, SyncConflictKind::ModifyModify);
+    assert_eq!(d_conflict.local_updated_at_ms, Some(d_mtime));
+
+    handle.abort();
+}

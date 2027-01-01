@@ -909,3 +909,58 @@ fn insomnia_cycle_guard_multipart_binary_and_har_cookies_forms_and_markdown_esca
     assert!(md.contains("a\\|b"));
     assert!(md.contains("````text"));
 }
+
+#[test]
+fn export_markdown_omits_empty_variable_headings_when_all_variables_disabled() {
+    let mut collection = Collection::new("Disabled Vars API");
+    let mut col_var = Variable::new("disabledColVar", "value1");
+    col_var.enabled = false;
+    collection.variables.push(col_var);
+
+    // Name the folder "集合变量" as well to verify anchor registration skips the omitted heading.
+    let mut folder = Folder::new("集合变量");
+    let mut folder_var = Variable::new("disabledFolderVar", "value2");
+    folder_var.enabled = false;
+    folder.variables.push(folder_var);
+    folder.items.push(Item::Request(Request::new(
+        "Ping",
+        HttpMethod::Get,
+        "https://example.com/ping",
+    )));
+    let folder_id = folder.id;
+    collection.items.push(Item::Folder(folder));
+
+    let col_md = export_collection_markdown(&collection, None, MarkdownExportOptions::default());
+    // Should contain TOC link `#集合变量` (not `#集合变量-1`) and only one `## 集合变量` heading (the folder itself, not an empty variables section).
+    assert!(col_md.contains("- [集合变量](#集合变量)\n"));
+    assert!(!col_md.contains("#集合变量-1"));
+    assert_eq!(col_md.matches("## 集合变量").count(), 1);
+    assert!(!col_md.contains("disabledColVar"));
+    assert!(!col_md.contains("disabledFolderVar"));
+
+    let folder_md = export_folder_markdown(
+        &collection,
+        folder_id,
+        None,
+        MarkdownExportOptions::default(),
+    )
+    .unwrap();
+    assert!(!folder_md.contains("## 文件夹变量"));
+    assert!(!folder_md.contains("disabledFolderVar"));
+
+    // When include_disabled = true, both headings and tables are rendered.
+    let opts_with_disabled = MarkdownExportOptions {
+        include_disabled: true,
+        ..Default::default()
+    };
+    let col_md_all = export_collection_markdown(&collection, None, opts_with_disabled);
+    assert_eq!(col_md_all.matches("## 集合变量").count(), 2);
+    assert!(col_md_all.contains("- [集合变量](#集合变量-1)\n"));
+    assert!(col_md_all.contains("disabledColVar"));
+    assert!(col_md_all.contains("disabledFolderVar"));
+
+    let folder_md_all =
+        export_folder_markdown(&collection, folder_id, None, opts_with_disabled).unwrap();
+    assert!(folder_md_all.contains("## 文件夹变量"));
+    assert!(folder_md_all.contains("disabledFolderVar"));
+}

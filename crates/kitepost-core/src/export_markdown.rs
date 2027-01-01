@@ -101,12 +101,13 @@ pub fn export_collection_markdown(
         sanitize_collection_for_export(collection, Some(&redactor))
     };
 
+    let show_collection_vars = has_visible_variables(&working.variables, options.include_disabled);
     let mut toc = Vec::new();
     let mut anchors = AnchorRegistry::default();
     if options.include_toc {
         let _ = anchors.next_anchor("目录");
     }
-    if !working.variables.is_empty() {
+    if show_collection_vars {
         let _ = anchors.next_anchor("集合变量");
     }
     collect_toc_items(&working.items, 0, &mut anchors, &mut toc);
@@ -132,7 +133,7 @@ pub fn export_collection_markdown(
         out.push('\n');
     }
 
-    if !working.variables.is_empty() {
+    if show_collection_vars {
         out.push_str("## 集合变量\n\n");
         render_variables_table(&mut out, &working.variables, options);
     }
@@ -176,12 +177,13 @@ pub fn export_folder_markdown(
         )));
     };
 
+    let show_folder_vars = has_visible_variables(&folder.variables, options.include_disabled);
     let mut toc = Vec::new();
     let mut anchors = AnchorRegistry::default();
     if options.include_toc {
         let _ = anchors.next_anchor("目录");
     }
-    if !folder.variables.is_empty() {
+    if show_folder_vars {
         let _ = anchors.next_anchor("文件夹变量");
     }
     collect_toc_items(&folder.items, 0, &mut anchors, &mut toc);
@@ -213,7 +215,7 @@ pub fn export_folder_markdown(
         out.push('\n');
     }
 
-    if !folder.variables.is_empty() {
+    if show_folder_vars {
         out.push_str("## 文件夹变量\n\n");
         render_variables_table(&mut out, &folder.variables, options);
     }
@@ -317,7 +319,7 @@ fn render_items<'a>(
                     out.push_str(desc);
                     out.push_str("\n\n");
                 }
-                if !folder.variables.is_empty() {
+                if has_visible_variables(&folder.variables, options.include_disabled) {
                     render_variables_table(out, &folder.variables, options);
                 }
                 folder_chain.push(folder);
@@ -428,6 +430,10 @@ fn render_request(
         out.push_str(&format!("{sub_hashes} cURL 示例\n\n"));
         write_fenced_block(out, "bash", &curl_cmd);
     }
+}
+
+fn has_visible_variables(variables: &[Variable], include_disabled: bool) -> bool {
+    variables.iter().any(|v| include_disabled || v.enabled)
 }
 
 fn render_variables_table(
